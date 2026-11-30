@@ -61,6 +61,32 @@ BOOLEAN transfer(U16 slot, void *buffer, U32 length, U32 *done,
   if (slot < 5 || slot >= DOS_MAX_HANDLES || !files[slot])
     return FALSE;
   DOS_FILE *f = files[slot];
+  if (!write && current()->BootDisk && length && f->Path[0]) {
+    static U32 vmm32_read_logs;
+    U32 path_length = 0;
+    while (f->Path[path_length] && path_length < 259u) path_length++;
+    static const char suffix[] = "VMM32.VXD";
+    BOOLEAN is_vmm32 = path_length >= sizeof(suffix) - 1u;
+    for (U32 i = 0; is_vmm32 && i < sizeof(suffix) - 1u; i++) {
+      U8 c = (U8)f->Path[path_length - (sizeof(suffix) - 1u) + i];
+      if (c >= 'a' && c <= 'z') c = (U8)(c - 'a' + 'A');
+      if (c != (U8)suffix[i]) is_vmm32 = FALSE;
+    }
+    if (is_vmm32 && vmm32_read_logs++ < 64u) {
+      U8 *vm_buffer = (U8 *)buffer;
+      U32 destination = (UINT_PTR)vm_buffer >= (UINT_PTR)current()->Memory &&
+                        (UINT_PTR)vm_buffer < (UINT_PTR)current()->Memory + MEM_SIZE
+                            ? (U32)(vm_buffer - current()->Memory) : 0xffffffffu;
+      U32 available = f->Position < f->Size ?
+          (U32)((f->Size - f->Position) < 4u ? f->Size - f->Position : 4u) : 0u;
+      U8 b0 = available > 0u ? f->Data[f->Position] : 0;
+      U8 b1 = available > 1u ? f->Data[f->Position + 1u] : 0;
+      U8 b2 = available > 2u ? f->Data[f->Position + 2u] : 0;
+      U8 b3 = available > 3u ? f->Data[f->Position + 3u] : 0;
+      KeLog("[dos-w95-vmm32-read] pos=%08x len=%08x dst=%08x first=%02x%02x%02x%02x\n",
+            (U32)f->Position, length, destination, b0, b1, b2, b3);
+    }
+  }
   if (write) {
     if (!f->Writable || f->Position + length > 0x80000u)
       return FALSE;

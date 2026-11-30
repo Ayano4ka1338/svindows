@@ -7,6 +7,7 @@
 #include <svindows/Mm.h>
 #include <svindows/Multiboot2.h>
 #include <svindows/Gfx.h>
+#include <svindows/Ke.h>
 #include <string.h>
 
 BOOLEAN MmFindMultibootModule(UINT64 mb_info_phys, const char *name,
@@ -19,6 +20,10 @@ BOOLEAN MmFindMultibootModule(UINT64 mb_info_phys, const char *name,
     if (hdr->total_size < sizeof(*hdr) + sizeof(MB_TAG) ||
         hdr->total_size > ~(UINT64)0 - mb_info_phys)
         return FALSE;
+    BOOLEAN trace_initrd = strcmp(name, "initrd.fat") == 0;
+    if (trace_initrd)
+        KeLog("[mb2-module-scan] mbi=%08lx total=%u\n",
+              (unsigned long)mb_info_phys, hdr->total_size);
     UINT64 end = mb_info_phys + hdr->total_size;
     SIZE_T name_size = strlen(name);
     for (UINT64 cursor = mb_info_phys + sizeof(*hdr);
@@ -26,6 +31,9 @@ BOOLEAN MmFindMultibootModule(UINT64 mb_info_phys, const char *name,
         MB_TAG *tag = (MB_TAG *)MmPhysToVirt(cursor);
         if (tag->size < sizeof(*tag) || tag->size > end - cursor)
             return FALSE;
+        if (trace_initrd)
+            KeLog("[mb2-module-scan] tag=%u size=%u at=%08lx\n",
+                  tag->type, tag->size, (unsigned long)cursor);
         if (tag->type == MB_TAG_TYPE_END)
             return FALSE;
         if (tag->type == MB_TAG_TYPE_MODULE &&
@@ -35,6 +43,9 @@ BOOLEAN MmFindMultibootModule(UINT64 mb_info_phys, const char *name,
                 const char *cmd = module->command_line;
                 UINT32 cmd_size = tag->size -
                     (UINT32)__builtin_offsetof(MB_TAG_MODULE, command_line);
+                if (trace_initrd)
+                    KeLog("[mb2-module-scan] module=%08x..%08x cmd-size=%u cmd=%s\n",
+                          module->start, module->end, cmd_size, cmd);
                 BOOLEAN matches = FALSE;
                 for (UINT32 i = 0; name_size && i + name_size <= cmd_size; i++) {
                     SIZE_T j = 0;

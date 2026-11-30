@@ -946,8 +946,8 @@ static NTSTATUS create_process_captured(const char *filename,
                DosIsImage(filename, image_data, image_size)) {
         PVOID dos_context = NULL;
         status = DosCreateVm(image_data, image_size, command, &dos_context);
-        ExFreePool(image_data);
         if (NT_SUCCESS(status)) {
+            image_data = NULL; /* DOS VM owns the loaded file buffer. */
             thread = KeCreateKernelThreadForProcess(&object->Process,
                        object->Name, DosRun, dos_context, &object->Header,
                        object->Process.BasePriority);
@@ -955,6 +955,8 @@ static NTSTATUS create_process_captured(const char *filename,
                 DosDestroyVm(dos_context);
                 status = STATUS_NO_MEMORY;
             }
+        } else {
+            ExFreePool(image_data);
         }
     } else {
         if (trace) PsTraceProcessLaunch("4 PE loader", NULL);

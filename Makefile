@@ -6,7 +6,7 @@ HOSTCC  ?= clang
 
 CONFIG ?= release
 FAT_FAULT_AFTER ?= -1
-INITRD_SIZE_MB ?= 640
+INITRD_SIZE_MB ?= 320
 # Use the multiprocessor scheduler by default. `make SMP=0` keeps a UP build
 # available for firmware and hardware where AP startup is unavailable.
 SMP ?= 1
@@ -44,8 +44,13 @@ LIMINE_FILES := limine-bin/BOOTX64.EFI limine-bin/limine-bios-cd.bin \
 
 .DEFAULT_GOAL := all
 
+# Optional DOS disk image, copied into the boot volume and selected as the
+# initial DOS program (same interface as the Windows 95 work tree).
+IMG ?=
+DOS_BOOT_IMAGE ?= $(IMG)
+DOS_IMAGE_CONFIG := $(BUILD)/.dos-image-config
 # The PE to start after boot: the command processor, the normal system shell.
-PROGRAM ?= cmd.exe
+PROGRAM ?= $(if $(DOS_BOOT_IMAGE),$(notdir $(DOS_BOOT_IMAGE)),cmd.exe)
 CMDLINE ?= $(PROGRAM)
 
 # Freestanding, higher-half (-mcmodel=kernel), no FP/SIMD in the kernel, no red
@@ -279,6 +284,10 @@ $(DOS_COMPAT_STAMP): .FORCE
 	@printf '%s\n' '$(DOS_COMPAT_REV)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 $(DOS_COMPAT_OBJECTS) $(DOS_TESTS) $(INITRD): $(DOS_COMPAT_STAMP)
+$(DOS_IMAGE_CONFIG): .FORCE
+	@mkdir -p $(BUILD)
+	@printf '%s\n' '$(abspath $(DOS_BOOT_IMAGE))|$(PROGRAM)|$(INITRD_SIZE_MB)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 
 $(OBJ) $(NTDLL) $(KERNEL32) $(ADVAPI32) $(MSVCRT) $(CRT0) $(CMD) $(CMDUTIL) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(CONTROL_OBJ) $(NOTEPAD) $(CALC): $(BUILD_CONFIG)
 
@@ -288,8 +297,10 @@ $(BUILD)/%.c.o: %.c
 
 
 ifneq ($(PROGRAM),cmd.exe)
+ifeq ($(DOS_BOOT_IMAGE),)
 IMAGE_PROGRAM := $(BUILD)/$(PROGRAM)
 IMAGE_PROGRAM_INPUTS := $(IMAGE_PROGRAM)
+endif
 endif
 
 # PROGRAM is supplied through CFLAGS, which make does not otherwise track.
@@ -606,7 +617,7 @@ $(ALPINE_APK): tools/StageAlpineApk.py tools/alpine-apk.lock.json tools/AlpineFe
 $(DOS_TESTS): tools/BuildDosTests.py
 	python3 $< $(BUILD)/dos-tests
 
-$(INITRD): Makefile etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
+$(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
 	@mkdir -p $(BUILD)
 # Include the offline Alpha client and Mesa's software OpenGL stack while
 # keeping the initrd small enough for a contiguous Multiboot2 allocation.
@@ -657,6 +668,7 @@ $(INITRD): Makefile etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_B
 	mcopy -i $(INITRD) user/d/win3.bat ::DOS/WIN3.BAT
 	mcopy -i $(INITRD) user/d/win3x.bat ::DOS/WIN3X.BAT
 	mcopy -i $(INITRD) user/d/win7x.bat ::DOS/WIN7X.BAT
+	mcopy -i $(INITRD) user/d/win2.x.img ::
 	mcopy -i $(INITRD) user/d/xwin/XWIN.EXE ::WINDOWS3/XWIN.EXE
 	mmd -i $(INITRD) ::TESTS
 	mcopy -i $(INITRD) $(BUILD)/dos-tests/COMSMOKE.COM ::TESTS/COMSMOKE.COM
@@ -718,6 +730,9 @@ $(INITRD): Makefile etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_B
 	for d in var var/log var/cache var/cache/apk; do \
 	    mdir -i $(INITRD) "::$$d" >/dev/null 2>&1 || mmd -i $(INITRD) "::$$d"; \
 	done
+	if [ -n "$(DOS_BOOT_IMAGE)" ]; then \
+	  mcopy -o -i $(INITRD) "$(DOS_BOOT_IMAGE)" ::$(PROGRAM); \
+	fi
 	if [ -n "$(IMAGE_PROGRAM)" ]; then mcopy -i $(INITRD) $(IMAGE_PROGRAM) ::$(PROGRAM); fi
 
 	@echo "  INITRD $(INITRD)"

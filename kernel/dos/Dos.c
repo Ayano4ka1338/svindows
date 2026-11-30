@@ -23,6 +23,49 @@ static BOOLEAN dos_command_is_win100_bin(const char *command) {
   return TRUE;
 }
 
+static BOOLEAN dos_command_is_raw_image(const char *command) {
+  if (!command) return FALSE;
+  const char *start = command;
+  while (*start == ' ' || *start == '\t') start++;
+  if (*start == '"') start++;
+  const char *end = start;
+  while (*end && *end != '"' && *end != ' ' && *end != '\t') end++;
+  const char *base = start;
+  for (const char *p = start; p < end; p++)
+    if (*p == '\\' || *p == '/') base = p + 1;
+  if ((SIZE_T)(end - base) < 4u) return FALSE;
+  const char *ext = end - 4;
+  return ext[0] == '.' && (ext[1] == 'I' || ext[1] == 'i') &&
+         (ext[2] == 'M' || ext[2] == 'm') &&
+         (ext[3] == 'G' || ext[3] == 'g');
+}
+
+static BOOLEAN dos_is_raw_boot_image(const char *command, const U8 *image,
+                                     SIZE_T size) {
+  return dos_command_is_raw_image(command) && image && size >= 512u &&
+         image[510] == 0x55u && image[511] == 0xaau;
+}
+
+static BOOLEAN dos_image_has_root_file(const U8 *image, SIZE_T size,
+                                       const char name[8], const char ext[3]) {
+  if (!image || size < 512u) return FALSE;
+  U32 reserved = (U32)image[14] | ((U32)image[15] << 8);
+  U32 fats = image[16];
+  U32 sectors_per_fat = (U32)image[22] | ((U32)image[23] << 8);
+  U32 root_entries = (U32)image[17] | ((U32)image[18] << 8);
+  U32 root = (reserved + fats * sectors_per_fat) * 512u;
+  U32 root_bytes = root_entries * 32u;
+  if (root > size || root_bytes > size - root) return FALSE;
+  for (U32 offset = root; offset < root + root_bytes; offset += 32u) {
+    const U8 *entry = image + offset;
+    if (!entry[0]) break;
+    if (entry[0] == 0xe5u || entry[11] == 0x0fu) continue;
+    if (!memcmp(entry, name, 8u) && !memcmp(entry + 8u, ext, 3u))
+      return TRUE;
+  }
+  return FALSE;
+}
+
 static BOOLEAN dos_command_is_windows31(const char *command) {
   if (!command) return FALSE;
   const char *start = command;
@@ -68,11 +111,20 @@ BOOLEAN DosImageIsDos4g(const U8 *image, U32 size) {
 
 U16 free_paragraphs_from(U16 start) {
   U16 end = 0xa000;
+  BOOLEAN followed_by_block = FALSE;
   for (unsigned i = 0; i < DOS_MAX_BLOCKS; i++)
     if (current()->Blocks[i].Used && current()->Blocks[i].Segment >= start &&
-        current()->Blocks[i].Segment < end)
+        current()->Blocks[i].Segment < end) {
       end = current()->Blocks[i].Segment;
-  return end > start ? end - start : 0;
+      followed_by_block = TRUE;
+    }
+  /* Each allocated DOS block has its MCB in the paragraph immediately
+   * before Segment. DOSBox's MCB walker stops at that MCB, so that paragraph
+   * cannot be reported as free memory to AH=48h/AH=4Ah callers. */
+  if (end <= start) return 0;
+  U16 free = (U16)(end - start);
+  if (followed_by_block && free) free--;
+  return free;
 }
 U16 dos_largest_free(void) {
   U32 start = PSP + current()->InitialParagraphs + 1u, best = 0;
@@ -106,7 +158,11 @@ U16 dos_alloc(U16 paragraphs) {
    * returned data segment. Keep allocations beyond the initial PSP's MCB. */
   U32 start = PSP + current()->InitialParagraphs + 1u;
   U32 selected = 0, selected_gap = 0xffffffffu;
-  U16 strategy = vm->DosAllocationStrategy;
+  /* DOSBox honors the low six bits as first/best/last-fit and treats the
+   * UMB bits as a preference. This VM has no linked UMB chain, so use the
+   * requested conventional-memory fit while retaining the guest-visible
+   * full strategy value for INT 21h/58h queries. */
+  U16 strategy = vm->DosAllocationStrategy & 0x003fu;
   while (start < 0x9fffu) {
     U32 next = 0x9fffu;
     DOS_BLOCK *occupied = 0;
@@ -263,6 +319,8 @@ BOOLEAN DosIsImage(const char *filename, const UINT8 *image, SIZE_T size) {
     }
     return TRUE;
   }
+  if (dos_is_raw_boot_image(filename, image, size))
+    return TRUE;
   SIZE_T n = 0;
   while (filename[n])
     n++;
@@ -273,7 +331,7 @@ BOOLEAN DosIsImage(const char *filename, const UINT8 *image, SIZE_T size) {
          (ext[2] == 'O' || ext[2] == 'o') && (ext[3] == 'M' || ext[3] == 'm');
 }
 
-NTSTATUS DosCreateVm(const UINT8 *image, SIZE_T size, const char *command,
+NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
                      PVOID *out) {
   *out = NULL;
   if (size > 0xffffffffu)
@@ -282,9 +340,11 @@ NTSTATUS DosCreateVm(const UINT8 *image, SIZE_T size, const char *command,
   if (!vm)
     return STATUS_NO_MEMORY;
   memset(vm, 0, sizeof(*vm));
+  vm->SourceImage = image;
   BOOLEAN windows31 = dos_command_is_windows31(command) ||
       (KeGetCurrentThread()->Process && dos_command_is_windows31(
           KeGetCurrentThread()->Process->CurrentDirectory));
+  vm->DosWindows31 = windows31;
   vm->CountryCode = 1; /* DOS default country: United States */
   vm->CurrentPsp = PSP;
   vm->ImageSize = (U32)size;
@@ -297,6 +357,7 @@ NTSTATUS DosCreateVm(const UINT8 *image, SIZE_T size, const char *command,
   vm->Dos4gImage = DosImageIsDos4g(image, (U32)size);
   vm->FpuControl = 0x037f; /* reset x87 control word */
   vm->VideoMode = 3; /* 80x25 color text mode */
+  vm->VideoDisplayMode = 3;
   vm->PicMasterMask = 0xfcu; /* BIOS leaves PIT and keyboard IRQs enabled */
   vm->PicSlaveMask = 0xffu;
   vm->PicMasterVectorBase = 0x08u;
@@ -373,7 +434,7 @@ NTSTATUS DosCreateVm(const UINT8 *image, SIZE_T size, const char *command,
   /* Each BIOS/DOS entry needs its own stable address: extenders save IVT
    * pointers and call them later with DPMI 0301/0302. */
   static const U8 builtin_vectors[] = {
-    0x09, 0x10, 0x11, 0x12, 0x15, 0x16, 0x1a, 0x20, 0x21, 0x28, 0x29, 0x2f, 0x31, 0x33
+    0x09, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x1a, 0x20, 0x21, 0x28, 0x29, 0x2f, 0x31, 0x33
   };
   for (unsigned i = 0; i < sizeof(builtin_vectors); i++) {
     unsigned vector = builtin_vectors[i];
@@ -402,8 +463,86 @@ NTSTATUS DosCreateVm(const UINT8 *image, SIZE_T size, const char *command,
   /* Install and initialize the resident DOS mouse interface before the
    * program starts. Windows 1.x checks the INT 33h vector while loading. */
   DosMouseInitialize(vm);
-  int ok = load(image, (U32)size, p);
-  if (ok) {
+  int raw_boot = dos_is_raw_boot_image(command, image, size);
+  int ok;
+  if (raw_boot) {
+    /* DOSBox boots small images as floppy A: and larger images as hard disk
+     * C:.  Use the BPB geometry where available so DOS 3.x floppy images
+     * (including the Windows 2.x setup disk) see the same BIOS device. */
+    vm->BootDisk = image;
+    vm->BootDiskSize = (U32)size;
+    vm->BootDiskSectors = (U32)(size / 512u);
+    BOOLEAN floppy_image = vm->BootDiskSectors <= 2880u;
+    vm->DosWindows2 = floppy_image &&
+        dos_image_has_root_file(image, size, "WIN200  ", "BIN");
+    vm->BootDrive = floppy_image ? 0x00u : 0x80u;
+    if (floppy_image) {
+      U16 bpb_sectors = (U16)(image[24] | ((U16)image[25] << 8));
+      U16 bpb_heads = (U16)(image[26] | ((U16)image[27] << 8));
+      vm->BootDiskSectorsPerTrack =
+          bpb_sectors && bpb_sectors <= 63u ? bpb_sectors : 18u;
+      vm->BootDiskHeads = bpb_heads && bpb_heads <= 2u ? bpb_heads : 2u;
+    } else {
+      vm->BootDiskSectorsPerTrack = 63u;
+      vm->BootDiskHeads = 16u;
+    }
+    U32 cylinders = (vm->BootDiskSectors +
+        vm->BootDiskHeads * vm->BootDiskSectorsPerTrack - 1u) /
+        (vm->BootDiskHeads * vm->BootDiskSectorsPerTrack);
+    if (!cylinders) cylinders = 1u;
+    if (cylinders > 1024u) cylinders = 1024u;
+    vm->BootDiskCylinders = (U16)cylinders;
+    /* A floppy DOS 3.3 boot disk reports 3.30 to its boot-time utilities;
+     * the Windows 95 hard disk image contains DOS 7.10. */
+    vm->DosVersion = floppy_image ? 0x1e03u : 0x0a07u;
+    const char *disk_path = command;
+    while (*disk_path == ' ' || *disk_path == '\t') disk_path++;
+    BOOLEAN quoted_path = *disk_path == '"';
+    if (quoted_path) disk_path++;
+    U32 path_length = 0;
+    while (disk_path[path_length] && path_length < sizeof(vm->BootDiskPath) - 1u &&
+           (quoted_path ? disk_path[path_length] != '"' :
+                          disk_path[path_length] != ' ' && disk_path[path_length] != '\t'))
+      path_length++;
+    char raw_path[260];
+    if (path_length && path_length < sizeof(raw_path)) {
+      memcpy(raw_path, disk_path, path_length);
+      raw_path[path_length] = 0;
+      PKPROCESS process = KeGetCurrentThread()->Process;
+      const char *cwd = process ? process->CurrentDirectory : "C:\\";
+      if (!IoResolveDosPathKernel(raw_path, cwd, vm->BootDiskPath))
+        vm->BootDiskPath[0] = 0;
+    }
+    memcpy(vm->Memory + 0x7c00u, image, 512u);
+    vm->Segments[CS] = vm->Segments[DS] = vm->Segments[ES] =
+        vm->Segments[SS] = 0;
+    vm->Ip = 0x7c00u;
+    /* DOSBox 0.74's BOOT path enters the image at 0000:7c00 with a safe
+     * stack at 7000:0100 and CX=1. Keep the real and 32-bit register views
+     * initialized consistently before the first guest instruction. */
+    vm->Segments[SS] = 0x7000u;
+    vm->Registers[SP] = 0x0100u;
+    vm->Registers[DX] = vm->BootDrive;
+    vm->Registers[BX] = 0x7c00u;
+    vm->Registers[CX] = 1u;
+    vm->Registers32[SP] = 0x00000100u;
+    vm->Registers32[DX] = vm->BootDrive;
+    vm->Registers32[BX] = 0x00007c00u;
+    vm->Registers32[CX] = 1u;
+    /* Match DOSBox 0.74 BIOS_SetupDisks: its BDA hard-disk count starts at
+     * two even when only one image is attached. Windows 95 IOS consults the
+     * BDA separately from INT 13h/AH=08 while enumerating storage devices. */
+    vm->Memory[0x475u] = floppy_image ? 0u : 2u;
+    if (floppy_image) vm->Memory[0x410u] |= 0x01u; /* floppy installed */
+    ok = TRUE;
+    KeLog("[dos] DOSBox-compatible raw boot: %u sectors, CHS %u/%u/%u, DL=%02x SS:SP=%04x:%04x CX=%04x\n",
+          vm->BootDiskSectors, vm->BootDiskCylinders,
+          vm->BootDiskHeads, vm->BootDiskSectorsPerTrack, vm->BootDrive,
+          vm->Segments[SS], vm->Registers[SP], vm->Registers[CX]);
+  } else {
+    ok = load(image, (U32)size, p);
+  }
+  if (ok && !raw_boot) {
     for (unsigned vector = 0x22u; vector <= 0x24u; vector++) {
       U16 field = (U16)(0x0au + (vector - 0x22u) * 4u);
       ww(PSP, field, rw(0, (U16)(vector * 4u)));
@@ -456,6 +595,13 @@ void DosDestroyVm(PVOID context) {
   DosJitDestroy(vm);
   DosVideoStop(vm);
   DosXClose(vm);
+  if (vm->BootDiskDirty && vm->BootDiskPath[0] && vm->SourceImage) {
+    NTSTATUS status = FatStoreFile(vm->BootDiskPath, vm->SourceImage,
+                                   vm->BootDiskSize, FALSE);
+    if (!NT_SUCCESS(status))
+      KeLog("[dos] boot image writeback failed: %08x\n", status);
+  }
+  if (vm->SourceImage) ExFreePool(vm->SourceImage);
   if (!vm->XSession) ConRedraw();
   if (vm->SbDmaAllocationPhysical != MM_INVALID_PHYS)
     MmFreePages(vm->SbDmaAllocationPhysical, 32);
@@ -484,20 +630,6 @@ U8 run_vm(DOS_VM *vm) {
      * cooperative yield is only a long-run safety valve for unusual systems
      * where the timer is masked. The batch size divides this interval. */
     if (!(vm->Steps & 0xfffffu)) {
-      U32 trace_linear = (((U32)vm->Segments[CS] << 4) + (vm->ProtectedMode ? vm->Eip : vm->Ip)) & 0xfffffu;
-      KeLog("[dos] progress steps=%08x pm=%u cs=%04x ip=%08x ax=%08x\n",
-            vm->Steps, vm->ProtectedMode, vm->Segments[CS],
-            vm->ProtectedMode ? vm->Eip : vm->Ip,
-            vm->ProtectedMode ? vm->Registers32[0] : vm->Registers[0]);
-      if (!vm->ProtectedMode) {
-        KeLog("[dos] trace ds=%04x es=%04x ss:sp=%04x:%04x si=%04x di=%04x bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
-              vm->Segments[DS], vm->Segments[ES], vm->Segments[SS], vm->Registers[SP],
-              vm->Registers[SI], vm->Registers[DI], vm->Memory[trace_linear],
-              vm->Memory[(trace_linear + 1) & 0xfffffu], vm->Memory[(trace_linear + 2) & 0xfffffu],
-              vm->Memory[(trace_linear + 3) & 0xfffffu], vm->Memory[(trace_linear + 4) & 0xfffffu],
-              vm->Memory[(trace_linear + 5) & 0xfffffu], vm->Memory[(trace_linear + 6) & 0xfffffu],
-              vm->Memory[(trace_linear + 7) & 0xfffffu]);
-      }
       KeYield();
     }
   }

@@ -14,10 +14,10 @@ typedef UINT32 U32;
 typedef UINT64 U64;
 
 #define DOS_REAL_MEMORY_SIZE 0x100000u
-#define MEM_SIZE 0x02000000u /* 32 MiB flat-memory space for DOS extenders */
+#define MEM_SIZE 0x04000000u /* 64 MiB */
 #define DOS_DPMI_MAX_BLOCKS 128u
-#define DOS_XMS_CAPACITY (16u * 1024u * 1024u)
 #define DOS_XMS_BASE 0x00110000u /* Above the HMA reserved by XMS. */
+#define DOS_XMS_CAPACITY (MEM_SIZE - DOS_XMS_BASE)
 #define DOS_XMS_MAX_HANDLES 64u
 #define DOS_MAX_HANDLES 64u
 #define DOS_HW_POLL_INTERVAL 128u
@@ -114,7 +114,8 @@ typedef struct _DOS_DPMI_BLOCK {
 
 typedef struct _DOS_XMS_BLOCK {
   U32 Base, Size;
-  BOOLEAN Used, Locked;
+  BOOLEAN Used;
+  U8 LockCount;
 } DOS_XMS_BLOCK;
 
 typedef struct _DOS_TABLE_REGISTER {
@@ -122,12 +123,28 @@ typedef struct _DOS_TABLE_REGISTER {
   U16 Limit;
 } DOS_TABLE_REGISTER;
 
+typedef struct _DOS_PAGE_CACHE_ENTRY {
+  U32 LinearPage, PhysicalPage, Pde, Pte;
+  U8 Valid, User, Writable;
+} DOS_PAGE_CACHE_ENTRY;
+
 typedef struct _DOS_VM {
   U8 *Memory;
+  U8 *SourceImage; /* owned file buffer retained for a raw boot disk */
+  U8 *BootDisk;
+  U32 BootDiskSize, BootDiskSectors;
+  U16 BootDiskHeads, BootDiskSectorsPerTrack, BootDiskCylinders;
+  U8 BootDrive;
+  BOOLEAN BootDiskDirty;
+  char BootDiskPath[260];
   U16 Registers[8], Segments[6], Ip, Flags;
   U32 Registers32[8];
   U64 MmxRegisters[8];
-  U32 Eip, Eflags, Cr0;
+  U32 XmmRegisters[8][4];
+  U32 Eip, Eflags, Cr0, Cr2, Cr3, Cr4;
+  U32 DebugRegisters[8];
+  U32 TestRegisters[2]; /* 386 TR6/TR7, used by the VMM compatibility probe. */
+  DOS_PAGE_CACHE_ENTRY PageCache[64];
   U16 FpuControl, FpuStatus;
   BOOLEAN FpuInitialized; /* host x87 state has been initialized for this DOS thread */
   BOOLEAN FpuTraceLogged; /* one-time guest SS:SP diagnostic for first x87 instruction */
@@ -164,13 +181,17 @@ typedef struct _DOS_VM {
   U16 InitialParagraphs;
   U16 DosAllocationStrategy;
   U16 CurrentPsp; /* DOS current process, switchable by INT 21h/50h. */
+  U16 DosExecVm, DosExecDataSegment, DosExecDataOffset;
   U16 CountryCode;
   U32 ImageSize, ImageHash;
   U16 DosVersion; /* INT 21h/AH=30 compatibility version (AL major, AH minor). */
+  BOOLEAN DosWindows31; /* Windows 3.1 draws its cursor through GDI/MOUSE.DRV. */
+  BOOLEAN DosWindows2; /* Windows 2 draws its cursor into guest video memory. */
   U8 InDosCount; /* DOS-visible SDA byte returned by INT 21h/AH=34h. */
   BOOLEAN Dos4gImage;
   U8 CtrlBreak;
   U8 VideoMode;
+  U8 VideoDisplayMode; /* Mode currently scanned out; may differ on preserve-mode BIOS calls. */
   U8 VgaDac[768];
   U8 VgaPlanes[4][65536];
   U8 VgaLatches[4];
@@ -212,6 +233,9 @@ typedef struct _DOS_VM {
   U8 PicMasterMask, PicSlaveMask;
   U8 PicMasterVectorBase, PicSlaveVectorBase;
   U8 PicMasterInitStep, PicSlaveInitStep;
+  U8 PicIrr[2], PicIsr[2], PicCommandReadIsr[2];
+  U8 PicSpecialMask[2];
+  U8 PicEdgeLevelControl[2];
   U8 PitControl, PitReadPhase, PitWritePhase, PitLowByte;
   U16 PitReload, PitLatch;
   U8 PitLatched;
@@ -253,6 +277,7 @@ typedef struct _DOS_VM {
   U32 Steps;
   U32 CurrentInstructionIp;
   U8 CurrentOpcode;
+  U8 CurrentRepeatPrefix;
   U8 InterruptShadow;
   U32 HardwarePollDeadline;
   U32 HardwarePollCountdown; /* compatibility mirror for native JIT probes */
@@ -285,6 +310,19 @@ U8 DosVideoReadMemory(DOS_VM *vm, U32 linear);
 void DosVideoWriteMemory(DOS_VM *vm, U32 linear, U8 value);
 static inline U8 rb(U16 s, U32 o) {
   U32 linear = addr(s, o);
+  if (linear >= MEM_SIZE) {
+    static U32 out_of_range_reads;
+    if (current()->BootDisk && out_of_range_reads++ < 16u) {
+      U32 pc = ((U32)seg[CS] << 4) + ip;
+      KeLog("[dos-memory-oob-read] at=%04x:%08x linear=%08x cs:ip=%04x:%08x op=%02x%02x%02x%02x pm=%u DS:ES=%04x:%04x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x\n",
+            s, o, linear, seg[CS], ip,
+            pc < MEM_SIZE ? mem[pc] : 0, pc + 1u < MEM_SIZE ? mem[pc + 1u] : 0,
+            pc + 2u < MEM_SIZE ? mem[pc + 2u] : 0, pc + 3u < MEM_SIZE ? mem[pc + 3u] : 0,
+            current()->ProtectedMode, seg[DS], seg[ES], r32[AX], r32[BX],
+            r32[CX], r32[DX], r32[SI], r32[DI]);
+    }
+    return 0;
+  }
   return linear >= 0xa0000u && linear < 0xb0000u ? DosVideoReadMemory(current(), linear) : mem[linear];
 }
 static inline U16 rw(U16 s, U32 o) {
@@ -293,12 +331,109 @@ static inline U16 rw(U16 s, U32 o) {
 static inline void wb(U16 s, U32 o, U8 v) {
   U32 linear = addr(s, o);
   DOS_VM *vm = current();
+  if (linear >= MEM_SIZE) {
+    static U32 out_of_range_writes;
+    if (vm->BootDisk && out_of_range_writes++ < 16u) {
+      U32 pc = ((U32)seg[CS] << 4) + ip;
+      KeLog("[dos-memory-oob-write] at=%04x:%08x linear=%08x value=%02x cs:ip=%04x:%08x op=%02x%02x%02x%02x pm=%u DS:ES=%04x:%04x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x\n",
+            s, o, linear, v, seg[CS], ip,
+            pc < MEM_SIZE ? mem[pc] : 0, pc + 1u < MEM_SIZE ? mem[pc + 1u] : 0,
+            pc + 2u < MEM_SIZE ? mem[pc + 2u] : 0, pc + 3u < MEM_SIZE ? mem[pc + 3u] : 0,
+            vm->ProtectedMode, seg[DS], seg[ES], r32[AX], r32[BX], r32[CX],
+            r32[DX], r32[SI], r32[DI]);
+    }
+    return;
+  }
+  if (vm->BootDisk && (linear == 0x3375u || linear == 0x474bu)) {
+    static U32 probe3375_writes, probe474b_writes;
+    U32 *counter = linear == 0x3375u ? &probe3375_writes : &probe474b_writes;
+    if ((*counter)++ < 128u) {
+      U32 pc = ((U32)seg[CS] << 4) + ip;
+      KeLog("[dos-w95-v86-state-byte-write] step=%08x from=%04x:%08x dest=%04x:%08x linear=%08x value=%02x before=%02x%02x%02x%02x%02x%02x%02x%02x op=%02x%02x%02x%02x AX=%04x BX=%04x CX=%04x DX=%04x SI=%04x DI=%04x DS:ES=%04x:%04x SS:SP=%04x:%04x\n",
+            vm->Steps, seg[CS], ip, s, o, linear, v,
+            pc >= 8u ? mem[pc - 8u] : 0, pc >= 7u ? mem[pc - 7u] : 0,
+            pc >= 6u ? mem[pc - 6u] : 0, pc >= 5u ? mem[pc - 5u] : 0,
+            pc >= 4u ? mem[pc - 4u] : 0, pc >= 3u ? mem[pc - 3u] : 0,
+            pc >= 2u ? mem[pc - 2u] : 0, pc >= 1u ? mem[pc - 1u] : 0,
+            pc < MEM_SIZE ? mem[pc] : 0, pc + 1u < MEM_SIZE ? mem[pc + 1u] : 0,
+            pc + 2u < MEM_SIZE ? mem[pc + 2u] : 0, pc + 3u < MEM_SIZE ? mem[pc + 3u] : 0,
+            r[AX], r[BX], r[CX], r[DX], r[SI], r[DI], seg[DS], seg[ES], seg[SS], r[SP]);
+    }
+  }
+  if (vm->BootDisk && linear >= 0xd3000u && linear < 0xd6000u) {
+    static U32 vmm32_region_writes;
+    if (vmm32_region_writes++ < 24u)
+      KeLog("[dos-w95-vmm32-region-write] step=%08x from=%04x:%08x linear=%08x value=%02x\n",
+            vm->Steps, seg[CS], ip, linear, v);
+  }
+  if (vm->BootDisk && linear >= 0xff00u && linear < 0x10000u) {
+    static U32 low_boot_data_writes;
+    if (low_boot_data_writes++ < 32u)
+      KeLog("[dos-w95-low-data-write] step=%08x from=%04x:%08x linear=%08x value=%02x DS:ES=%04x:%04x SS:SP=%04x:%04x\n",
+            vm->Steps, seg[CS], ip, linear, v, seg[DS], seg[ES], seg[SS], r[SP]);
+  }
+  if (vm->BootDisk && linear >= 0x0760u && linear < 0x0780u) {
+    static U32 low_callback_writes;
+    if (low_callback_writes++ < 32u || (v && low_callback_writes < 128u))
+      KeLog("[dos-w95-low-callback-write] step=%08x from=%04x:%08x linear=%08x value=%02x DS:ES=%04x:%04x SS:SP=%04x:%04x\n",
+            vm->Steps, seg[CS], ip, linear, v, seg[DS], seg[ES], seg[SS], r[SP]);
+  }
+  if (vm->BootDisk &&
+      ((linear >= 0x3375u && linear <= 0x3375u) ||
+       (linear >= 0x474bu && linear <= 0x474bu) ||
+       (linear >= 0x5a10u && linear < 0x5a40u) ||
+       (linear >= 0x5c80u && linear < 0x5cc8u))) {
+    static U32 v86_state_writes;
+    if (v86_state_writes++ < 128u)
+      KeLog("[dos-w95-v86-state-write] step=%08x from=%04x:%08x linear=%08x value=%02x DS:ES=%04x:%04x SS:SP=%04x:%04x\n",
+            vm->Steps, seg[CS], ip, linear, v, seg[DS], seg[ES], seg[SS], r[SP]);
+  }
   if (linear >= 0xa0000u && linear < 0xb0000u)
     DosVideoWriteMemory(vm, linear, v);
   else {
     mem[linear] = v;
-    if (vm->VideoMode >= 4u && vm->VideoMode <= 6u &&
-        linear >= 0xb8000u && linear < 0xbc000u)
+    if (vm->BootDisk && linear >= 0x0810u && linear <= 0x0813u) {
+      static U32 dosmgr_pointer_write_logs;
+      if (dosmgr_pointer_write_logs++ < 32u)
+        KeLog("[dos-w95-dosmgr-ptr-write] step=%08x at=%04x:%08x linear=%08x value=%02x\n",
+              vm->Steps, vm->Segments[CS], vm->Ip, linear, v);
+    }
+    if (vm->BootDisk && linear >= 0x68be0u && linear < 0x72be0u) {
+      static U32 vmm32_memory_write_logs;
+      if (vmm32_memory_write_logs++ < 32u)
+        KeLog("[dos-w95-vmm32-write] step=%08x at=%04x:%08x linear=%08x value=%02x\n",
+              vm->Steps, vm->Segments[CS], vm->Ip, linear, v);
+    }
+    if (vm->BootDisk && linear >= 0x20u && linear <= 0x23u) {
+      static U32 timer_vector_write_logs;
+      if (timer_vector_write_logs++ < 64u)
+        KeLog("[dos-ivt08-write] step=%08x at=%04x:%04x linear=%04x byte=%02x vector=%04x:%04x ss:sp=%04x:%04x\n",
+              vm->Steps, vm->Segments[CS], vm->Ip, linear, v,
+              (U16)(vm->Memory[0x22u] | ((U16)vm->Memory[0x23u] << 8)),
+              (U16)(vm->Memory[0x20u] | ((U16)vm->Memory[0x21u] << 8)),
+              vm->Segments[SS], vm->Registers[SP]);
+      if (linear == 0x23u && v == 0x22u && vm->Memory[0x22u] == 0x22u &&
+          vm->Memory[0x20u] == 0xdeu && vm->Memory[0x21u] == 0x02u)
+        KeLog("[dos-ivt08-install] step=%08x ds:dx=%04x:%04x es:di=%04x:%04x si=%04x cx=%04x ax=%04x code=%02x %02x %02x %02x %02x %02x handler=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+              vm->Steps, vm->Segments[DS], vm->Registers[DX],
+              vm->Segments[ES], vm->Registers[DI], vm->Registers[SI],
+              vm->Registers[CX], vm->Registers[AX],
+              vm->Memory[0x9d090u + 0x02dcu], vm->Memory[0x9d090u + 0x02ddu],
+              vm->Memory[0x9d090u + 0x02deu], vm->Memory[0x9d090u + 0x02dfu],
+              vm->Memory[0x9d090u + 0x02e0u], vm->Memory[0x9d090u + 0x02e1u],
+              vm->Memory[0x224feu], vm->Memory[0x224ffu],
+              vm->Memory[0x22500u], vm->Memory[0x22501u],
+              vm->Memory[0x22502u], vm->Memory[0x22503u],
+              vm->Memory[0x22504u], vm->Memory[0x22505u]);
+    }
+    if (vm->BootDisk && linear >= 0x224feu && linear <= 0x22505u) {
+      static U32 timer_handler_write_logs;
+      if (timer_handler_write_logs++ < 96u)
+        KeLog("[dos-ivt08-handler-write] step=%08x at=%04x:%04x linear=%05x byte=%02x\n",
+              vm->Steps, vm->Segments[CS], vm->Ip, linear, v);
+    }
+    if (((vm->VideoMode >= 4u && vm->VideoMode <= 6u) ||
+         vm->VideoMode <= 3u) && linear >= 0xb8000u && linear < 0xbc000u)
       vm->VideoDirty = TRUE;
   }
 }

@@ -142,6 +142,7 @@ typedef uint64_t U64;
 #define AX 0
 #define CX 1
 #define BX 3
+#define DX 2
 #define SI 6
 #define DI 7
 #define TRUE 1
@@ -155,9 +156,11 @@ typedef struct { U8 mod, reg, rm, is_reg, segment; U32 offset; } PM_MOD;
 typedef struct {
   DOS_DESCRIPTOR SegmentCache[6];
   U16 Segments[6], Registers[8];
-  U32 Registers32[8], Eip, Eflags, CurrentInstructionIp;
-  U8 CurrentOpcode, Running, VideoMode, VgaSequencer[5], PendingException;
+  U32 Registers32[8], Eip, Eflags, Cr0, Cr3, Cr4, CurrentInstructionIp, Steps;
+  void *BootDisk;
+  U8 CurrentOpcode, Running, VideoMode, VgaSequencer[5], PendingException, Cpl;
   U16 PendingExceptionError, DpmiHostSelector, DpmiPmVectorSelector[256];
+  U8 DpmiClient32, PicIrr[2], PicIsr[2];
   struct { U32 Base, Limit; } Idtr;
   int VideoDirty;
   U8 *Memory;
@@ -181,10 +184,20 @@ static void DosVideoWriteMemory(DOS_VM *vm, U32 linear, U8 value) {
   vm->VideoDirty = 1;
   vm->Memory[linear] = value;
 }
+static int dos_page_translate_range(DOS_VM *vm, U32 linear, U32 size,
+                                    int write_access, int execute_access,
+                                    U32 *physical) {
+  (void)vm;
+  (void)write_access; (void)execute_access;
+  if (linear >= MEM_SIZE || size > MEM_SIZE - linear) return 0;
+  *physical = linear; return 1;
+}
 '''
 fast_checks = r'''
 int main(void) {
   U32 linear = 0;
+  (void)&queue_invalid_opcode;
+  (void)&dos_pic_acknowledge_irq;
   cpu.Memory = arena;
   cpu.Running = 1;
 
@@ -291,13 +304,13 @@ int main(void) {
   assert(!pm_write_rm(&cpu, (PM_MOD){0,0,0,0,DS,0}, 16, 0x1234));
   U32 old_ip = cpu.Eip;
   assert(protected_fetch(&cpu, 1) == 0 && cpu.Eip == old_ip);
-  assert(!pm_irq_installed(&cpu, 8));
+  assert(!pm_irq_installed(&cpu, 8, 0));
   arena[0x1000 + 8 * 8 + 5] = 0xe6;
-  assert(pm_irq_installed(&cpu, 8));
+  assert(pm_irq_installed(&cpu, 8, 0));
   cpu.DpmiHostSelector = 0x20;
-  assert(!pm_irq_installed(&cpu, 8));
+  assert(pm_irq_installed(&cpu, 8, 0));
   cpu.DpmiPmVectorSelector[8] = 0x28;
-  assert(pm_irq_installed(&cpu, 8));
+  assert(pm_irq_installed(&cpu, 8, 0));
   return 0;
 }
 '''
@@ -401,3 +414,244 @@ with tempfile.TemporaryDirectory(prefix='sv-dos-jmp-') as directory:
                         '-Wall', '-Wextra', '-Werror', str(cfile), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 print('PASS DOS relative JMP forward, backward and IP wraparound')
+
+# Windows 95 VMM32 uses operand-size-prefixed PUSHAD/POPAD on a 16-bit stack.
+# Execute the production cases and verify the following RET sees its caller.
+stack_start = source.index('  case 0x60: {', source.index('inline void step_vm_body'))
+stack_end = source.index('  case 0x69:', stack_start)
+stack_prelude = r'''
+#include <stdint.h>
+#include <assert.h>
+typedef uint16_t U16;
+typedef uint32_t U32;
+#define AX 0
+#define CX 1
+#define DX 2
+#define BX 3
+#define SP 4
+#define BP 5
+#define SI 6
+#define DI 7
+static U16 r[8];
+static U32 r32[8];
+static unsigned char memory[65536];
+static void push(U16 value) {
+  r[SP] -= 2;
+  memory[r[SP]] = value; memory[(U16)(r[SP]+1)] = value >> 8;
+}
+static U16 pop(void) {
+  U16 value = memory[r[SP]] | (U16)memory[(U16)(r[SP]+1)] << 8;
+  r[SP] += 2; return value;
+}
+static void push32(U32 value) { push(value >> 16); push(value); }
+static U32 pop32(void) { U32 lo = pop(); return lo | (U32)pop() << 16; }
+'''
+stack_checks = r'''
+int main(void) {
+  for (unsigned wrap = 0; wrap < 2; wrap++) {
+    for (unsigned i = 0; i < 8; i++) {
+      r32[i] = 0x12340000u + i; r[i] = r32[i];
+    }
+    r[SP] = wrap ? 0x10 : 0x6720;
+    r32[SP] = 0xabcd0000u | r[SP];
+    push(0x19d1);
+    U16 before = r[SP];
+    execute(0x60, 1);
+    assert(r[SP] == (U16)(before - 32));
+    for (unsigned i = 0; i < 8; i++) r32[i] = (r32[i] & 0xffff0000u) | r[i];
+    execute(0x61, 1);
+    assert(r[SP] == before);
+    assert(r32[SP] == (0xabcd0000u | before));
+    for (unsigned i = 0; i < 8; i++)
+      if (i != SP) assert(r32[i] == 0x12340000u + i);
+    assert(pop() == 0x19d1);
+  }
+  return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='sv-dos-popad-') as directory:
+    cfile = Path(directory) / 'stack.c'
+    exe = Path(directory) / 'stack'
+    cfile.write_text(stack_prelude +
+                    'static void execute(unsigned op, int operand32) { switch(op) {\n' +
+                    source[stack_start:stack_end] + 'default: assert(0); }}\n' + stack_checks)
+    subprocess.run([os.environ.get('HOSTCC', 'cc'), '-std=c11', '-O2', '-Wall',
+                    '-Wextra', '-Werror', str(cfile), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('PASS DOS POPAD stack advancement, upper ESP preservation and stack wraparound')
+
+lea_start = source.index('  case 0x8d: {', source.index('inline void step_vm_body'))
+lea_end = source.index('  case 0xc4:', lea_start)
+decode_start = source.rindex('typedef struct {', 0, source.index('static MOD decode('))
+decode_end = source.index('static U16 read_rm(', decode_start)
+lea_prelude = r'''
+#define AX 0
+#define CX 1
+#define DX 2
+#define BX 3
+#define SP 4
+#define BP 5
+#define SI 6
+#define DI 7
+#define DS 3
+#define SS 2
+static U16 r[8]; static U32 r32[8];
+'''
+lea_checks = r'''
+int main(void) {
+  /* VMM32: 67 66 8D 0C 08, LEA ECX,[EAX+ECX]. */
+  memory[0]=0x0c; memory[1]=0x08; ip=0;
+  r32[AX]=0x8000; r32[CX]=0x98000;
+  execute_lea(1,1);
+  assert(r32[CX]==0xa0000 && r[CX]==0 && ip==2);
+  /* Address size and destination size are independent. */
+  memory[0]=0x08; ip=0; r[BX]=0xff00; r[SI]=0x200;
+  execute_lea(1,0);
+  assert(r32[CX]==0x100 && r[CX]==0x100);
+  memory[0]=0x0c; memory[1]=0x08; ip=0;
+  r32[AX]=0x12345000; r32[CX]=0x98763000;
+  execute_lea(0,1);
+  assert(r[CX]==0x8000 && r32[CX]==0x98763000);
+  return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='sv-dos-lea-') as directory:
+    cfile = Path(directory) / 'lea.c'
+    exe = Path(directory) / 'lea'
+    cfile.write_text(jump_prelude + lea_prelude + source[fetch_start:fetch_end] +
+                    source[decode_start:decode_end] +
+                    'static void execute_lea(int operand32, int address32) { int override=-1; switch(0x8d) {\n' +
+                    source[lea_start:lea_end] + 'default: assert(0); }}\n' + lea_checks)
+    subprocess.run([os.environ.get('HOSTCC', 'cc'), '-std=c11', '-O2', '-Wall',
+                    '-Wextra', '-Werror', str(cfile), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('PASS DOS LEA full 32-bit result, SIB decoding and independent address/operand sizes')
+
+shld_start = source.index('    if (extension == 0xa4u || extension == 0xa5u ||', source.index('inline void step_vm_body'))
+shld_end = source.index('    if (extension == 0xbcu', shld_start)
+shld_prelude = r'''
+typedef int BOOLEAN;
+#define CF 1u
+#define ZF 0x40u
+#define SF 0x80u
+#define OF 0x800u
+static U16 flags;
+static int parity(U8 value) { return !__builtin_parity((unsigned)value); }
+static U16 read_rm(MOD m, int wide) { assert(m.mod==3 && wide); return r[m.rm]; }
+static U32 read32(U16 s,U32 o) { (void)s;(void)o;assert(0);return 0; }
+static void write32(U16 s,U32 o,U32 v) { (void)s;(void)o;(void)v;assert(0); }
+static void write_rm(MOD m,int wide,U16 v) { assert(m.mod==3 && wide);r[m.rm]=v; }
+'''
+shld_checks = r'''
+int main(void) {
+  /* VMM32 forms CX:DX for seeking with SHLD ECX,EDX,16. */
+  memory[0]=0xd1;memory[1]=16;ip=0;
+  r32[CX]=0xdead0002;r[CX]=2;r32[DX]=0x143d0;r[DX]=0x43d0;
+  execute_shift(0xa4,1);
+  assert(r32[CX]==0x20001 && r[CX]==1);
+  r32[CX]=(r32[CX]&0xffff0000u)|r[CX];
+  assert(r32[CX]==0x20001);
+  memory[0]=0xd1;memory[1]=16;ip=0;
+  r32[CX]=0x12345678;r[CX]=0x5678;r32[DX]=0xabcdef01;r[DX]=0xef01;
+  execute_shift(0xac,1);
+  assert(r32[CX]==0xef011234 && r[CX]==0x1234);
+  return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='sv-dos-shld-') as directory:
+    cfile = Path(directory) / 'shift.c'
+    exe = Path(directory) / 'shift'
+    cfile.write_text(jump_prelude + lea_prelude + source[fetch_start:fetch_end] +
+                    source[decode_start:decode_end] + shld_prelude +
+                    'static void execute_shift(U8 extension,int operand32) { int override=-1,address32=0; (void)fail;\n' +
+                    source[shld_start:shld_end] + '}\n' + shld_checks)
+    subprocess.run([os.environ.get('HOSTCC', 'cc'), '-std=c11', '-O2', '-Wall',
+                    '-Wextra', '-Werror', str(cfile), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('PASS DOS SHLD/SHRD 32-bit register mirrors and VMM32 seek high word')
+
+f7_start = source.index('    if (wide && operand32) {', source.index('  case 0xf7:', source.index('inline void step_vm_body')))
+f7_end = source.index('    U16 v = read_rm(m, wide);', f7_start)
+alu_start = source.index('static U32 alu32(')
+alu_end = source.index('\n\ntypedef struct {', alu_start)
+f7_prelude = r'''
+typedef uint64_t U64;
+#define AF 0x10u
+static int exceptions;
+static int dos_has_guest_interrupt_handler(unsigned vector) { assert(vector==0);return 1; }
+static void dos_int(unsigned vector) { assert(vector==0);exceptions++; }
+'''
+f7_checks = r'''
+static void setup(U8 modrm) {
+  memory[0]=modrm;ip=0;flags=2;exceptions=0;
+}
+int main(void) {
+  (void)read_rm;(void)write_rm;
+  setup(0xe2);r32[AX]=0x10000;r32[DX]=0x1000;execute_f7();
+  assert(r32[AX]==0x10000000 && r32[DX]==0 && !(flags&(CF|OF)));
+  assert(r[AX]==0 && r[DX]==0);
+  setup(0xe3);r32[AX]=0xffffffff;r32[BX]=2;execute_f7();
+  assert(r32[AX]==0xfffffffe && r32[DX]==1 && (flags&(CF|OF))==(CF|OF));
+  setup(0xeb);r32[AX]=(U32)-2;r32[BX]=3;execute_f7();
+  assert(r32[AX]==(U32)-6 && r32[DX]==0xffffffff && !(flags&(CF|OF)));
+  setup(0xf3);r32[DX]=1;r32[AX]=0;r32[BX]=2;execute_f7();
+  assert(r32[AX]==0x80000000 && r32[DX]==0 && !exceptions);
+  setup(0xfb);r32[DX]=0xffffffff;r32[AX]=(U32)-7;r32[BX]=3;execute_f7();
+  assert(r32[AX]==(U32)-2 && r32[DX]==0xffffffff && !exceptions);
+  setup(0xf3);r32[DX]=2;r32[AX]=0;r32[BX]=2;execute_f7();
+  assert(exceptions==1 && ip==0 && r32[DX]==2 && r32[AX]==0);
+  setup(0xf3);r32[BX]=0;execute_f7();assert(exceptions==1);
+  setup(0xfb);r32[DX]=0x80000000;r32[AX]=0;r32[BX]=0xffffffff;execute_f7();
+  assert(exceptions==1 && r32[DX]==0x80000000);
+  setup(0xd3);r32[BX]=0x12345678;execute_f7();assert(r32[BX]==0xedcba987 && r[BX]==0xa987);
+  setup(0xdb);r32[BX]=1;execute_f7();assert(r32[BX]==0xffffffff && (flags&CF));
+  setup(0xc3);memory[1]=0;memory[2]=0;memory[3]=1;memory[4]=0;
+  r32[BX]=0x10000;execute_f7();assert(ip==5 && !(flags&ZF));
+  return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='sv-dos-f7-') as directory:
+    cfile = Path(directory) / 'f7.c'
+    exe = Path(directory) / 'f7'
+    cfile.write_text(jump_prelude + lea_prelude + source[fetch_start:fetch_end] +
+                    source[decode_start:decode_end] + shld_prelude + f7_prelude +
+                    source[alu_start:alu_end] +
+                    'static void execute_f7(void) { int wide=1,operand32=1; U16 instruction_ip=ip; MOD m=decode(-1,0);\n' +
+                    source[f7_start:f7_end] + '}\n' + f7_checks)
+    subprocess.run([os.environ.get('HOSTCC', 'cc'), '-std=c11', '-O2', '-Wall',
+                    '-Wextra', '-Werror', '-fsanitize=undefined', str(cfile), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('PASS DOS 32-bit F7 arithmetic, full products, signed division and divide errors')
+
+control_start = source.index('static int dos_read_control(')
+control_end = source.index('/* 32-bit non-PAE x86 page walk.', control_start)
+control_fixture = r'''
+#include <stdint.h>
+#include <assert.h>
+#include <string.h>
+typedef uint32_t U32;
+typedef struct { U32 Cr0,Cr2,Cr3,Cr4; U32 PageCache[512]; } DOS_VM;
+static DOS_VM cpu;
+static int enter_protected_mode(U32 value) {cpu.Cr0=value;return 1;}
+'''
+control_checks = r'''
+int main(void) {
+  U32 value=0;
+  unsigned registers[]={0,2,3,4};
+  for(unsigned i=0;i<4;i++) {
+    U32 written=0x12345000u+i;
+    assert(dos_write_control(&cpu,registers[i],written));
+    assert(dos_read_control(&cpu,registers[i],&value) && value==written);
+  }
+  assert(!dos_read_control(&cpu,1,&value));
+  assert(!dos_write_control(&cpu,1,0));
+  assert(!dos_read_control(&cpu,7,&value));
+  return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='sv-dos-control-') as directory:
+    cfile=Path(directory)/'control.c';exe=Path(directory)/'control'
+    cfile.write_text(control_fixture+source[control_start:control_end]+control_checks)
+    subprocess.run([os.environ.get('HOSTCC','cc'),'-std=c11','-O2','-Wall','-Wextra','-Werror',str(cfile),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print('PASS DOS CR0/CR2/CR3/CR4 full-width round trips and invalid registers')

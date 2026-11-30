@@ -183,7 +183,8 @@ void DosInitializeSystemData(DOS_VM *vm, const char *current_directory) {
               DOS_SYSTEM_DATA_SEGMENT);
   dos_put_far(base, DOS_LISTS_OFFSET + 0x1au, 0xffffu, 0xffffu);
   dos_put16(base, DOS_LISTS_OFFSET + 0x1eu, 0);
-  dos_put8(base, DOS_LISTS_OFFSET + 0x20u, 1u); /* mounted C: volume */
+  /* DOSBox's Get List of Lists counts the A: and B: floppy slots plus C:. */
+  dos_put8(base, DOS_LISTS_OFFSET + 0x20u, 3u);
   dos_put8(base, DOS_LISTS_OFFSET + 0x21u, 5u); /* DOS default LASTDRIVE */
   dos_put8(base, DOS_LISTS_OFFSET + 0x34u, 0);
 
