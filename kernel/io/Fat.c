@@ -1290,6 +1290,19 @@ static NTSTATUS fat_resolve_parent(const char *path, UINT32 *directory,
         return STATUS_INVALID_PARAMETER;
     UINT32 current = g_fat.RootCluster;
     UINT32 pos = 0;
+    BOOLEAN trace_ios = FALSE;
+    for (UINT32 i = 0; path[i] && i < 260u; i++) {
+        if (path[i] == 'I' || path[i] == 'i') {
+            const char *needle = "IOSUBSYS";
+            UINT32 j = 0;
+            while (needle[j] && path[i + j] &&
+                   (path[i + j] == needle[j] ||
+                    path[i + j] == needle[j] + ('a' - 'A') ||
+                    path[i + j] == needle[j] - ('a' - 'A'))) j++;
+            if (!needle[j]) trace_ios = TRUE;
+        }
+    }
+    if (trace_ios) KeLog("[fat-ios-path] begin=%s root=%u\n", path, current);
     if (path[0] && path[1] == ':')
         pos = 2;
     while (path[pos] == '\\' || path[pos] == '/') pos++;
@@ -1309,13 +1322,16 @@ static NTSTATUS fat_resolve_parent(const char *path, UINT32 *directory,
                 return STATUS_INVALID_PARAMETER;
             memcpy(leaf, component, n + 1);
             *directory = current;
+            if (trace_ios) KeLog("[fat-ios-path] leaf=%s parent=%u\n", leaf, current);
             return STATUS_SUCCESS;
         }
         if (!n || (component[0] == '.' && component[1] == 0))
             continue;
         FAT_DIRENT entry;
-        if (!fat_find(current, component, &entry, NULL) ||
-            !(entry.Attr & 0x10))
+        BOOLEAN found = fat_find(current, component, &entry, NULL);
+        if (trace_ios) KeLog("[fat-ios-path] component=%s cluster=%u found=%u attr=%02x\n",
+                             component, current, found, found ? entry.Attr : 0);
+        if (!found || !(entry.Attr & 0x10))
             return STATUS_OBJECT_PATH_NOT_FOUND;
         current = ((UINT32)entry.FirstClusterHigh << 16) |
                   entry.FirstClusterLow;
@@ -1726,6 +1742,68 @@ NTSTATUS FatStoreFile(const char *name, const void *buffer, SIZE_T size,
                    g_fat.BytesPerCluster) : 0;
     UINT32 *clusters = NULL;
     UINT8 *cluster_buf = NULL;
+
+    /* Rewriting a file with the same length does not need a second copy of
+     * its allocation. This matters for raw boot images: the image can occupy
+     * most of the volume, so copy-on-write would report disk full even though
+     * the existing chain is exactly the right size. */
+    if (exists && size == old_entry.FileSize &&
+        (cluster_count ? old_first >= 2 : old_first == 0)) {
+        BOOLEAN chain_matches = TRUE;
+        UINT32 cluster = old_first;
+        UINT32 *existing = cluster_count
+            ? ExAllocatePoolWithTag(NonPagedPool,
+                                    cluster_count * sizeof(UINT32), 'cRsF')
+            : NULL;
+        if (cluster_count && !existing)
+            return STATUS_NO_MEMORY;
+        for (UINT32 i = 0; i < cluster_count; i++) {
+            if (cluster < 2 || cluster >= FAT_EOC ||
+                cluster >= g_fat.TotalClusters + 2) {
+                chain_matches = FALSE;
+                break;
+            }
+            existing[i] = cluster;
+            cluster = fat_next_cluster(cluster);
+        }
+        if (cluster_count && cluster < FAT_EOC)
+            chain_matches = FALSE;
+        if (chain_matches) {
+            cluster_buf = cluster_count
+                ? ExAllocatePoolWithTag(NonPagedPool,
+                                        g_fat.BytesPerCluster, 'wFlF')
+                : NULL;
+            if (cluster_count && !cluster_buf) {
+                ExFreePool(existing);
+                return STATUS_NO_MEMORY;
+            }
+            SIZE_T remaining = size;
+            const UINT8 *source = (const UINT8 *)buffer;
+            for (UINT32 i = 0; i < cluster_count; i++) {
+                SIZE_T chunk = remaining < g_fat.BytesPerCluster
+                                   ? remaining : g_fat.BytesPerCluster;
+                memset(cluster_buf, 0, g_fat.BytesPerCluster);
+                memcpy(cluster_buf, source, chunk);
+                if (!IoBlockWriteSectors(cluster_to_lba(existing[i]),
+                                         (UINT8)g_fat.SectorsPerCluster,
+                                         cluster_buf)) {
+                    ExFreePool(cluster_buf);
+                    ExFreePool(existing);
+                    return STATUS_DEVICE_NOT_READY;
+                }
+                source += chunk;
+                remaining -= chunk;
+            }
+            if (cluster_buf) ExFreePool(cluster_buf);
+            ExFreePool(existing);
+            if (!NT_SUCCESS(FatFlush())) return STATUS_DEVICE_NOT_READY;
+            KeTrace("[io]   stored '%s' (%lu bytes) in existing FAT32 chain\n",
+                    name, (unsigned long)size);
+            return STATUS_SUCCESS;
+        }
+        if (existing) ExFreePool(existing);
+    }
+
     if (cluster_count) {
         clusters = ExAllocatePoolWithTag(NonPagedPool,
                                           cluster_count * sizeof(UINT32),

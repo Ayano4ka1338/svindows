@@ -88,7 +88,13 @@ BOOLEAN transfer(U16 slot, void *buffer, U32 length, U32 *done,
     }
   }
   if (write) {
-    if (!f->Writable || f->Position + length > 0x80000u)
+    /* Win9x creates and grows WIN386.SWP through DOS file handles.  The old
+     * 512-KiB ceiling made otherwise valid page-file writes fail, leaving
+     * transition PTEs that the VMM could not page back in during startup.
+     * Keep file-backed DOS writes bounded by the emulated physical memory,
+     * and use subtraction so a hostile seek cannot wrap the end position. */
+    if (!f->Writable || f->Position > MEM_SIZE ||
+        length > MEM_SIZE - f->Position)
       return FALSE;
     if (!length) {
       if (f->Position == f->Size)

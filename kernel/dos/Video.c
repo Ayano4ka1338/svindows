@@ -3,6 +3,7 @@
 #include <svindows/Console.h>
 #include <svindows/Hal.h>
 #include <svindows/Mm.h>
+#include <svindows/UiFont.h>
 #include "Internal.h"
 
 #define DOS_VIDEO_SCALE_MAX 8192u
@@ -10,6 +11,74 @@ static U16 dos_video_xmap[DOS_VIDEO_SCALE_MAX];
 static U16 dos_video_ymap[DOS_VIDEO_SCALE_MAX];
 static U32 dos_video_map_width, dos_video_map_height;
 static U32 dos_video_map_source_width, dos_video_map_source_height;
+
+static const U16 dos_video_cp437[128] = {
+  0x00c7,0x00fc,0x00e9,0x00e2,0x00e4,0x00e0,0x00e5,0x00e7,0x00ea,0x00eb,0x00e8,0x00ef,0x00ee,0x00ec,0x00c4,0x00c5,
+  0x00c9,0x00e6,0x00c6,0x00f4,0x00f6,0x00f2,0x00fb,0x00f9,0x00ff,0x00d6,0x00dc,0x00a2,0x00a3,0x00a5,0x20a7,0x0192,
+  0x00e1,0x00ed,0x00f3,0x00fa,0x00f1,0x00d1,0x00aa,0x00ba,0x00bf,0x2310,0x00ac,0x00bd,0x00bc,0x00a1,0x00ab,0x00bb,
+  0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,0x2555,0x2563,0x2551,0x2557,0x255d,0x255c,0x255b,0x2510,
+  0x2514,0x2534,0x252c,0x251c,0x2500,0x253c,0x255e,0x255f,0x255a,0x2554,0x2569,0x2566,0x2560,0x2550,0x256c,0x2567,
+  0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256b,0x256a,0x2518,0x250c,0x2588,0x2584,0x258c,0x2590,0x2580,
+  0x03b1,0x00df,0x0393,0x03c0,0x03a3,0x03c3,0x00b5,0x03c4,0x03a6,0x0398,0x03a9,0x03b4,0x221e,0x03c6,0x03b5,0x2229,
+  0x2261,0x00b1,0x2265,0x2264,0x2320,0x2321,0x00f7,0x2248,0x00b0,0x2219,0x00b7,0x221a,0x207f,0x00b2,0x25a0,0x00a0
+};
+
+typedef struct _DOS_TEXT_LAYOUT {
+    DOS_VM *Vm;
+    U32 Start, Columns, Rows, CellWidth, CellHeight;
+    U32 TitleRow;
+    BOOLEAN VddError;
+} DOS_TEXT_LAYOUT;
+
+static DOS_TEXT_LAYOUT dos_video_text_layout;
+
+static void dos_video_prepare_text_layout(DOS_VM *vm)
+{
+    DosVideoInitializeFonts(vm);
+    DOS_TEXT_LAYOUT *layout = &dos_video_text_layout;
+    layout->Vm = vm;
+    layout->Columns = vm->VideoDisplayMode <= 1u ? 40u : 80u;
+    layout->Rows = (U32)vm->Memory[0x484u] + 1u;
+    if (!layout->Rows || layout->Rows > 100u) layout->Rows = 25u;
+    layout->CellHeight = vm->Memory[0x485u];
+    if (layout->CellHeight != 8u && layout->CellHeight != 14u)
+        layout->CellHeight = 16u;
+    layout->CellWidth = 8u;
+    layout->Start = (U32)(vm->Memory[0x44eu] |
+                          (vm->Memory[0x44fu] << 8)) / 2u;
+    layout->TitleRow = 0xffffffffu;
+    layout->VddError = FALSE;
+
+    const U8 *cells = vm->Memory + 0xb8000u;
+    static const char vdd_error[] = "system service which is not loaded.";
+    for (U32 i = 0; i < layout->Columns * layout->Rows; ++i) {
+        U32 matched = 0;
+        while (matched < sizeof(vdd_error) - 1u &&
+               i + matched < layout->Columns * layout->Rows &&
+               cells[((layout->Start + i + matched) & 0x3fffu) * 2u] ==
+                   (U8)vdd_error[matched]) ++matched;
+        if (matched == sizeof(vdd_error) - 1u) {
+            layout->VddError = TRUE;
+            break;
+        }
+    }
+    if (!layout->VddError) return;
+
+    static const char title[] = "Windows";
+    for (U32 row = 0; row < layout->Rows &&
+                       layout->TitleRow == 0xffffffffu; ++row) {
+        for (U32 col = 0; col + sizeof(title) - 1u <= layout->Columns; ++col) {
+            U32 i = row * layout->Columns + col, matched = 0;
+            while (matched < sizeof(title) - 1u &&
+                   cells[((layout->Start + i + matched) & 0x3fffu) * 2u] ==
+                       (U8)title[matched]) ++matched;
+            if (matched == sizeof(title) - 1u) {
+                layout->TitleRow = row;
+                break;
+            }
+        }
+    }
+}
 
 static int dos_video_prepare_scale_map(U32 source_width, U32 source_height,
                                        U32 width, U32 height,
@@ -35,26 +104,17 @@ static int dos_video_prepare_scale_map(U32 source_width, U32 source_height,
     return 1;
 }
 
-/* BIOS OEM font tables use the same licensed glyph atlas as the console. */
+/* BIOS font tables stay available to DOS clients; the displayed text itself
+ * is rasterized directly from Svindows' shared UI face below. */
 void DosVideoInitializeFonts(DOS_VM *vm) {
     if (vm->BiosFontsReady) return;
-    static const U16 extended[128] = {
-      0x00c7,0x00fc,0x00e9,0x00e2,0x00e4,0x00e0,0x00e5,0x00e7,0x00ea,0x00eb,0x00e8,0x00ef,0x00ee,0x00ec,0x00c4,0x00c5,
-      0x00c9,0x00e6,0x00c6,0x00f4,0x00f6,0x00f2,0x00fb,0x00f9,0x00ff,0x00d6,0x00dc,0x00a2,0x00a3,0x00a5,0x20a7,0x0192,
-      0x00e1,0x00ed,0x00f3,0x00fa,0x00f1,0x00d1,0x00aa,0x00ba,0x00bf,0x2310,0x00ac,0x00bd,0x00bc,0x00a1,0x00ab,0x00bb,
-      0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,0x2555,0x2563,0x2551,0x2557,0x255d,0x255c,0x255b,0x2510,
-      0x2514,0x2534,0x252c,0x251c,0x2500,0x253c,0x255e,0x255f,0x255a,0x2554,0x2569,0x2566,0x2560,0x2550,0x256c,0x2567,
-      0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256b,0x256a,0x2518,0x250c,0x2588,0x2584,0x258c,0x2590,0x2580,
-      0x03b1,0x00df,0x0393,0x03c0,0x03a3,0x03c3,0x00b5,0x03c4,0x03a6,0x0398,0x03a9,0x03b4,0x221e,0x03c6,0x03b5,0x2229,
-      0x2261,0x00b1,0x2265,0x2264,0x2320,0x2321,0x00f7,0x2248,0x00b0,0x2219,0x00b7,0x221a,0x207f,0x00b2,0x25a0,0x00a0
-    };
     static const unsigned heights[] = {16,14,8};
     for (unsigned table = 0; table < 3; table++) {
       unsigned height = heights[table];
       for (unsigned ch = 0; ch < 256; ch++) {
-        U32 cp = ch < 128 ? ch : extended[ch - 128];
-        const GFX_FONT_GLYPH *g = GfxUiGlyph(cp);
-        if (!g) g = GfxUiGlyph('?');
+        U32 cp = ch < 128 ? ch : dos_video_cp437[ch - 128];
+        const GFX_FONT_GLYPH *g = GfxUiGlyphForFace(&SvUiFontUiFace, cp);
+        if (!g) g = GfxUiGlyphForFace(&SvUiFontUiFace, '?');
         for (unsigned row = 0; row < height; row++) {
           U8 bits = 0;
           if (g && ch >= 32) {
@@ -80,7 +140,7 @@ void DosVideoInitializeFonts(DOS_VM *vm) {
 
 static void dos_video_fps_sample(DOS_VM *vm)
 {
-    if (!vm || vm->VideoMode != 0x13u) return;
+    if (!vm || vm->VideoDisplayMode != 0x13u) return;
     U32 now = (U32)KeGetTickCount();
     if (!vm->VideoFpsLastTick) {
         vm->VideoFpsLastTick = now ? now : 1u;
@@ -125,7 +185,7 @@ typedef struct _DOS_MODE13_RENDER {
     UINT8 *Source;
     UINT32 Colors[256];
     const U16 *XMap, *YMap;
-    UINT32 Width, Height, Stride, Start;
+    UINT32 Width, Height, Stride, Start, SourceHeight;
     BOOLEAN Mapped;
 } DOS_MODE13_RENDER;
 
@@ -136,14 +196,14 @@ static void dos_video_render_mode13_rows(PVOID opaque, UINT32 first,
     DOS_VM *vm = render->Vm;
     for (UINT32 y = first; y < end; ++y) {
         U32 sy = render->Mapped ? render->YMap[y]
-                                : (U32)((U64)y * 200u / render->Height);
+                      : (U32)((U64)y * render->SourceHeight / render->Height);
         U32 *dst = GfxFramebuffer.Base + y * render->Stride;
         /* Nearest-neighbour vertical scaling repeats source rows (commonly
          * four times at the 1200x800 boot mode). Copy completed rows with the
          * SSE2 bulk primitive instead of repeating palette conversion. */
         if (y > first) {
             U32 previous_sy = render->Mapped ? render->YMap[y - 1u]
-                : (U32)((U64)(y - 1u) * 200u / render->Height);
+                : (U32)((U64)(y - 1u) * render->SourceHeight / render->Height);
             if (previous_sy == sy) {
                 DosSimdCopy(dst, dst - render->Stride,
                             (SIZE_T)render->Width * sizeof(U32));
@@ -207,13 +267,13 @@ static U32 dos_cga_scanline_offset(U32 y)
 void DosVideoWritePixel(DOS_VM *vm, U16 x, U16 y, U8 color)
 {
     if (!vm || y >= 200u) return;
-    if (vm->VideoMode == 0x06u && x < 640u) {
+    if (vm->VideoDisplayMode == 0x06u && x < 640u) {
         U32 at = 0xb8000u + dos_cga_scanline_offset(y) + (x >> 3);
         U8 mask = (U8)(0x80u >> (x & 7u));
         if (color & 1u) vm->Memory[at] |= mask;
         else vm->Memory[at] &= (U8)~mask;
         vm->VideoDirty = TRUE;
-    } else if ((vm->VideoMode == 0x04u || vm->VideoMode == 0x05u) &&
+    } else if ((vm->VideoDisplayMode == 0x04u || vm->VideoDisplayMode == 0x05u) &&
                x < 320u) {
         U32 at = 0xb8000u + dos_cga_scanline_offset(y) + (x >> 2);
         U32 shift = 6u - ((x & 3u) * 2u);
@@ -227,11 +287,11 @@ void DosVideoWritePixel(DOS_VM *vm, U16 x, U16 y, U8 color)
 U8 DosVideoReadPixel(DOS_VM *vm, U16 x, U16 y)
 {
     if (!vm || y >= 200u) return 0;
-    if (vm->VideoMode == 0x06u && x < 640u) {
+    if (vm->VideoDisplayMode == 0x06u && x < 640u) {
         U32 at = 0xb8000u + dos_cga_scanline_offset(y) + (x >> 3);
         return (U8)((vm->Memory[at] >> (7u - (x & 7u))) & 1u);
     }
-    if ((vm->VideoMode == 0x04u || vm->VideoMode == 0x05u) && x < 320u) {
+    if ((vm->VideoDisplayMode == 0x04u || vm->VideoDisplayMode == 0x05u) && x < 320u) {
         U32 at = 0xb8000u + dos_cga_scanline_offset(y) + (x >> 2);
         return (U8)((vm->Memory[at] >> (6u - ((x & 3u) * 2u))) & 3u);
     }
@@ -240,7 +300,7 @@ U8 DosVideoReadPixel(DOS_VM *vm, U16 x, U16 y)
 
 U8 DosVideoReadMemory(DOS_VM *vm, U32 linear)
 {
-    if (vm->VideoMode >= 0x0du && vm->VideoMode <= 0x12u) {
+    if (vm->VideoDisplayMode >= 0x0du && vm->VideoDisplayMode <= 0x12u) {
         U32 offset = (linear - VGA_MEMORY_BASE) & 0xffffu;
         for (unsigned plane = 0; plane < 4; plane++)
             vm->VgaLatches[plane] = vm->VgaPlanes[plane][offset];
@@ -254,7 +314,7 @@ U8 DosVideoReadMemory(DOS_VM *vm, U32 linear)
         }
         return vm->VgaLatches[vm->VgaGraphics[4] & 3u];
     }
-    if (vm->VideoMode == 0x13u && !(vm->VgaSequencer[4] & 8u))
+    if (vm->VideoDisplayMode == 0x13u && !(vm->VgaSequencer[4] & 8u))
         return vm->VgaPlanes[vm->VgaGraphics[4] & 3u][linear - VGA_MEMORY_BASE];
     return vm->Memory[linear];
 }
@@ -262,7 +322,7 @@ U8 DosVideoReadMemory(DOS_VM *vm, U32 linear)
 void DosVideoWriteMemory(DOS_VM *vm, U32 linear, U8 value)
 {
     vm->VideoDirty = TRUE;
-    if (vm->VideoMode >= 0x0du && vm->VideoMode <= 0x12u) {
+    if (vm->VideoDisplayMode >= 0x0du && vm->VideoDisplayMode <= 0x12u) {
         U32 offset = (linear - VGA_MEMORY_BASE) & 0xffffu;
         unsigned rotate = vm->VgaGraphics[3] & 7u;
         U8 rotated = (U8)((value >> rotate) | (value << ((8u - rotate) & 7u)));
@@ -288,7 +348,7 @@ void DosVideoWriteMemory(DOS_VM *vm, U32 linear, U8 value)
         }
         return;
     }
-    if (vm->VideoMode == 0x13u && !(vm->VgaSequencer[4] & 8u)) {
+    if (vm->VideoDisplayMode == 0x13u && !(vm->VgaSequencer[4] & 8u)) {
         for (unsigned plane = 0; plane < 4; plane++)
             if (vm->VgaSequencer[2] & (1u << plane))
                 vm->VgaPlanes[plane][linear - VGA_MEMORY_BASE] = value;
@@ -298,23 +358,63 @@ void DosVideoWriteMemory(DOS_VM *vm, U32 linear, U8 value)
 void DosVideoSetMode(DOS_VM *vm, U8 mode)
 {
     if (!vm) return;
+    /* INT 10h/AH=00h uses AL bit 7 to request a mode switch without clearing
+     * display memory. MS-DOS 7's boot-logo handler relies on this when it
+     * restores the logical text mode while keeping the logo/text pages in
+     * VGA memory. Keep the request separate from the mode stored in the BDA. */
+    BOOLEAN preserve_display = !!(mode & 0x80u);
+    U8 previous_mode = vm->VideoMode;
+    U8 previous_display_mode = vm->VideoDisplayMode;
+    U8 requested_mode = mode & 0x7fu;
+    /* The Windows 95 logo first requests mode 13h with bit 7 set while DOS
+     * is in text mode: preserve VRAM, but still program graphics scanout.
+     * Later DOS 7 requests text mode with bit 7 set to restore the DOS view
+     * while leaving that Mode X scanout visible. */
+    BOOLEAN preserve_scanout = vm->BootDisk && preserve_display && requested_mode <= 3u &&
+                               previous_display_mode > 3u;
     vm->VideoDirty = TRUE;
-    vm->VideoMode = mode & 0x7fu;
+    vm->VideoMode = requested_mode;
+    vm->VideoDisplayMode = preserve_scanout ? previous_display_mode : requested_mode;
     /* BIOS clients also inspect the data area directly. In particular the
      * Windows keyboard hook delegates to BIOS in text modes (BDA 0040:49). */
     vm->Memory[0x449u] = vm->VideoMode;
-    vm->Memory[0x44au] = vm->VideoMode == 4u || vm->VideoMode == 5u ? 40u : 80u;
+    vm->Memory[0x44au] = vm->VideoMode <= 1u || vm->VideoMode == 4u ||
+                       vm->VideoMode == 5u || vm->VideoMode == 0x13u ? 40u : 80u;
     vm->Memory[0x44bu] = 0;
+    if (vm->VideoMode <= 3u) {
+        vm->Memory[0x44cu] = 0;
+        vm->Memory[0x44du] = vm->VideoMode <= 1u ? 8u : 16u;
+        vm->Memory[0x44eu] = vm->Memory[0x44fu] = 0;
+    }
     vm->Memory[0x462u] = 0; /* active display page */
     vm->Memory[0x463u] = 0xd4u; vm->Memory[0x464u] = 3;
     vm->Memory[0x484u] = 24; /* text rows minus one */
-    KeLog("[dos-vga] video mode=%02x\n", vm->VideoMode);
+    vm->Memory[0x485u] = 16;
+    if (vm->BootDisk) {
+        static U32 mode_logs;
+        if (mode_logs++ < 64u)
+            KeLog("[dos-vga] video mode=%02x previous=%02x preserve=%u\n",
+                  vm->VideoMode, previous_mode, preserve_display);
+    } else {
+        KeLog("[dos-vga] video mode=%02x\n", vm->VideoMode);
+    }
 
-    if (vm->VideoMode == 0x13u) {
+    /* A mode-preserving BIOS call changes the DOS-visible mode but must leave
+     * VGA scanout state intact. DOS 7 uses this to keep its logo visible while
+     * switching its logical mode back to text mode. */
+    if (preserve_scanout) {
+        /* Keep palette, sequencer, CRTC and framebuffer unchanged. */
+    } else if (vm->VideoMode == 0x13u) {
         vm->VgaSequencer[2] = 0x0fu;
         vm->VgaSequencer[4] = 0x0eu;
+        vm->VgaCrtc[0x12] = 0x8fu;
+        vm->VgaCrtc[0x07] = 0x1fu;
+        vm->VgaCrtc[0x09] = 0x41u;
         vm->VgaCrtc[0x0c] = vm->VgaCrtc[0x0d] = 0;
-        memset(vm->VgaPlanes, 0, sizeof(vm->VgaPlanes));
+        if (!preserve_display) {
+            memset(vm->VgaPlanes, 0, sizeof(vm->VgaPlanes));
+            memset(vm->Memory + VGA_MEMORY_BASE, 0, VGA_MODE13_SIZE);
+        }
         vm->VgaDacMask = 0xffu;
         vm->VgaDacWriteIndex = 0;
         vm->VgaDacReadIndex = 0;
@@ -354,8 +454,10 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
                 vm->VgaDac[i * 3 + 1] = ((i & 2u) ? 42u : 0u) + ((i & 16u) ? 21u : 0u);
                 vm->VgaDac[i * 3 + 2] = ((i & 1u) ? 42u : 0u) + ((i & 8u) ? 21u : 0u);
             }
-            memset(vm->VgaPlanes, 0, sizeof(vm->VgaPlanes));
-            memset(vm->VgaLatches, 0, sizeof(vm->VgaLatches));
+            if (!preserve_display) {
+                memset(vm->VgaPlanes, 0, sizeof(vm->VgaPlanes));
+                memset(vm->VgaLatches, 0, sizeof(vm->VgaLatches));
+            }
             memset(vm->VgaGraphics, 0, sizeof(vm->VgaGraphics));
             vm->VgaSequencer[2] = 0x0fu;
             vm->VgaSequencer[4] = 0x06u;
@@ -363,12 +465,38 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
             vm->VgaGraphics[7] = 0x0fu;
             vm->VgaGraphics[8] = 0xffu;
             vm->VgaCrtc[0x0c] = vm->VgaCrtc[0x0d] = 0;
-        } else memset(vm->Memory + 0xb8000u, 0, 0x4000u);
+        } else if (!preserve_display) {
+            memset(vm->Memory + 0xb8000u, 0, 0x4000u);
+        }
+    } else if (vm->VideoMode <= 3u) {
+        /* BIOS text modes use the VGA attribute palette and the standard
+         * EGA DAC entries. Reset them when DOS switches back from mode 13h;
+         * otherwise text colors inherit the Windows logo palette. */
+        static const U8 ega_dac[16][3] = {
+            {0,0,0},{0,0,42},{0,42,0},{0,42,42},
+            {42,0,0},{42,0,42},{42,21,0},{42,42,42},
+            {21,21,21},{21,21,63},{21,63,21},{21,63,63},
+            {63,21,21},{63,21,63},{63,63,21},{63,63,63}
+        };
+        for (unsigned i = 0; i < 16; i++) {
+            vm->VgaAttribute[i] = (U8)i;
+            memcpy(&vm->VgaDac[i * 3u], ega_dac[i], 3);
+        }
+        vm->VgaAttribute[0x10] = 0x0cu;
+        vm->VgaAttribute[0x14] = 0;
+        vm->VgaDacMask = 0xffu;
+        if (!preserve_display) {
+            for (U32 offset = 0; offset < 0x8000u; offset += 2u) {
+                vm->Memory[0xb8000u + offset] = ' ';
+                vm->Memory[0xb8001u + offset] = 0x07u;
+            }
+        }
     }
 
-    BOOLEAN needs_framebuffer = (vm->VideoMode == 0x13u ||
-                                  (vm->VideoMode >= 0x0du && vm->VideoMode <= 0x12u) ||
-                                  (vm->VideoMode >= 4u && vm->VideoMode <= 6u));
+    BOOLEAN needs_framebuffer = ((vm->BootDisk && vm->VideoDisplayMode <= 3u) ||
+                                  vm->VideoDisplayMode == 0x13u ||
+                                  (vm->VideoDisplayMode >= 0x0du && vm->VideoDisplayMode <= 0x12u) ||
+                                  (vm->VideoDisplayMode >= 4u && vm->VideoDisplayMode <= 6u));
     if (needs_framebuffer && !vm->VideoActive && GfxAvailable()) {
         if (!vm->XSession) HalConsoleAcquireFramebuffer();
         vm->VideoActive = TRUE;
@@ -376,13 +504,13 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
         vm->VideoActive = FALSE;
         if (!vm->XSession && HalConsoleReleaseFramebuffer()) ConRedraw();
     }
-    if (!vm->XSession && GfxAvailable() && needs_framebuffer) GfxClear(GfxColor(0, 0, 0));
 }
 
 void DosVideoInherit(DOS_VM *destination, const DOS_VM *source)
 {
     DosXInherit(destination, source);
     DosVideoSetMode(destination, source->VideoMode);
+    destination->VideoDisplayMode = source->VideoDisplayMode;
     memcpy(destination->Memory + 0xa0000u, source->Memory + 0xa0000u, 0x20000u);
     memcpy(destination->VgaPlanes, source->VgaPlanes, sizeof(source->VgaPlanes));
     memcpy(destination->VgaLatches, source->VgaLatches, sizeof(source->VgaLatches));
@@ -540,12 +668,167 @@ static void dos_video_draw_mouse_cursor(DOS_VM *vm, U32 left, U32 top,
     }
 }
 
+/* BIOS INT 10h AH=0Eh / DOS console output. Windows 95's VMM protection
+ * error stub switches to text mode 3 and prints its message through the
+ * ordinary DOS console path; without this the text only reaches the host
+ * stdout and the guest display stays blank. */
+void DosVideoTeletype(DOS_VM *vm, U8 ch)
+{
+    if (!vm || !vm->Memory) return;
+    if (vm->VideoMode > 3u && vm->VideoMode != 7u) return;
+
+    U32 base = vm->VideoMode == 7u ? 0xb0000u : 0xb8000u;
+    U32 page = vm->Memory[0x462u] & 7u;
+    U32 columns = vm->Memory[0x44au];
+    if (columns < 1u || columns > 132u) columns = 80u;
+    U32 rows = (U32)vm->Memory[0x484u] + 1u;
+    if (rows < 1u || rows > 100u) rows = 25u;
+
+    /* Text pages are 4 KiB apart in the 32 KiB VGA window.  Keep the
+     * cursor arithmetic inside the page even when the BDA advertises an
+     * unusual row count. */
+    U32 page_bytes = 0x8000u - page * 0x1000u;
+    U32 line_bytes = columns * 2u;
+    if (rows * line_bytes > page_bytes) rows = page_bytes / line_bytes;
+    if (!rows) rows = 1u;
+
+    U32 cursor_at = 0x450u + page * 2u;
+    U32 cursor = (U32)vm->Memory[cursor_at] |
+                 ((U32)vm->Memory[cursor_at + 1u] << 8);
+    U32 row = cursor >> 8;
+    U32 column = cursor & 0xffu;
+    if (row >= rows) row = rows - 1u;
+    if (column >= columns) column = columns - 1u;
+
+    U32 page_base = base + page * 0x1000u;
+    BOOLEAN scroll = FALSE;
+    switch (ch) {
+    case '\r':
+        column = 0;
+        break;
+    case '\n':
+        row++;
+        scroll = row >= rows;
+        break;
+    case '\b':
+        if (column) {
+            column--;
+        } else if (row) {
+            row--;
+            column = columns - 1u;
+        }
+        break;
+    case '\t':
+        column = (column + 8u) & ~7u;
+        if (column >= columns) {
+            column = 0;
+            row++;
+            scroll = row >= rows;
+        }
+        break;
+    case '\a':
+        break;
+    default: {
+        U32 cell = page_base + (row * columns + column) * 2u;
+        if (cell + 1u < base + 0x8000u) {
+            vm->Memory[cell] = ch;
+            vm->Memory[cell + 1u] = 0x07u;
+        }
+        column++;
+        if (column >= columns) {
+            column = 0;
+            row++;
+            scroll = row >= rows;
+        }
+        break;
+    }
+    }
+
+    if (scroll) {
+        U32 last = page_base + (rows - 1u) * line_bytes;
+        memmove(vm->Memory + page_base, vm->Memory + page_base + line_bytes,
+                (rows - 1u) * line_bytes);
+        for (U32 i = 0; i < line_bytes; i += 2u) {
+            vm->Memory[last + i] = ' ';
+            vm->Memory[last + i + 1u] = 0x07u;
+        }
+        row = rows - 1u;
+    }
+
+    vm->Memory[cursor_at] = (U8)column;
+    vm->Memory[cursor_at + 1u] = (U8)row;
+    vm->VideoDirty = TRUE;
+}
+
+static void dos_video_present_text(DOS_VM *vm, U32 width, U32 height, U32 stride)
+{
+    dos_video_prepare_text_layout(vm);
+    DOS_TEXT_LAYOUT *layout = &dos_video_text_layout;
+    U32 columns = layout->Columns, rows = layout->Rows;
+    U32 font_height = layout->CellHeight;
+    const U8 *cells = vm->Memory + 0xb8000u;
+    U32 start = layout->Start;
+    U32 colors[16];
+    for (U32 i = 0; i < 16u; i++) colors[i] = dos_vga_attribute_color(vm, (U8)i);
+    const U32 cell_width = layout->CellWidth;
+    const U32 cell_height = font_height;
+    const U16 *xmap = NULL, *ymap = NULL;
+    U32 source_width = columns * cell_width, source_height = rows * cell_height;
+    int mapped = dos_video_prepare_scale_map(source_width, source_height,
+                                             width, height, &xmap, &ymap);
+    for (U32 y = 0; y < height; y++) {
+        U32 sy = mapped ? ymap[y] : (U32)((U64)y * source_height / height);
+        U32 row = sy / cell_height;
+        U32 cell_row = start + row * columns;
+        U32 *dst = GfxFramebuffer.Base + y * stride;
+        for (U32 x = 0; x < width; x++) {
+            U32 sx = mapped ? xmap[x] : (U32)((U64)x * source_width / width);
+            U32 col = sx / cell_width;
+            U32 local_x = sx % cell_width;
+            U32 local_y = sy % cell_height;
+            U32 offset = ((cell_row + col) & 0x3fffu) * 2u;
+            U8 ch = cells[offset];
+            U8 attr = cells[offset + 1u];
+            U8 fg = attr & 15u;
+            U8 bg = (attr >> 4) & ((vm->VgaAttribute[0x10] & 8u) ? 7u : 15u);
+            if (layout->VddError) {
+                bg = 1u;
+                if (row == layout->TitleRow) { fg = 15u; bg = 7u; }
+            }
+
+            U32 table = font_height == 16u ? 0u : font_height == 14u ? 1u : 2u;
+            U32 glyph_at = 0xc0000u + table * 0x1000u +
+                           (U32)ch * font_height + local_y;
+            U32 alpha = (vm->Memory[glyph_at] & (0x80u >> local_x)) ? 255u : 0u;
+            U32 foreground = colors[fg], background = colors[bg];
+            if (alpha == 0u) {
+                dst[x] = background;
+            } else if (alpha >= 255u) {
+                dst[x] = foreground;
+            } else {
+                U32 fr = (foreground >> GfxFramebuffer.RedShift) & 0xffu;
+                U32 fg0 = (foreground >> GfxFramebuffer.GreenShift) & 0xffu;
+                U32 fb = (foreground >> GfxFramebuffer.BlueShift) & 0xffu;
+                U32 br = (background >> GfxFramebuffer.RedShift) & 0xffu;
+                U32 bg0 = (background >> GfxFramebuffer.GreenShift) & 0xffu;
+                U32 bb = (background >> GfxFramebuffer.BlueShift) & 0xffu;
+                U32 inverse = 255u - alpha;
+                dst[x] = GfxColor((U8)((fr * alpha + br * inverse + 127u) / 255u),
+                                  (U8)((fg0 * alpha + bg0 * inverse + 127u) / 255u),
+                                  (U8)((fb * alpha + bb * inverse + 127u) / 255u));
+            }
+        }
+    }
+}
+
 __attribute__((optimize("O3"))) void DosVideoPresent(DOS_VM *vm)
 {
     if (!vm || !vm->VideoActive || !vm->VideoDirty ||
         !GfxAvailable() || !vm->Memory)
         return;
 
+    if (vm->VideoDisplayMode <= 3u)
+        dos_video_prepare_text_layout(vm);
     if (DosXPresent(vm)) return;
 
     UINT32 width = GfxFramebuffer.Width;
@@ -553,9 +836,15 @@ __attribute__((optimize("O3"))) void DosVideoPresent(DOS_VM *vm)
     UINT32 stride = GfxFramebuffer.Pitch / sizeof(UINT32);
     if (!width || !height || !stride || !GfxFramebuffer.Base) return;
 
-    if (vm->VideoMode == 0x06u || vm->VideoMode == 0x04u ||
-        vm->VideoMode == 0x05u) {
-        UINT32 source_width = vm->VideoMode == 0x06u ? 640u : 320u;
+    if (vm->VideoDisplayMode <= 3u) {
+        dos_video_present_text(vm, width, height, stride);
+        vm->VideoDirty = FALSE;
+        return;
+    }
+
+    if (vm->VideoDisplayMode == 0x06u || vm->VideoDisplayMode == 0x04u ||
+        vm->VideoDisplayMode == 0x05u) {
+        UINT32 source_width = vm->VideoDisplayMode == 0x06u ? 640u : 320u;
         /* VGA modes describe a logical display, not a window. Stretch it to
          * the active framebuffer so legacy graphics programs use the whole
          * Svindows display at both low and high host resolutions. */
@@ -573,8 +862,8 @@ __attribute__((optimize("O3"))) void DosVideoPresent(DOS_VM *vm)
             UINT32 *dst = GfxFramebuffer.Base + y * stride;
             for (UINT32 x = 0; x < width; x++) {
                 UINT32 sx = mapped ? xmap[x] : (UINT32)((U64)x * source_width / width);
-                U8 bits = cga[row + (vm->VideoMode == 0x06u ? (sx >> 3) : (sx >> 2))];
-                U32 pixel = vm->VideoMode == 0x06u
+                U8 bits = cga[row + (vm->VideoDisplayMode == 0x06u ? (sx >> 3) : (sx >> 2))];
+                U32 pixel = vm->VideoDisplayMode == 0x06u
                     ? ((bits >> (7u - (sx & 7u))) & 1u)
                     : ((bits >> (6u - ((sx & 3u) * 2u))) & 3u);
                 dst[x] = palette[pixel];
@@ -586,9 +875,9 @@ __attribute__((optimize("O3"))) void DosVideoPresent(DOS_VM *vm)
         return;
     }
 
-    if (vm->VideoMode >= 0x0du && vm->VideoMode <= 0x12u) {
-        U32 sw = vm->VideoMode == 0x0du ? 320u : 640u;
-        U32 sh = vm->VideoMode <= 0x0eu ? 200u : vm->VideoMode <= 0x10u ? 350u : 480u;
+    if (vm->VideoDisplayMode >= 0x0du && vm->VideoDisplayMode <= 0x12u) {
+        U32 sw = vm->VideoDisplayMode == 0x0du ? 320u : 640u;
+        U32 sh = vm->VideoDisplayMode <= 0x0eu ? 200u : vm->VideoDisplayMode <= 0x10u ? 350u : 480u;
         U32 left = 0, top = 0;
         U32 start = ((U32)vm->VgaCrtc[0x0c] << 8) | vm->VgaCrtc[0x0d];
         U32 colors[16];
@@ -608,16 +897,20 @@ __attribute__((optimize("O3"))) void DosVideoPresent(DOS_VM *vm)
             }
         }
         dos_video_draw_mouse_cursor(vm, left, top, 1u, sw, sh,
-                                    vm->VideoMode == 0x0du ? 320u : 640u);
+                                    vm->VideoDisplayMode == 0x0du ? 320u : 640u);
         vm->VideoDirty = FALSE;
         return;
     }
-    if (vm->VideoMode != 0x13u) return;
+    if (vm->VideoDisplayMode != 0x13u) return;
     UINT32 left = 0, top = 0;
     UINT8 *source = vm->Memory + VGA_MEMORY_BASE;
+    /* Windows 95's startup logo changes Mode 13h to unchained Mode X and
+     * selects VGA byte addressing, exposing a 320x400 surface. */
+    UINT32 source_height = (!(vm->VgaSequencer[4] & 8u) &&
+                            (vm->VgaCrtc[0x17] & 0x40u)) ? 400u : 200u;
 
     const U16 *xmap = NULL, *ymap = NULL;
-    int mapped = dos_video_prepare_scale_map(320u, 200u, width, height,
+    int mapped = dos_video_prepare_scale_map(320u, source_height, width, height,
                                              &xmap, &ymap);
     DOS_MODE13_RENDER render = {0};
     render.Vm = vm;
@@ -626,13 +919,14 @@ __attribute__((optimize("O3"))) void DosVideoPresent(DOS_VM *vm)
     render.YMap = ymap;
     render.Width = width;
     render.Height = height;
+    render.SourceHeight = source_height;
     render.Stride = stride;
     render.Start = ((U32)vm->VgaCrtc[0x0c] << 8) | vm->VgaCrtc[0x0d];
     render.Mapped = mapped;
     for (unsigned i = 0; i < 256; ++i)
-        render.Colors[i] = dos_vga_color(vm, (U8)i);
+        render.Colors[i] = dos_vga_color(vm, (U8)i & vm->VgaDacMask);
     dos_video_render_mode13_rows(&render, 0, height);
-    dos_video_draw_mouse_cursor(vm, left, top, 1u, 320u, 200u, 640u);
+    dos_video_draw_mouse_cursor(vm, left, top, 1u, 320u, source_height, 640u);
     dos_video_fps_sample(vm);
     vm->VideoDirty = FALSE;
 }
@@ -675,15 +969,40 @@ static U8 dos_keyboard_read(DOS_VM *vm)
 static U16 dos_pit_counter(DOS_VM *vm)
 {
     U32 reload = vm->PitReload ? vm->PitReload : 65536u;
-    U32 elapsed = (U32)KeGetTickCount() * 11932u;
-    U32 phase = elapsed % reload;
+    /* Keep the readable counter on the same phase accumulator that drives
+     * IRQ0.  Deriving it independently from the host tick made latched reads
+     * disagree with the PIT edge timing after channel 0 was reprogrammed. */
+    U32 phase = (vm->DosTimerPhase / 100u) % reload;
     U32 counter = reload - phase;
     if (counter >= 65536u) counter = 0;
     return (U16)counter;
 }
 
+static U16 dos_pit1_counter(DOS_VM *vm)
+{
+    U32 reload = vm->Pit1Reload ? vm->Pit1Reload : 65536u;
+    U32 elapsed = (U32)(KeGetTickCount() - vm->Pit1EpochTick) * 11932u;
+    U32 counter = reload - (elapsed % reload);
+    if (counter >= 65536u) counter = 0;
+    return (U16)counter;
+}
+
+static U8 dos_pit_status(U8 control, U16 counter, U32 reload)
+{
+    U32 mode = (control >> 1) & 7u;
+    if (mode >= 6u) mode -= 4u;
+    U8 output = mode <= 1u ? (counter == 0u) :
+                mode >= 4u ? (counter != reload) : 1u;
+    return (U8)((output << 7) | ((control >> 4) & 0x30u) |
+                ((mode & 7u) << 1) | (control & 1u));
+}
+
 static U8 dos_pit_read(DOS_VM *vm)
 {
+    if (vm->PitStatusLatched) {
+        vm->PitStatusLatched = FALSE;
+        return vm->PitStatusLatch;
+    }
     U16 counter;
     U8 access = (vm->PitControl >> 4) & 3u;
     if (vm->PitLatched) counter = vm->PitLatch;
@@ -691,12 +1010,37 @@ static U8 dos_pit_read(DOS_VM *vm)
     U8 value;
     if (access == 1u) {
         value = (U8)counter;
+        if (vm->PitLatched) vm->PitLatched = FALSE;
     } else if (access == 2u) {
         value = (U8)(counter >> 8);
+        if (vm->PitLatched) vm->PitLatched = FALSE;
     } else {
         value = vm->PitReadPhase ? (U8)(counter >> 8) : (U8)counter;
         vm->PitReadPhase ^= 1u;
         if (vm->PitLatched && !vm->PitReadPhase) vm->PitLatched = FALSE;
+    }
+    return value;
+}
+
+static U8 dos_pit1_read(DOS_VM *vm)
+{
+    if (vm->Pit1StatusLatched) {
+        vm->Pit1StatusLatched = FALSE;
+        return vm->Pit1StatusLatch;
+    }
+    U16 counter = vm->Pit1Latched ? vm->Pit1Latch : dos_pit1_counter(vm);
+    U8 access = (vm->Pit1Control >> 4) & 3u;
+    U8 value;
+    if (access == 1u) {
+        value = (U8)counter;
+        if (vm->Pit1Latched) vm->Pit1Latched = FALSE;
+    } else if (access == 2u) {
+        value = (U8)(counter >> 8);
+        if (vm->Pit1Latched) vm->Pit1Latched = FALSE;
+    } else {
+        value = vm->Pit1ReadPhase ? (U8)(counter >> 8) : (U8)counter;
+        vm->Pit1ReadPhase ^= 1u;
+        if (vm->Pit1Latched && !vm->Pit1ReadPhase) vm->Pit1Latched = FALSE;
     }
     return value;
 }
@@ -830,6 +1174,14 @@ static void dos_sb_hw_command(DOS_VM *vm, U8 command, const U8 *args,
 
 U32 DosPortIn(DOS_VM *vm, U16 port, unsigned width)
 {
+    if (vm->BootDisk && vm->ProtectedMode &&
+        ((port >= 0x1f0u && port <= 0x1f7u) || port == 0x3f6u)) {
+        static U32 disk_input_logs;
+        if (disk_input_logs++ < 16u)
+            KeLog("[dos-ata-probe] in port=%04x width=%u at=%04x:%08x\n",
+                  port, width, vm->Segments[CS], vm->CurrentInstructionIp);
+    }
+    if (DosIdePort(vm, port)) return DosIdeRead(vm, port, width);
     if (width > 8) {
         U32 combined = 0;
         for (unsigned i = 0; i < width / 8; i++) combined |= DosPortIn(vm, (U16)(port + i), 8) << (i * 8);
@@ -890,11 +1242,17 @@ U32 DosPortIn(DOS_VM *vm, U16 port, unsigned width)
     case 0x0064: byte = (vm->KeyboardDataReady || DosKeyAvailable(vm)) ? 0x01u : 0x00u; break;
     case 0x0061: byte = vm->VgaSpeakerControl; break;
     case 0x0040: byte = dos_pit_read(vm); break;
-    case 0x0041: case 0x0042: byte = 0; break;
-    case 0x0020: case 0x00a0: byte = 0; break;
+    case 0x0041: byte = dos_pit1_read(vm); break;
+    case 0x0042: byte = 0; break;
+    case 0x0020: case 0x00a0: {
+        unsigned controller = port == 0x00a0u;
+        byte = vm->PicCommandReadIsr[controller] ? vm->PicIsr[controller]
+                                                : vm->PicIrr[controller];
+        break;
+    }
     case 0x0021: byte = vm->PicMasterMask; break;
     case 0x00a1: byte = vm->PicSlaveMask; break;
-    case 0x03c6: byte = vm->VgaDacMask ? vm->VgaDacMask : 0xffu; break;
+    case 0x03c6: byte = vm->VgaDacMask; break;
     case 0x03c7: byte = 0x03u; break;
     case 0x03c8: byte = vm->VgaDacWriteIndex; break;
     case 0x03c9:
@@ -941,6 +1299,17 @@ U32 DosPortIn(DOS_VM *vm, U16 port, unsigned width)
 
 void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
 {
+    if (vm->BootDisk && vm->ProtectedMode &&
+        ((port >= 0x1f0u && port <= 0x1f7u) || port == 0x3f6u)) {
+        static U32 disk_output_logs;
+        if (disk_output_logs++ < 16u)
+            KeLog("[dos-ata-probe] out port=%04x value=%08x width=%u at=%04x:%08x\n",
+                  port, value, width, vm->Segments[CS], vm->CurrentInstructionIp);
+    }
+    if (DosIdePort(vm, port)) {
+        DosIdeWrite(vm, port, value, width);
+        return;
+    }
     if (width > 8) {
         for (unsigned i = 0; i < width / 8; i++) DosPortOut(vm, (U16)(port + i), (value >> (i * 8)) & 0xffu, 8);
         return;
@@ -1080,13 +1449,28 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
     case 0x0064:
         break;
     case 0x0061: vm->VgaSpeakerControl = byte; break;
-    case 0x0020: case 0x00a0: /* PIC command: ICW1 or EOI */
+    case 0x0020: case 0x00a0: {
+        unsigned controller = port == 0x00a0u;
         if (byte & 0x10u) {
-            if (port == 0x0020) vm->PicMasterInitStep = 1;
-            else vm->PicSlaveInitStep = 1;
+            if (controller) vm->PicSlaveInitStep = 1;
+            else vm->PicMasterInitStep = 1;
+            vm->PicIsr[controller] = 0;
+            vm->PicCommandReadIsr[controller] = 0;
+            vm->PicAutoEoi[controller] = FALSE;
+            vm->PicSpecialMask[controller] = FALSE;
+        } else if (byte & 0x08u) {
+            if (byte & 0x02u) vm->PicCommandReadIsr[controller] = byte & 1u;
+            if (byte & 0x40u) vm->PicSpecialMask[controller] = !!(byte & 0x20u);
+        } else if (byte & 0x20u) {
+            U8 in_service = vm->PicIsr[controller];
+            if (byte & 0x40u)
+                in_service &= (U8)~(1u << (byte & 7u));
+            else
+                in_service &= (U8)(in_service - 1u);
+            vm->PicIsr[controller] = in_service;
         }
-        /* EOI is acknowledged by the virtual interrupt dispatcher. */
         break;
+    }
     case 0x0021:
         if (vm->PicMasterInitStep == 1) {
             vm->PicMasterVectorBase = byte & 0xf8u;
@@ -1094,6 +1478,7 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
         } else if (vm->PicMasterInitStep == 2) {
             vm->PicMasterInitStep = 3; /* ICW3 */
         } else if (vm->PicMasterInitStep == 3) {
+            vm->PicAutoEoi[0] = !!(byte & 0x02u);
             vm->PicMasterInitStep = 0; /* ICW4 */
         } else vm->PicMasterMask = byte;
         break;
@@ -1104,6 +1489,7 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
         } else if (vm->PicSlaveInitStep == 2) {
             vm->PicSlaveInitStep = 3;
         } else if (vm->PicSlaveInitStep == 3) {
+            vm->PicAutoEoi[1] = !!(byte & 0x02u);
             vm->PicSlaveInitStep = 0;
         } else vm->PicSlaveMask = byte;
         break;
@@ -1144,7 +1530,7 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
         }
         break;
     case 0x03c5:
-        if (vm->VgaSequencerIndex == 4 && vm->VideoMode == 0x13u &&
+        if (vm->VgaSequencerIndex == 4 && vm->VideoDisplayMode == 0x13u &&
             ((vm->VgaSequencer[4] ^ byte) & 8u)) {
             for (U32 i = 0; i < VGA_MODE13_SIZE; i++) {
                 if (byte & 8u) vm->Memory[VGA_MEMORY_BASE + i] = vm->VgaPlanes[i & 3u][i >> 2];
@@ -1152,6 +1538,7 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
             }
         }
         vm->VgaSequencer[vm->VgaSequencerIndex % sizeof(vm->VgaSequencer)] = byte;
+        vm->VideoDirty = TRUE;
         break;
     case 0x03cf:
         vm->VgaGraphics[vm->VgaGraphicsIndex % sizeof(vm->VgaGraphics)] = byte;
@@ -1163,17 +1550,48 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
     case 0x0043: {
         U8 channel = byte >> 6;
         U8 access = (byte >> 4) & 3u;
-        if (channel == 0u) {
+        if (channel == 3u) {
+            /* Read-back select bits are active-low. D2 selects PIT channel 1,
+             * which Windows 95 probes as the legacy DRAM refresh timer. */
+            for (U8 selected = 0; selected < 2u; ++selected) {
+                if (byte & (1u << (selected + 1u))) continue;
+                U8 *latched = selected ? &vm->Pit1Latched : &vm->PitLatched;
+                U8 *status_latched = selected ? &vm->Pit1StatusLatched : &vm->PitStatusLatched;
+                U8 *status = selected ? &vm->Pit1StatusLatch : &vm->PitStatusLatch;
+                U8 *read_phase = selected ? &vm->Pit1ReadPhase : &vm->PitReadPhase;
+                U8 control = selected ? vm->Pit1Control : vm->PitControl;
+                U16 *latch = selected ? &vm->Pit1Latch : &vm->PitLatch;
+                U16 *pit_reload = selected ? &vm->Pit1Reload : &vm->PitReload;
+                U32 reload = *pit_reload ? *pit_reload : 65536u;
+                U16 count = selected ? dos_pit1_counter(vm) : dos_pit_counter(vm);
+                if (!(byte & 0x20u) && !*latched) {
+                    *latch = count;
+                    *latched = TRUE;
+                    *read_phase = 0;
+                }
+                if (!(byte & 0x10u) && !*status_latched) {
+                    *status = dos_pit_status(control, count, reload);
+                    *status_latched = TRUE;
+                }
+            }
+        } else if (channel == 0u || channel == 1u) {
+            U8 *control = channel ? &vm->Pit1Control : &vm->PitControl;
+            U8 *read_phase = channel ? &vm->Pit1ReadPhase : &vm->PitReadPhase;
+            U8 *write_phase = channel ? &vm->Pit1WritePhase : &vm->PitWritePhase;
+            U8 *latched = channel ? &vm->Pit1Latched : &vm->PitLatched;
+            U16 *latch = channel ? &vm->Pit1Latch : &vm->PitLatch;
             if (!access) {
                 /* Counter-latch commands do not replace the mode word. */
-                vm->PitLatch = dos_pit_counter(vm);
-                vm->PitLatched = TRUE;
-                vm->PitReadPhase = 0;
+                *latch = channel ? dos_pit1_counter(vm) : dos_pit_counter(vm);
+                *latched = TRUE;
+                *read_phase = 0;
             } else {
-                vm->PitControl = byte;
-                vm->PitReadPhase = 0;
-                vm->PitWritePhase = 0;
-                vm->PitLatched = FALSE;
+                *control = byte;
+                if (!channel) vm->DosTimerPhase = 0;
+                else vm->Pit1EpochTick = (U32)KeGetTickCount();
+                *read_phase = 0;
+                *write_phase = 0;
+                *latched = FALSE;
             }
         }
         break;
@@ -1189,9 +1607,25 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
             vm->PitReload = (U16)(vm->PitLowByte | ((U16)byte << 8));
             vm->PitWritePhase = 0;
         }
+        if (access == 1u || access == 2u || !vm->PitWritePhase)
+            vm->DosTimerPhase = 0;
         break;
     }
-    case 0x0041: case 0x0042:
+    case 0x0041: {
+        U8 access = (vm->Pit1Control >> 4) & 3u;
+        if (access == 1u) vm->Pit1Reload = (U16)((vm->Pit1Reload & 0xff00u) | byte);
+        else if (access == 2u) vm->Pit1Reload = (U16)((vm->Pit1Reload & 0x00ffu) | ((U16)byte << 8));
+        else if (!vm->Pit1WritePhase) {
+            vm->Pit1LowByte = byte;
+            vm->Pit1WritePhase = 1;
+        } else {
+            vm->Pit1Reload = (U16)(vm->Pit1LowByte | ((U16)byte << 8));
+            vm->Pit1WritePhase = 0;
+        }
+        vm->Pit1EpochTick = (U32)KeGetTickCount();
+        break;
+    }
+    case 0x0042:
         break;
     default:
         break;
@@ -1206,30 +1640,81 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
 /* Unscaled VGA scanout, shared by each HWND's crop in the X11 backend. */
 void DosVideoDimensions(DOS_VM *vm, U16 *width, U16 *height)
 {
-    *width = (vm->VideoMode == 0x13 || vm->VideoMode == 4 ||
-              vm->VideoMode == 5 || vm->VideoMode == 0x0d) ? 320 : 640;
-    *height = vm->VideoMode == 0x0f || vm->VideoMode == 0x10 ? 350 :
-              vm->VideoMode == 0x11 || vm->VideoMode == 0x12 ? 480 : 200;
+    if (vm->VideoDisplayMode <= 3u) {
+        dos_video_prepare_text_layout(vm);
+        *width = (U16)(dos_video_text_layout.Columns *
+                       dos_video_text_layout.CellWidth);
+        *height = (U16)(dos_video_text_layout.Rows *
+                        dos_video_text_layout.CellHeight);
+        return;
+    }
+    *width = (vm->VideoDisplayMode == 0x13 || vm->VideoDisplayMode == 4 ||
+              vm->VideoDisplayMode == 5 || vm->VideoDisplayMode == 0x0d) ? 320 : 640;
+    *height = vm->VideoDisplayMode == 0x13 && !(vm->VgaSequencer[4] & 8u) &&
+              (vm->VgaCrtc[0x17] & 0x40u) ? 400 :
+              vm->VideoDisplayMode == 0x0f || vm->VideoDisplayMode == 0x10 ? 350 :
+              vm->VideoDisplayMode == 0x11 || vm->VideoDisplayMode == 0x12 ? 480 : 200;
 }
 U32 DosVideoRgbPixel(DOS_VM *vm, INT32 x, INT32 y)
 {
+    if (vm->VideoDisplayMode <= 3u) {
+        DOS_TEXT_LAYOUT *layout = &dos_video_text_layout;
+        if (layout->Vm != vm) dos_video_prepare_text_layout(vm);
+        U32 text_width = layout->Columns * layout->CellWidth;
+        U32 text_height = layout->Rows * layout->CellHeight;
+        if (x < 0 || y < 0 || (U32)x >= text_width ||
+            (U32)y >= text_height) return 0;
+        U32 row = (U32)y / layout->CellHeight;
+        U32 col = (U32)x / layout->CellWidth;
+        U32 local_x = (U32)x % layout->CellWidth;
+        U32 local_y = (U32)y % layout->CellHeight;
+        U32 cell = ((layout->Start + row * layout->Columns + col) & 0x3fffu) * 2u;
+        U8 ch = vm->Memory[0xb8000u + cell];
+        U8 attr = vm->Memory[0xb8000u + cell + 1u];
+        U8 fg = attr & 15u;
+        U8 bg = (attr >> 4) & ((vm->VgaAttribute[0x10] & 8u) ? 7u : 15u);
+        if (layout->VddError) {
+            bg = 1u;
+            if (row == layout->TitleRow) { fg = 15u; bg = 7u; }
+        }
+
+        U32 table = layout->CellHeight == 16u ? 0u :
+                    layout->CellHeight == 14u ? 1u : 2u;
+        U32 glyph_at = 0xc0000u + table * 0x1000u +
+                       (U32)ch * layout->CellHeight + local_y;
+        U32 alpha = (vm->Memory[glyph_at] & (0x80u >> local_x)) ? 255u : 0u;
+        U32 f = dos_vga_attribute_color(vm, fg);
+        U32 b = dos_vga_attribute_color(vm, bg);
+        U32 fr = (f >> GfxFramebuffer.RedShift) & 0xffu;
+        U32 fg0 = (f >> GfxFramebuffer.GreenShift) & 0xffu;
+        U32 fb = (f >> GfxFramebuffer.BlueShift) & 0xffu;
+        U32 br = (b >> GfxFramebuffer.RedShift) & 0xffu;
+        U32 bg0 = (b >> GfxFramebuffer.GreenShift) & 0xffu;
+        U32 bb = (b >> GfxFramebuffer.BlueShift) & 0xffu;
+        U32 inverse = 255u - alpha;
+        U32 red = (fr * alpha + br * inverse + 127u) / 255u;
+        U32 green = (fg0 * alpha + bg0 * inverse + 127u) / 255u;
+        U32 blue = (fb * alpha + bb * inverse + 127u) / 255u;
+        return (red << 16) | (green << 8) | blue;
+    }
     U16 width,height; DosVideoDimensions(vm,&width,&height);
     if (x<0 || y<0 || x>=width || y>=height) return 0;
     U8 index=0;
     U32 start=((U32)vm->VgaCrtc[0x0c]<<8)|vm->VgaCrtc[0x0d];
-    if (vm->VideoMode>=0x0d && vm->VideoMode<=0x12) {
+    if (vm->VideoDisplayMode>=0x0d && vm->VideoDisplayMode<=0x12) {
         U32 offset=(start+(U32)y*(width/8u)+(U32)x/8u)&0xffff;
         for (U32 p=0;p<4;p++) index|=((vm->VgaPlanes[p][offset]>>(7-(x&7)))&1)<<p;
         U8 select=vm->VgaAttribute[0x14];
         index=vm->VgaAttribute[index]&63;
         if (vm->VgaAttribute[0x10]&0x80) index=(index&15)|((select&3)<<4);
         index=(index|((select&12)<<4))&vm->VgaDacMask;
-    } else if (vm->VideoMode==0x13) {
+    } else if (vm->VideoDisplayMode==0x13) {
         index=(vm->VgaSequencer[4]&8)?vm->Memory[0xa0000+y*320+x]:
               vm->VgaPlanes[x&3][(start+y*80+x/4)&0xffff];
-    } else if (vm->VideoMode>=4 && vm->VideoMode<=6) {
-        U8 b=vm->Memory[0xb8000+dos_cga_scanline_offset(y)+(vm->VideoMode==6?x/8:x/4)];
-        U8 value=vm->VideoMode==6?((b>>(7-(x&7)))&1):((b>>(6-2*(x&3)))&3);
+        index &= vm->VgaDacMask;
+    } else if (vm->VideoDisplayMode>=4 && vm->VideoDisplayMode<=6) {
+        U8 b=vm->Memory[0xb8000+dos_cga_scanline_offset(y)+(vm->VideoDisplayMode==6?x/8:x/4)];
+        U8 value=vm->VideoDisplayMode==6?((b>>(7-(x&7)))&1):((b>>(6-2*(x&3)))&3);
         U8 c=vm->VgaAttribute[value];
         U32 red=((c&4)?42:0)+((c&32)?21:0),g=((c&2)?42:0)+((c&16)?21:0),blue=((c&1)?42:0)+((c&8)?21:0);
         return (((red*255+31)/63)<<16)|(((g*255+31)/63)<<8)|((blue*255+31)/63);

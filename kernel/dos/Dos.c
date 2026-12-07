@@ -340,6 +340,7 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
   if (!vm)
     return STATUS_NO_MEMORY;
   memset(vm, 0, sizeof(*vm));
+  vm->Mpl = 3u;
   vm->SourceImage = image;
   BOOLEAN windows31 = dos_command_is_windows31(command) ||
       (KeGetCurrentThread()->Process && dos_command_is_windows31(
@@ -364,6 +365,8 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
   vm->PicSlaveVectorBase = 0x70u;
   vm->PitControl = 0x36u; /* channel 0, low/high byte, square-wave mode */
   vm->PitReload = 0;
+  vm->Pit1Control = 0x54u; /* channel 1, low byte, rate generator */
+  vm->Pit1Reload = 18u; /* legacy DRAM refresh cadence */
   vm->VgaMiscOutput = 0x63u;
   vm->VgaDacMask = 0xffu;
   vm->SbDspVersionMajor = 2u;
@@ -424,6 +427,7 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
     0x75, 0x04,                   /* jnz tick_done */
     0xff, 0x06, 0x6e, 0x04,       /* inc word [046Eh] */
     0xcd, 0x1c,                   /* tick_done: int 1Ch */
+    0xfa, 0xb0, 0x20, 0xe6, 0x20, /* cli; mov al,20h; out 20h,al */
     0x1f, 0x07, 0x5f, 0x5e,       /* pop ds, es, di, si */
     0x5d, 0x5b, 0x5a, 0x59,       /* pop bp, bx, dx, cx */
     0x58, 0xcf                    /* pop ax; iret */
@@ -466,16 +470,32 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
   int raw_boot = dos_is_raw_boot_image(command, image, size);
   int ok;
   if (raw_boot) {
+    /* Each native BIOS callback precedes its IRET as in DOSBox. */
+    const U8 bios_callbacks[] = {0x10u, 0x13u, 0x16u};
+    for (U32 i = 0; i < sizeof(bios_callbacks); i++) {
+      U32 stub = ((U32)DOS_BUILTIN_SEGMENT << 4) + DOS_BUILTIN_OFFSET(bios_callbacks[i]);
+      vm->Memory[stub] = 0x90u;
+      vm->Memory[stub + 1u] = 0xcfu;
+    }
     /* DOSBox boots small images as floppy A: and larger images as hard disk
      * C:.  Use the BPB geometry where available so DOS 3.x floppy images
      * (including the Windows 2.x setup disk) see the same BIOS device. */
     vm->BootDisk = image;
+    DosVideoInitializeFonts(vm);
+    DosVideoSetMode(vm, 3u);
     vm->BootDiskSize = (U32)size;
     vm->BootDiskSectors = (U32)(size / 512u);
     BOOLEAN floppy_image = vm->BootDiskSectors <= 2880u;
     vm->DosWindows2 = floppy_image &&
         dos_image_has_root_file(image, size, "WIN200  ", "BIN");
     vm->BootDrive = floppy_image ? 0x00u : 0x80u;
+    if (!floppy_image) {
+      extern const U8 DosIdeBiosIoStart[], DosIdeBiosIoEnd[];
+      U32 rom = (U32)DOS_BUILTIN_SEGMENT << 4;
+      DosIdeReset(vm);
+      memcpy(vm->Memory + rom + DOS_IDE_BIOS_IO_OFFSET,
+             DosIdeBiosIoStart, DosIdeBiosIoEnd - DosIdeBiosIoStart);
+    }
     if (floppy_image) {
       U16 bpb_sectors = (U16)(image[24] | ((U16)image[25] << 8));
       U16 bpb_heads = (U16)(image[26] | ((U16)image[27] << 8));
@@ -571,6 +591,14 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
                           ? KeGetCurrentThread()->Process->CurrentDirectory
                           : "C:\\";
     DosInitializeSystemData(vm, cwd);
+  } else if (ok && raw_boot) {
+    /* VMM Exec_Int services INT 21h through the built-in handler even for a
+     * raw-booted guest DOS. The guest owns the real DOS structures, but the
+     * built-in AH=52h path must still return a complete List of Lists. */
+    const char *cwd = KeGetCurrentThread()->Process
+                          ? KeGetCurrentThread()->Process->CurrentDirectory
+                          : "C:\\";
+    DosInitializeSystemData(vm, cwd);
   }
   KeGetCurrentThread()->DosContext = previous;
   if (!ok) {
@@ -603,6 +631,7 @@ void DosDestroyVm(PVOID context) {
   }
   if (vm->SourceImage) ExFreePool(vm->SourceImage);
   if (!vm->XSession) ConRedraw();
+  DosCpuReleasePageBacking(vm);
   if (vm->SbDmaAllocationPhysical != MM_INVALID_PHYS)
     MmFreePages(vm->SbDmaAllocationPhysical, 32);
   ExFreePool(vm->Memory);
@@ -619,17 +648,26 @@ U8 run_vm(DOS_VM *vm) {
   /* Keep the DOS context in a local pointer throughout the hot instruction
    * loop instead of looking it up again for every guest instruction. */
   while (vm->Running) {
+    if (vm->PanicScreen) {
+      /* Keep the Windows 95 protection-error text frame on screen instead of
+       * returning to COMMAND.COM, which immediately clears mode 3 memory. */
+      vm->VideoDirty = TRUE;
+      DosVideoPresent(vm);
+      KeYield();
+      continue;
+    }
     /* Execute a short batch inside Cpu.c. This removes the cross-module
      * run-loop call from every guest instruction without changing instruction
      * boundaries, virtual IRQ polling, or the kernel timer's preemption. */
     if (!DosCpuRunBatch(vm, DOS_CPU_BATCH_SIZE)) break;
     /* DOS applications hosted by Xorg often poll video/input without blocking.
      * Yield periodically so the X server and its clients get prompt CPU time. */
-    if (vm->XSession && !(vm->Steps & 0xffffu)) KeYield();
+    if (!vm->PageFaultDepth && vm->XSession && !(vm->Steps & 0xffffu))
+      KeYield();
     /* The timer IRQ enforces the normal kernel-thread quantum.  A periodic
      * cooperative yield is only a long-run safety valve for unusual systems
      * where the timer is masked. The batch size divides this interval. */
-    if (!(vm->Steps & 0xfffffu)) {
+    if (!vm->PageFaultDepth && !(vm->Steps & 0xfffffu)) {
       KeYield();
     }
   }

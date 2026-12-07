@@ -68,7 +68,10 @@ NORETURN void KeBugCheck(ULONG code, const char *message)
         RtlFormat(stop, sizeof(stop), "STOP: 0x%08x", code);
         UINT32 background = GfxColor(0, 0, 120);
         UINT32 foreground = GfxColor(255, 255, 255);
-        GfxFillRect(0, 0, GfxFramebuffer.Width, 3 * GFX_FONT_H, background);
+        /* The STOP screen owns the whole display; limiting the fill to the
+         * message rows leaves the DOS/desktop pixels visible underneath. */
+        GfxFillRect(0, 0, GfxFramebuffer.Width, GfxFramebuffer.Height,
+                    background);
         GfxDrawString(0, 0, stop, foreground, background);
         if (message)
             GfxDrawString(0, GFX_FONT_H, message, foreground, background);

@@ -14,7 +14,7 @@ typedef UINT32 U32;
 typedef UINT64 U64;
 
 #define DOS_REAL_MEMORY_SIZE 0x100000u
-#define MEM_SIZE 0x04000000u /* 64 MiB */
+#define MEM_SIZE 0x08000000u /* 128 MiB */
 #define DOS_DPMI_MAX_BLOCKS 128u
 #define DOS_XMS_BASE 0x00110000u /* Above the HMA reserved by XMS. */
 #define DOS_XMS_CAPACITY (MEM_SIZE - DOS_XMS_BASE)
@@ -41,6 +41,8 @@ typedef UINT64 U64;
 #define PSP 0x1000u
 #define DOS_BUILTIN_SEGMENT 0xf000u
 #define DOS_BUILTIN_OFFSET(vector) (0x1000u + (U16)(vector) * 4u)
+#define DOS_IDE_BIOS_IO_OFFSET 0x1c00u
+#define DOS_IDE_BIOS_TASK_FILE 0x1c80u
 #define DOS_ENV_SEGMENT 0x0f00u
 #define DOS_ENV_SIZE 0x1000u
 #define CF 1u
@@ -132,6 +134,12 @@ typedef struct _DOS_VM {
   U8 *Memory;
   U8 *SourceImage; /* owned file buffer retained for a raw boot disk */
   U8 *BootDisk;
+  U8 BootDiskLastStatus;
+  U8 IdeTaskFile[8], IdeControl, IdeCommand, IdeStatus;
+  U16 IdeOffset, IdeRemaining;
+  U8 IdeMultipleCount, IdeBlockSectors;
+  U32 IdeLba;
+  U8 IdeSector[16u * 512u];
   U32 BootDiskSize, BootDiskSectors;
   U16 BootDiskHeads, BootDiskSectorsPerTrack, BootDiskCylinders;
   U8 BootDrive;
@@ -144,7 +152,7 @@ typedef struct _DOS_VM {
   U32 Eip, Eflags, Cr0, Cr2, Cr3, Cr4;
   U32 DebugRegisters[8];
   U32 TestRegisters[2]; /* 386 TR6/TR7, used by the VMM compatibility probe. */
-  DOS_PAGE_CACHE_ENTRY PageCache[64];
+  DOS_PAGE_CACHE_ENTRY PageCache[1024];
   U16 FpuControl, FpuStatus;
   BOOLEAN FpuInitialized; /* host x87 state has been initialized for this DOS thread */
   BOOLEAN FpuTraceLogged; /* one-time guest SS:SP diagnostic for first x87 instruction */
@@ -176,6 +184,13 @@ typedef struct _DOS_VM {
   U8 PendingException;
   U16 PendingExceptionError;
   U8 Cpl; /* Real-to-protected entry starts at ring zero regardless of CS bits. */
+  U8 Mpl; /* DOSBox memory privilege level used while recursively handling #PF. */
+  U8 PageFaultDepth;
+  struct {
+    U8 PreviousMpl;
+    U16 Cs;
+    U32 Eip, Linear, PageEntryAddress;
+  } PageFaultStack[80];
   DOS_FILE *Files[DOS_MAX_HANDLES];
   DOS_BLOCK Blocks[DOS_MAX_BLOCKS];
   U16 InitialParagraphs;
@@ -234,11 +249,16 @@ typedef struct _DOS_VM {
   U8 PicMasterVectorBase, PicSlaveVectorBase;
   U8 PicMasterInitStep, PicSlaveInitStep;
   U8 PicIrr[2], PicIsr[2], PicCommandReadIsr[2];
+  BOOLEAN PicAutoEoi[2];
   U8 PicSpecialMask[2];
   U8 PicEdgeLevelControl[2];
   U8 PitControl, PitReadPhase, PitWritePhase, PitLowByte;
   U16 PitReload, PitLatch;
-  U8 PitLatched;
+  U8 PitLatched, PitStatusLatch, PitStatusLatched;
+  U8 Pit1Control, Pit1ReadPhase, Pit1WritePhase, Pit1LowByte;
+  U16 Pit1Reload, Pit1Latch;
+  U32 Pit1EpochTick;
+  U8 Pit1Latched, Pit1StatusLatch, Pit1StatusLatched;
   U16 DmaRegisters[8];
   U8 DmaPageRegisters[16], DmaFlipFlop, DmaStatus;
   U8 DmaCommand, DmaMask, DmaMode;
@@ -250,6 +270,7 @@ typedef struct _DOS_VM {
   U8 *SbDmaBuffer;
   BOOLEAN SbDspReset, SbHardwarePresent;
   U32 LastVideoTick, LastTimerTick, DosTimerPhase, VideoPresentPhase;
+  U64 TscBase, TscLast;
   U32 VideoFpsLastTick, VideoFpsFrames;
   U32 PortTraceCount;
   U8 UartRegisters[2][8];
@@ -279,6 +300,11 @@ typedef struct _DOS_VM {
   U8 CurrentOpcode;
   U8 CurrentRepeatPrefix;
   U8 InterruptShadow;
+  BOOLEAN Halted;
+  /* Windows 95's VMM protection-error stub prints its message and then
+   * returns to COMMAND.COM, which clears text memory.  Keep the VM parked
+   * on the error frame instead of letting the shell erase it. */
+  BOOLEAN PanicScreen;
   U32 HardwarePollDeadline;
   U32 HardwarePollCountdown; /* compatibility mirror for native JIT probes */
   DOS_JIT_CACHE *JitCache;
@@ -432,8 +458,7 @@ static inline void wb(U16 s, U32 o, U8 v) {
         KeLog("[dos-ivt08-handler-write] step=%08x at=%04x:%04x linear=%05x byte=%02x\n",
               vm->Steps, vm->Segments[CS], vm->Ip, linear, v);
     }
-    if (((vm->VideoMode >= 4u && vm->VideoMode <= 6u) ||
-         vm->VideoMode <= 3u) && linear >= 0xb8000u && linear < 0xbc000u)
+    if (vm->VideoDisplayMode <= 6u && linear >= 0xb8000u && linear < 0xc0000u)
       vm->VideoDirty = TRUE;
   }
 }
@@ -466,6 +491,10 @@ BOOLEAN dos_find_next(void);
 BOOLEAN dos_find_fcb(U16 source_segment, U16 source_offset, BOOLEAN first);
 void fail(const char *s);
 void dos_int(U8 n);
+void dos_bios_disk(void);
+BOOLEAN dos_bios_keyboard_service(void);
+BOOLEAN dos_bios_video_service(void);
+U32 dos_bios_buffer_address(DOS_VM *vm, U16 segment, U16 offset, BOOLEAN write);
 void DosMousePoll(DOS_VM *vm);
 void DosMouseSetDefaultCursor(DOS_VM *vm);
 void DosMouseInitialize(DOS_VM *vm);
@@ -479,7 +508,13 @@ void DosUpdateMemoryControlBlocks(DOS_VM *vm);
 void DosUpdateSftEntry(DOS_VM *vm, U16 handle);
 U32 DosPortIn(DOS_VM *vm, U16 port, unsigned width);
 void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width);
+BOOLEAN DosIdePort(DOS_VM *vm, U16 port);
+U32 DosIdeRead(DOS_VM *vm, U16 port, unsigned width);
+void DosIdeWrite(DOS_VM *vm, U16 port, U32 value, unsigned width);
+void DosIdeReset(DOS_VM *vm);
+void DosIdeBiosRead(DOS_VM *vm, U32 lba, BOOLEAN extended);
 void DosVideoSetMode(DOS_VM *vm, U8 mode);
+void DosVideoTeletype(DOS_VM *vm, U8 ch);
 void DosVideoInherit(DOS_VM *destination, const DOS_VM *source);
 void DosVideoSetPaletteRegister(DOS_VM *vm, U8 index, U8 value);
 U8 DosVideoGetPaletteRegister(DOS_VM *vm, U8 index);
@@ -493,6 +528,8 @@ BOOLEAN KbdMirroredInputEventAvailable(void);
 void step(void);
 void step_vm(DOS_VM *vm);
 U32 DosCpuRunBatch(DOS_VM *vm, U32 max_steps);
+void DosCpuReleasePageBacking(DOS_VM *vm);
+void DosSyncLowDosDataAlias(DOS_VM *vm);
 U32 DosJitRun(DOS_VM *vm, U32 instruction_budget);
 U32 DosJitRunHot(DOS_VM *vm, U32 instruction_budget);
 void DosJitDestroy(DOS_VM *vm);
@@ -513,6 +550,7 @@ BOOLEAN DosKeyAvailable(DOS_VM *vm);
 const MOUSE_STATE *DosHostMouse(DOS_VM *vm);
 
 void DosXAgent(DOS_VM *vm, void *packet);
+void DosXmsCall(DOS_VM *vm);
 void DosVideoDimensions(DOS_VM *vm, U16 *width, U16 *height);
 U32 DosVideoRgbPixel(DOS_VM *vm, INT32 x, INT32 y);
 #define DOS_X_PACKET_SIZE 76u

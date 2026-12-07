@@ -1,11 +1,107 @@
 #include "Internal.h"
 
 static U8 parity(U8 v);
+static U16 decimal_adjust(U8 opcode, U16 value, U16 *flags_ptr);
 static U8 dos_trace_vmm_ud;
 static U8 dos_trace_vmm_exit;
+
+/* Small rolling trace used to recover the instructions leading into VMM's
+ * fatal-error stub.  The normal final trace stops after a fixed number of
+ * instructions, which is usually exhausted long before the error path. */
+typedef struct {
+  U32 Cs, Ip, Op, Eflags;
+  U32 Ax, Bx, Cx, Dx, Si, Di, Bp, Sp;
+} W95_RING_ENTRY;
+#define W95_RING_SIZE 4096u
+#define W95_PRE_RING_SIZE 256u
+static W95_RING_ENTRY w95_ring[W95_RING_SIZE];
+static U32 w95_ring_count;
+/* The fatal shutdown path can run for tens of thousands of instructions
+ * before it reaches c0004444. Keep a small always-armed history from the
+ * first page fault so the caller of c0223b62 and its immediate context are
+ * still available when the large final ring has wrapped. */
+static W95_RING_ENTRY w95_pre_ring[W95_PRE_RING_SIZE];
+static U32 w95_pre_ring_count;
+static U8 w95_ring_armed;
+static U8 w95_shutdown_entry_logged[3];
+/* Keep the last physical frame behind the VMM code PTE so page-fault logs can
+ * distinguish an evicted page from a stale function pointer. */
+static U32 w95_vmm_code_page_entry;
+static U32 w95_vmm_code_page_frame;
+static U32 w95_vmm_code_page_pte;
+static U8 w95_vmm_code_page_snapshot[0x1000];
+static U8 w95_vmm_code_page_snapshot_valid;
+/* Preserve the VMM page that faults during Win95's late memory startup.  The
+ * guest drops this pageable page before its paging file is usable, just as it
+ * does for the VMM32 code page above. */
+static U32 w95_vmm_startup_page_entry;
+static U32 w95_vmm_startup_page_frame;
+static U32 w95_vmm_startup_page_pte;
+static U8 w95_vmm_startup_page_snapshot[0x1000];
+static U8 w95_vmm_startup_page_snapshot_valid;
+/* Preserve pageable VMM/VxD frames that Win95 evicts before its swap file is
+ * usable. DOSBox-X's recursive PageFaultCore then lets the guest retry using
+ * this backing when it services a fault for the evicted page. */
+typedef struct {
+  DOS_VM *Vm;
+  U32 Entry, Pte, Age;
+  U8 *Data;
+} W95_PAGE_BACKING;
+#define W95_PAGE_BACKING_COUNT 2048u
+static W95_PAGE_BACKING w95_page_backing[W95_PAGE_BACKING_COUNT];
+static U32 w95_page_backing_age;
+static void dos_page_backing_save(DOS_VM *vm, U32 entry, U32 old_pte) {
+  if (!vm || !vm->BootDisk || !(old_pte & 1u)) return;
+  W95_PAGE_BACKING *slot = NULL, *free_slot = NULL, *oldest = NULL;
+  for (U32 i = 0; i < W95_PAGE_BACKING_COUNT; ++i) {
+    W95_PAGE_BACKING *backing = &w95_page_backing[i];
+    if (backing->Vm == vm && backing->Entry == entry) {
+      slot = backing;
+      break;
+    }
+    if (!backing->Data && !free_slot) free_slot = backing;
+    if (!oldest || backing->Age < oldest->Age) oldest = backing;
+  }
+  if (!slot) slot = free_slot ? free_slot : oldest;
+  if (!slot) return;
+  if (!slot->Data)
+    slot->Data = ExAllocatePoolWithTag(NonPagedPool, 0x1000u, 'p95D');
+  U32 frame = old_pte & 0xfffff000u;
+  if (!slot->Data || frame > MEM_SIZE - 0x1000u) return;
+  memcpy(slot->Data, vm->Memory + frame, 0x1000u);
+  slot->Vm = vm;
+  slot->Entry = entry;
+  slot->Pte = old_pte;
+  slot->Age = ++w95_page_backing_age;
+}
+
+static int dos_is_active_page_table(DOS_VM *vm, U32 physical) {
+  if (!vm || !vm->Cr3 || vm->Cr3 > MEM_SIZE - 0x1000u) return 0;
+  U32 directory = vm->Cr3 & 0xfffff000u;
+  if (physical >= directory && physical < directory + 0x1000u) return 1;
+  for (U32 i = 0; i < 1024u; ++i) {
+    U32 pde;
+    memcpy(&pde, vm->Memory + directory + i * 4u, sizeof(pde));
+    if (!(pde & 1u) || ((vm->Cr4 & 0x10u) && (pde & 0x80u))) continue;
+    U32 table = pde & 0xfffff000u;
+    if (physical >= table && physical < table + 0x1000u) return 1;
+  }
+  return 0;
+}
+
+void DosCpuReleasePageBacking(DOS_VM *vm) {
+  if (!vm) return;
+  for (U32 i = 0; i < W95_PAGE_BACKING_COUNT; ++i) {
+    W95_PAGE_BACKING *backing = &w95_page_backing[i];
+    if (backing->Vm != vm) continue;
+    if (backing->Data) ExFreePool(backing->Data);
+    memset(backing, 0, sizeof(*backing));
+  }
+}
 static U8 dos_watch_getddb_return;
 static U8 dos_trace_page_fault;
 static U32 dos_page_fault_trace_steps;
+static U32 dos_page_fault_trace_count;
 static int condition(unsigned cc);
 static int condition_flags(U32 tested_flags, unsigned cc);
 static U32 pm_register(DOS_VM *vm, unsigned index, unsigned width);
@@ -14,13 +110,18 @@ static U16 dpmi_make_descriptor(U32 base, U32 limit, U8 access, U8 desc_flags);
 static U16 dpmi_copy_descriptor(U16 function);
 static void x87_apply_control(DOS_VM *vm);
 static void x87_initialize(DOS_VM *vm);
+static void x87_capture_status(DOS_VM *vm);
+static void x87_state16_to_host108(const U8 *guest, U8 *host);
+static void x87_state108_to_guest94(const U8 *host, U8 *guest);
+static void x87_integer_arithmetic(U8 opcode, U8 operation, U32 raw,
+                                  unsigned width);
 static int dpmi_simulate_real_interrupt(U8 vector, U32 structure,
                                         int force_builtin_dos);
 void step_vm(DOS_VM *vm);
 static int dos_has_guest_interrupt_handler(U8 vector) {
   U16 offset = rw(0, (U16)(vector * 4u));
   U16 segment = rw(0, (U16)(vector * 4u + 2u));
-  return (offset || segment) &&
+  return (offset || segment) && !(offset == 0xffffu && segment == 0xffffu) &&
          !(offset == DOS_BUILTIN_OFFSET(vector) &&
            segment == DOS_BUILTIN_SEGMENT);
 }
@@ -107,6 +208,10 @@ static int read_descriptor_impl(U16 selector, DOS_DESCRIPTOR *out, int require_p
       physical > MEM_SIZE - 8)
     return 0;
   const U8 *p = current()->Memory + physical;
+  if (current()->BootDisk && selector == 8u)
+    KeLog("[dos-w95-gdt-selector8] base=%08x linear=%08x physical=%08x bytes=%02x %02x %02x %02x %02x %02x %02x %02x cr3=%08x\n",
+          table->Base, at, physical, p[0], p[1], p[2], p[3], p[4], p[5],
+          p[6], p[7], current()->Cr3);
   U32 limit = (U32)p[0] | ((U32)p[1] << 8) | ((U32)p[6] & 0x0fu) << 16;
   out->Base = (U32)p[2] | ((U32)p[3] << 8) | ((U32)p[4] << 16) |
               ((U32)p[7] << 24);
@@ -662,8 +767,15 @@ static int load_segment(unsigned index, U16 selector) {
   }
   DOS_DESCRIPTOR descriptor;
   memset(&descriptor, 0, sizeof(descriptor));
-  if (!read_descriptor(selector, &descriptor) || !(descriptor.Access & 0x10u))
+  if (!read_descriptor_raw(selector, &descriptor))
     return 0;
+  if (!descriptor.Valid) {
+    if (!queue_protected_fault(current(), index == SS ? 12u : 11u,
+                               selector & 0xfffcu))
+      fail("DOSVM: not-present protected segment fault\r\n");
+    return 0;
+  }
+  if (!(descriptor.Access & 0x10u)) return 0;
   U8 type = descriptor.Access & 0x0fu;
   int executable = !!(type & 8u), readable = !!(type & 2u), writable = !!(type & 2u);
   U8 dpl = (descriptor.Access >> 5) & 3u;
@@ -689,10 +801,25 @@ static int enter_protected_mode(U32 cr0) {
   DOS_VM *vm = current();
   if ((cr0 & 0x80000000u) && !(cr0 & 1u)) return 0;
   if (!(vm->Cr0 & 1u) && (cr0 & 1u)) {
-    if (vm->BootDisk)
-      KeLog("[dos-w95-enter-pm] step=%08x at=%04x:%08x cr0=%08x->%08x gdtr=%08x:%04x flags=%04x\n",
+    if (vm->BootDisk) {
+      U32 linear = ((U32)vm->Segments[CS] << 4) + vm->Ip;
+      U32 pde_at = (vm->Cr3 & 0xfffff000u) + (linear >> 22) * 4u;
+      U32 pde = pde_at <= MEM_SIZE - 4u
+                    ? dos_guest_load(vm->Memory + pde_at, 4u) : 0;
+      U32 pte_at = (pde & 0xfffff000u) + (((linear >> 12) & 0x3ffu) * 4u);
+      U32 pte = (pde & 1u) && pte_at <= MEM_SIZE - 4u
+                    ? dos_guest_load(vm->Memory + pte_at, 4u) : 0;
+      KeLog("[dos-w95-enter-pm] step=%08x at=%04x:%08x cr0=%08x->%08x cr3=%08x gdtr=%08x:%04x flags=%04x linear=%08x pde0=%08x pte=%08x phys-bytes=%02x %02x %02x %02x\n",
             vm->Steps, vm->Segments[CS], vm->Ip, vm->Cr0, cr0,
-            vm->Gdtr.Base, vm->Gdtr.Limit, vm->Flags);
+            vm->Cr3, vm->Gdtr.Base, vm->Gdtr.Limit, vm->Flags,
+            linear, pde, pte, vm->Memory[linear], vm->Memory[linear + 1u],
+            vm->Memory[linear + 2u], vm->Memory[linear + 3u]);
+      KeLog("[dos-w95-gdt-snapshot] base=%08x limit=%04x bytes=",
+            vm->Gdtr.Base, vm->Gdtr.Limit);
+      for (U32 i = 0; i < 24u; ++i)
+        KeLog("%02x%s", vm->Memory[(vm->Gdtr.Base + i) % MEM_SIZE],
+              i == 23u ? "\n" : " ");
+    }
     for (unsigned i = 0; i < 6; i++) {
       vm->SegmentCache[i].Base = (U32)vm->Segments[i] << 4;
       vm->SegmentCache[i].Limit = 0xffffu;
@@ -708,7 +835,10 @@ static int enter_protected_mode(U32 cr0) {
     /* Keep decoding through the cached CS until the real-mode far jump.
      * DOSX clears PE before that jump; CS is still a protected selector. */
   }
-  if ((vm->Cr0 ^ cr0) & 0x80000000u)
+  /* DOSBox's CPU_SET_CRX reconfigures paging whenever CR0 changes. In
+   * particular, do not keep translations made under the old protection or
+   * paging mode after PE/WP/AM bits change. */
+  if (vm->Cr0 != cr0)
     memset(vm->PageCache, 0, sizeof(vm->PageCache));
   vm->Cr0 = cr0;
   return 1;
@@ -726,13 +856,48 @@ static int dos_write_control(DOS_VM *vm, unsigned cr, U32 value) {
   switch (cr) {
   case 0: return enter_protected_mode(value);
   case 2: vm->Cr2 = value; return 1;
-  case 3: vm->Cr3 = value; memset(vm->PageCache, 0, sizeof(vm->PageCache)); return 1;
+  case 3:
+    if (vm->BootDisk) {
+      static U32 cr3_write_count;
+      U32 count = ++cr3_write_count;
+      /* Win95 deliberately reloads CR3 with the same directory to flush the
+       * hardware TLB. Keep the software-TLB invalidation below, but avoid a
+       * synchronous serial log for every flush: that can dominate boot time
+       * and drown out the fault/loop diagnostics we're trying to collect. */
+      if (count <= 8u || value != vm->Cr3 || (count & 0x3ffu) == 0u)
+        KeLog("[dos-w95-cr3-write] count=%u at=%04x:%08x old=%08x new=%08x\n",
+              count, vm->Segments[CS], vm->Ip, vm->Cr3, value);
+    }
+    vm->Cr3 = value;
+    memset(vm->PageCache, 0, sizeof(vm->PageCache));
+    return 1;
   case 4: vm->Cr4 = value; memset(vm->PageCache, 0, sizeof(vm->PageCache)); return 1;
   default: return 0;
   }
 }
-/* 32-bit non-PAE x86 page walk. The small per-VM direct-mapped cache keeps
- * ordinary guest execution cheap; permission checks still run on every hit. */
+/* DOSBox keeps the architectural DR6/DR7 fixed bits on writes and aliases
+ * DR4/DR5 to them on CPUs without CR4.DE. Keep this shared by the real-mode
+ * and protected-mode decoders so a mode transition cannot change DR state. */
+static int dos_debug_register(DOS_VM *vm, unsigned dr, int write, U32 *value) {
+  if (dr == 4u || dr == 5u) {
+    if (vm->Cr4 & 8u) return 0;
+    dr += 2u;
+  }
+  if (dr > 7u || (dr == 4u || dr == 5u)) return 0;
+  if (!write) {
+    *value = vm->DebugRegisters[dr];
+    return 1;
+  }
+  if (dr == 6u)
+    vm->DebugRegisters[6] = (*value | 0xffff0ff0u) & 0xffffefffu;
+  else if (dr == 7u)
+    vm->DebugRegisters[7] = (*value | 0x00000400u) & 0xffff2fffu;
+  else
+    vm->DebugRegisters[dr] = *value;
+  return 1;
+}
+/* 32-bit non-PAE x86 page walk with a software TLB. Page-table writes do not
+ * invalidate cached translations; only INVLPG or a CR3 change does that. */
 static int dos_page_translate(DOS_VM *vm, U32 linear, int write_access,
                               int execute_access, U32 *physical) {
   if (!(vm->Cr0 & 0x80000000u)) {
@@ -741,17 +906,20 @@ static int dos_page_translate(DOS_VM *vm, U32 linear, int write_access,
   }
   if (vm->Cr4 & 0x20u) return 0; /* PAE is not used by Win95's 32-bit VMM. */
   U32 page = linear >> 12;
-  DOS_PAGE_CACHE_ENTRY *cache = &vm->PageCache[(page ^ (vm->Cr3 >> 12)) & 63u];
+  DOS_PAGE_CACHE_ENTRY *cache = &vm->PageCache[(page ^ (vm->Cr3 >> 12)) & 1023u];
   U32 pde = 0, pte = 0, frame;
+  /* DOSBox computes the effective paging level as CPL & MPL. MPL=3
+   * preserves the guest CPL; MPL=0 temporarily forces supervisor access. */
+  U8 access_level = vm->Cpl & vm->Mpl;
   int user, writable;
   if (cache->Valid && cache->LinearPage == page &&
       cache->Pde == (vm->Cr3 & 0xfffff000u)) {
-    user = cache->User; writable = cache->Writable; frame = cache->PhysicalPage;
-    if (write_access && cache->Pte && cache->Pte <= MEM_SIZE - 4u) {
-      U32 entry = dos_guest_load(vm->Memory + cache->Pte, 4);
-      if ((entry & 0x61u) != 0x61u)
-        dos_guest_store(vm->Memory + cache->Pte, 4, entry | 0x60u);
-    }
+    /* A cached translation is a TLB entry, not a hint. Guest writes to the
+     * PDE/PTE remain invisible until INVLPG or CR3 reload, matching hardware
+     * and DOSBox-X's paging cache. */
+    user = cache->User;
+    writable = cache->Writable;
+    frame = cache->PhysicalPage;
   } else {
     U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((linear >> 22) * 4u);
     if (pde_at > MEM_SIZE - 4u) goto page_fault;
@@ -759,33 +927,107 @@ static int dos_page_translate(DOS_VM *vm, U32 linear, int write_access,
     if (!(pde & 1u)) goto page_fault;
     user = !!(pde & 4u);
     writable = !!(pde & 2u);
+    /* DOSBox-X sets the PDE accessed bit as soon as the directory entry is
+     * accepted, before checking whether its page-table entry is present. */
+    U32 accessed_pde = pde | 0x20u;
+    if (accessed_pde != pde)
+      dos_guest_store(vm->Memory + pde_at, 4, accessed_pde);
+    pde = accessed_pde;
     if ((vm->Cr4 & 0x10u) && (pde & 0x80u)) {
       /* A present 4-MiB PDE with reserved address bits set raises a
        * protection-style page fault with P=1 and RSVD=1.  Treating it as a
        * not-present fault makes VMM page-fault recovery take the wrong path. */
       if (pde & 0x003fe000u) goto reserved_page_fault;
       frame = (pde & 0xffc00000u) | (linear & 0x003ff000u);
-      U32 updated = pde | 0x20u | (write_access ? 0x40u : 0u);
+      int write_allowed = (access_level != 3u || user) &&
+          (writable || (access_level == 0u && !(vm->Cr0 & 0x10000u)));
+      U32 updated = pde | 0x20u;
+      if (write_access && write_allowed) updated |= 0x40u;
       if (updated != pde) dos_guest_store(vm->Memory + pde_at, 4, updated);
-      cache->Pte = 0; cache->Pde = vm->Cr3 & 0xfffff000u;
+      cache->Pte = pde_at;
     } else {
       U32 pte_at = (pde & 0xfffff000u) + (((linear >> 12) & 0x3ffu) * 4u);
       if (pte_at > MEM_SIZE - 4u) goto page_fault;
       pte = dos_guest_load(vm->Memory + pte_at, 4);
-      if (!(pte & 1u)) goto page_fault;
+      if (!(pte & 1u)) {
+        /* Service generic guest page evictions before the two historical
+         * VMM-specific cases below. PageEntryAddress is physical and remains
+         * stable while the recursive guest pager changes CR3. */
+        for (U32 i = 0; i < W95_PAGE_BACKING_COUNT; ++i) {
+          W95_PAGE_BACKING *backing = &w95_page_backing[i];
+          if (backing->Vm != vm || backing->Entry != pte_at ||
+              !backing->Data) continue;
+          memcpy(vm->Memory + (backing->Pte & 0xfffff000u), backing->Data,
+                 0x1000u);
+          dos_guest_store(vm->Memory + pte_at, 4u, backing->Pte);
+          backing->Age = ++w95_page_backing_age;
+          memset(vm->PageCache, 0, sizeof(vm->PageCache));
+          KeLog("[dos-w95-vmm-backed-page-restore] linear=%08x entry=%08x frame=%08x pte=%08x\n",
+                linear, pte_at, backing->Pte & 0xfffff000u, backing->Pte);
+          return dos_page_translate(vm, linear, write_access,
+                                    execute_access, physical);
+        }
+        if (vm->BootDisk && page == 0xc0148u &&
+            pte_at == w95_vmm_startup_page_entry &&
+            w95_vmm_startup_page_snapshot_valid &&
+            w95_vmm_startup_page_frame <= MEM_SIZE - 0x1000u) {
+          U32 old_pte = w95_vmm_startup_page_pte;
+          memcpy(vm->Memory + w95_vmm_startup_page_frame,
+                 w95_vmm_startup_page_snapshot,
+                 sizeof(w95_vmm_startup_page_snapshot));
+          dos_guest_store(vm->Memory + pte_at, 4u, old_pte);
+          memset(vm->PageCache, 0, sizeof(vm->PageCache));
+          KeLog("[dos-w95-vmm-startup-page-restore] linear=%08x frame=%08x pte=%08x\n",
+                linear, w95_vmm_startup_page_frame, old_pte);
+          return dos_page_translate(vm, linear, write_access,
+                                    execute_access, physical);
+        }
+        /* VMM32 can discard its own pageable code page before the host
+         * environment has a usable WIN386.SWP. Keep a private backing copy
+         * for this observed page so the guest can continue through the
+         * normal translated access path if its own pager cannot restore it. */
+        if (vm->BootDisk && page == 0xc0373u &&
+            pte_at == w95_vmm_code_page_entry &&
+            w95_vmm_code_page_snapshot_valid &&
+            w95_vmm_code_page_frame <= MEM_SIZE - 0x1000u) {
+          U32 old_pte = w95_vmm_code_page_pte;
+          memcpy(vm->Memory + w95_vmm_code_page_frame,
+                 w95_vmm_code_page_snapshot,
+                 sizeof(w95_vmm_code_page_snapshot));
+          dos_guest_store(vm->Memory + pte_at, 4u, old_pte);
+          memset(vm->PageCache, 0, sizeof(vm->PageCache));
+          KeLog("[dos-w95-vmm-page-restore] linear=%08x frame=%08x pte=%08x\n",
+                linear, w95_vmm_code_page_frame, old_pte);
+          return dos_page_translate(vm, linear, write_access,
+                                    execute_access, physical);
+        }
+        if (vm->BootDisk && linear >= 0xc0373000u &&
+            linear < 0xc0374000u && pte_at == w95_vmm_code_page_entry) {
+          U32 shadow = w95_vmm_code_page_frame;
+          KeLog("[dos-w95-vmm-code-page-shadow] linear=%08x exec=%u pte-at=%08x saved-frame=%08x pte=%08x bytes=",
+                linear, (unsigned)execute_access, pte_at, shadow, pte);
+          for (U32 i = 0; i < 6u; ++i)
+            KeLog("%02x%s", shadow && shadow + 0xd62u + i < MEM_SIZE
+                               ? vm->Memory[shadow + 0xd62u + i] : 0u,
+                  i == 5u ? "\n" : " ");
+        }
+        goto page_fault;
+      }
       user &= !!(pte & 4u); writable &= !!(pte & 2u);
-      U32 updated_pde = pde | 0x20u;
-      U32 updated_pte = pte | 0x20u | (write_access ? 0x40u : 0u);
-      if (updated_pde != pde) dos_guest_store(vm->Memory + pde_at, 4, updated_pde);
+      int write_allowed = (access_level != 3u || user) &&
+          (writable || (access_level == 0u && !(vm->Cr0 & 0x10000u)));
+      U32 updated_pte = pte | 0x20u;
+      if (write_access && write_allowed) updated_pte |= 0x40u;
       if (updated_pte != pte) dos_guest_store(vm->Memory + pte_at, 4, updated_pte);
-      cache->Pte = pte_at; cache->Pde = vm->Cr3 & 0xfffff000u;
+      cache->Pte = pte_at;
       frame = pte & 0xfffff000u;
     }
+    cache->Pde = vm->Cr3 & 0xfffff000u;
     cache->LinearPage = page; cache->PhysicalPage = frame;
     cache->User = (U8)user; cache->Writable = (U8)writable; cache->Valid = 1;
   }
-  if ((vm->Cpl == 3u && !user) || (write_access && !writable &&
-      (vm->Cpl == 3u || (vm->Cr0 & 0x10000u)))) goto protection_fault;
+  if ((access_level == 3u && !user) || (write_access && !writable &&
+      (access_level == 3u || (vm->Cr0 & 0x10000u)))) goto protection_fault;
   *physical = frame | (linear & 0xfffu);
   if (*physical >= MEM_SIZE) goto page_fault;
   (void)execute_access;
@@ -795,19 +1037,39 @@ reserved_page_fault:
   vm->PendingException = 15u;
   vm->PendingExceptionError = (U16)(1u | 8u |
                                    (write_access ? 2u : 0u) |
-                                   (vm->Cpl == 3u ? 4u : 0u));
+                                   (access_level == 3u ? 4u : 0u));
   return 0;
 protection_fault:
   vm->Cr2 = linear;
   vm->PendingException = 15u;
   vm->PendingExceptionError = (U16)(1u | (write_access ? 2u : 0u) |
-                                   (vm->Cpl == 3u ? 4u : 0u));
+                                   (access_level == 3u ? 4u : 0u));
   return 0;
 page_fault:
   vm->Cr2 = linear;
   vm->PendingException = 15u;
   vm->PendingExceptionError = (U16)((write_access ? 2u : 0u) |
-                                   (vm->Cpl == 3u ? 4u : 0u));
+                                   (access_level == 3u ? 4u : 0u));
+  if (vm->BootDisk && (linear & 0xfffff000u) == 0xc0373000u) {
+    U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((linear >> 22) * 4u);
+    U32 pde = pde_at <= MEM_SIZE - 4u
+        ? dos_guest_load(vm->Memory + pde_at, 4u) : 0u;
+    U32 pte_at = (pde & 0xfffff000u) + (((linear >> 12) & 0x3ffu) * 4u);
+    U32 pte = (pde & 1u) && pte_at <= MEM_SIZE - 4u
+        ? dos_guest_load(vm->Memory + pte_at, 4u) : 0u;
+    U32 alias = linear & 0x03ffffffu;
+    KeLog("[dos-w95-vmm-code-pf] linear=%08x cr3=%08x cr0=%08x cpl=%u write=%u pde@%08x=%08x pte@%08x=%08x alias=%08x bytes-alias=",
+          linear, vm->Cr3, vm->Cr0, vm->Cpl, (unsigned)write_access,
+          pde_at, pde, pte_at, pte, alias);
+    for (U32 i = 0; i < 16u; ++i)
+      KeLog("%02x%s", alias + i < MEM_SIZE ? vm->Memory[alias + i] : 0u,
+            i == 15u ? " " : " ");
+    KeLog("bytes-pte-frame=");
+    U32 pte_frame = pte & 0xfffff000u;
+    for (U32 i = 0; i < 16u; ++i)
+      KeLog("%02x%s", pte_frame + i < MEM_SIZE ? vm->Memory[pte_frame + i] : 0u,
+            i == 15u ? "\n" : " ");
+  }
   if (vm->BootDisk) {
     static U32 page_fault_logs;
     if (page_fault_logs++ < 24u) {
@@ -820,6 +1082,31 @@ page_fault:
       KeLog("[dos-page-fault] linear=%08x cr3=%08x pde@%08x=%08x pte@%08x=%08x cpl=%u write=%u cr0=%08x\n",
             linear, vm->Cr3, pde_at, observed_pde, pte_at, observed_pte,
             vm->Cpl, (unsigned)write_access, vm->Cr0);
+      if ((observed_pde & 1u) && (observed_pde & 0xfffff000u) <= MEM_SIZE - 0x1000u) {
+        U32 pt_base = observed_pde & 0xfffff000u;
+        U32 index = (linear >> 12) & 0x3ffu;
+        KeLog("[dos-page-fault-ptes] base=%08x index=%03x", pt_base, index);
+        for (int delta = -8; delta <= 8; delta++) {
+          U32 entry = (index + (U32)delta) & 0x3ffu;
+          U32 at = pt_base + entry * 4u;
+          KeLog(" %03x:%08x", entry,
+                at <= MEM_SIZE - 4u ? dos_guest_load(vm->Memory + at, 4u) : 0);
+        }
+        KeLog("\n");
+      }
+      {
+        U32 stack_linear = vm->SegmentCache[SS].Base + pm_stack_pointer(vm);
+        U32 stack_physical = 0;
+        if (dos_page_translate_range(vm, stack_linear, 64u, 0, 0,
+                                     &stack_physical) &&
+            stack_physical <= MEM_SIZE - 64u) {
+          KeLog("[dos-page-fault-stack] %04x:%08x", vm->Segments[SS],
+                pm_stack_pointer(vm));
+          for (unsigned i = 0; i < 16u; i++)
+            KeLog(" %08x", dos_guest_load(vm->Memory + stack_physical + i * 4u, 4u));
+          KeLog("\n");
+        }
+      }
       U8 instruction[16] = {0};
       U32 saved_cr2 = vm->Cr2;
       U8 saved_exception = vm->PendingException;
@@ -864,6 +1151,44 @@ static int dos_page_translate_range(DOS_VM *vm, U32 linear, U32 size,
   *physical = first;
   return 1;
 }
+
+/* DOSBox-X raises the memory privilege level while it recursively runs the
+ * guest page-fault handler, then restores it only after the original page is
+ * present and the faulting CS:EIP is about to be retried. */
+static void dos_page_fault_resume_mpl(DOS_VM *vm) {
+  if (!vm->PageFaultDepth) return;
+  U32 slot = vm->PageFaultDepth - 1u;
+  if (vm->Segments[CS] != vm->PageFaultStack[slot].Cs ||
+      vm->Eip != vm->PageFaultStack[slot].Eip) return;
+  /* DOSBox-X's PF queue stores the physical address of the exact paging
+   * entry that faulted (PDE or PTE), then PageFaultCore tests that entry's
+   * present bit. Keep that address across CR3 changes made by the guest's
+   * handler instead of walking whichever directory happens to be active
+   * when the original CS:EIP is reached again. */
+  U32 page_entry = vm->PageFaultStack[slot].PageEntryAddress;
+  if (!page_entry || page_entry > MEM_SIZE - 4u ||
+      !(dos_guest_load(vm->Memory + page_entry, 4u) & 1u)) return;
+  vm->Mpl = vm->PageFaultStack[slot].PreviousMpl;
+  memset(&vm->PageFaultStack[slot], 0, sizeof(vm->PageFaultStack[slot]));
+  vm->PageFaultDepth--;
+}
+
+/* DOSBox stores its List of Lists in the same guest memory that real-mode
+ * clients read. Our DOS API keeps a conventional-memory image at 0600:0000,
+ * while Win9x remaps that linear page to a private physical page when it enters
+ * V86/protected mode. Publish the page through the active guest mapping before
+ * returning AH=52h, so the VMM sees the same DOS data as the DOS API. */
+void DosSyncLowDosDataAlias(DOS_VM *vm) {
+  if (!vm || !vm->Memory || !(vm->Cr0 & 0x80000000u)) return;
+  U32 physical;
+  if (!dos_page_translate_range(vm, (U32)DOS_SYSTEM_DATA_SEGMENT << 4,
+                                0x1000u, 1, 0, &physical) ||
+      physical > MEM_SIZE - 0x1000u)
+    return;
+  memcpy(vm->Memory + physical,
+         vm->Memory + ((U32)DOS_SYSTEM_DATA_SEGMENT << 4), 0x1000u);
+}
+
 /* VMM32 can leave the first kernel interrupt-stack PTE in transition form
  * while it starts its V86 monitor. */
 static int dos_prepare_tss_stack_page(DOS_VM *vm, U32 linear) {
@@ -978,6 +1303,111 @@ static inline U32 dos_guest_load(const U8 *address, unsigned size) {
 }
 
 static inline void dos_guest_store(U8 *address, unsigned size, U32 value) {
+  DOS_VM *vm = current();
+  if (vm && vm->BootDisk && address >= vm->Memory &&
+      address <= vm->Memory + MEM_SIZE - size) {
+    U32 watch_physical = (U32)(address - vm->Memory);
+    if (size == 4u && (vm->Cr0 & 0x80000000u)) {
+      U32 old_pte = dos_guest_load(address, 4u);
+      if (value == 0x4000u) dos_page_backing_save(vm, watch_physical, old_pte);
+    }
+    if (size == 4u && vm->Cr3 && vm->Cr3 <= MEM_SIZE - 0x1000u) {
+      U32 linear = 0xc0148000u;
+      U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((linear >> 22) * 4u);
+      U32 pde = pde_at <= MEM_SIZE - 4u
+          ? dos_guest_load(vm->Memory + pde_at, 4u) : 0u;
+      U32 pte_at = (pde & 1u)
+          ? (pde & 0xfffff000u) + (((linear >> 12) & 0x3ffu) * 4u)
+          : 0xffffffffu;
+      if (watch_physical == pte_at) {
+        U32 old_pte = dos_guest_load(address, 4u);
+        w95_vmm_startup_page_entry = watch_physical;
+        if ((old_pte & 1u) && !(value & 1u)) {
+          U32 frame = old_pte & 0xfffff000u;
+          if (frame <= MEM_SIZE - sizeof(w95_vmm_startup_page_snapshot)) {
+            memcpy(w95_vmm_startup_page_snapshot, vm->Memory + frame,
+                   sizeof(w95_vmm_startup_page_snapshot));
+            w95_vmm_startup_page_frame = frame;
+            w95_vmm_startup_page_pte = old_pte;
+            w95_vmm_startup_page_snapshot_valid = 1u;
+            KeLog("[dos-w95-vmm-startup-page-saved] entry=%08x frame=%08x old=%08x new=%08x\n",
+                  watch_physical, frame, old_pte, value);
+          }
+        }
+      }
+    }
+    if (size == 4u && watch_physical == 0x29bdccu) {
+      U32 old_pte = dos_guest_load(address, 4u);
+      if ((old_pte & 1u) && !(value & 1u)) {
+        w95_vmm_code_page_entry = watch_physical;
+        w95_vmm_code_page_frame = old_pte & 0xfffff000u;
+        if (w95_vmm_code_page_frame <= MEM_SIZE -
+                                          sizeof(w95_vmm_code_page_snapshot)) {
+          memcpy(w95_vmm_code_page_snapshot,
+                 vm->Memory + w95_vmm_code_page_frame,
+                 sizeof(w95_vmm_code_page_snapshot));
+          w95_vmm_code_page_pte = old_pte;
+          w95_vmm_code_page_snapshot_valid = 1u;
+        }
+      }
+      KeLog("[dos-w95-watch-c0373d62-pte] at=%04x:%08x old=%08x new=%08x cr3=%08x cpl=%u depth=%u\n",
+            vm->Segments[CS], vm->CurrentInstructionIp,
+            old_pte, value, vm->Cr3, vm->Cpl,
+            vm->PageFaultDepth);
+      if ((old_pte & 1u) && !(value & 1u)) {
+        U32 frame = old_pte & 0xfffff000u;
+        U32 code_physical = 0;
+        int code_mapped = dos_page_translate_range(vm, 0xc0004b7du, 16u,
+                                                   0, 1, &code_physical);
+        KeLog("[dos-w95-watch-c0373d62-unmap] eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x esp=%08x frame=%08x target-bytes=",
+              vm->Registers32[AX], vm->Registers32[BX],
+              vm->Registers32[CX], vm->Registers32[DX],
+              vm->Registers32[SI], vm->Registers32[DI],
+              vm->Registers32[BP], pm_stack_pointer(vm), frame);
+        for (U32 i = 0; i < 16u; ++i)
+          KeLog("%02x%s", frame + 0xd62u + i < MEM_SIZE
+                               ? vm->Memory[frame + 0xd62u + i] : 0u,
+                i == 15u ? "\n" : " ");
+        KeLog("[dos-w95-watch-c0373d62-unmap-code] mapped=%u physical=%08x bytes=",
+              (unsigned)code_mapped, code_physical);
+        for (U32 i = 0; i < 16u; ++i)
+          KeLog("%02x%s", code_mapped && code_physical + i < MEM_SIZE
+                               ? vm->Memory[code_physical + i] : 0u,
+                i == 15u ? "\n" : " ");
+      }
+    }
+    if (size == 4u && watch_physical >= 0x298000u &&
+        watch_physical < 0x2a0000u) {
+      static U32 pte_write_logs;
+      if (pte_write_logs++ < 8192u)
+        KeLog("[dos-w95-ptwrite] at=%04x:%08x phys=%08x old=%08x new=%08x cr3=%08x cpl=%u depth=%u\n",
+              vm->Segments[CS], vm->CurrentInstructionIp, watch_physical,
+              dos_guest_load(address, 4u), value, vm->Cr3, vm->Cpl,
+              vm->PageFaultDepth);
+    }
+    if (value == 0x4000u) {
+      static U32 value4000_logs;
+      if (value4000_logs++ < 1024u)
+        KeLog("[dos-w95-w4000] at=%04x:%08x phys=%08x size=%u old=%08x cr3=%08x cpl=%u depth=%u\n",
+              vm->Segments[CS], vm->CurrentInstructionIp, watch_physical,
+              size, dos_guest_load(address, size), vm->Cr3, vm->Cpl,
+              vm->PageFaultDepth);
+    }
+  }
+  if (vm && vm->BootDisk && vm->PageFaultDepth && size == 4u &&
+      address >= vm->Memory && address <= vm->Memory + MEM_SIZE - 4u) {
+    U32 physical = (U32)(address - vm->Memory);
+    for (U32 slot = 0; slot < vm->PageFaultDepth; ++slot) {
+      if (physical != vm->PageFaultStack[slot].PageEntryAddress) continue;
+      U32 fault_page = vm->PageFaultStack[slot].Linear & 0xfffff000u;
+      if (fault_page != 0xc0148000u && fault_page != 0xc0373000u) continue;
+      static U32 page_entry_writes;
+      if (page_entry_writes++ < 256u)
+        KeLog("[dos-w95-pf-entry-write] slot=%u at=%04x:%08x physical=%08x old=%08x new=%08x cr3=%08x\n",
+              slot, vm->Segments[CS], vm->Eip, physical,
+              dos_guest_load(address, 4u), value, vm->Cr3);
+    }
+  }
   switch (size) {
   case 1:
     address[0] = (U8)value;
@@ -1021,8 +1451,8 @@ static int dos_string_span(DOS_VM *vm, unsigned segment, U32 cursor,
    * must use the device-aware per-element path. */
   if (*linear < 0xb0000u && *linear + bytes > 0xa0000u)
     return 0;
-  if (vm->VideoMode >= 4u && vm->VideoMode <= 6u &&
-      *linear < 0xbc000u && *linear + bytes > 0xb8000u)
+  if (write_access && vm->VideoDisplayMode <= 6u &&
+      *linear < 0xc0000u && *linear + bytes > 0xb8000u)
     return 0;
   *byte_count = bytes;
   return 1;
@@ -1170,7 +1600,7 @@ static int protected_io_fault(DOS_VM *vm, U16 port, unsigned io_bytes) {
   return 1;
 }
 typedef struct {
-  U8 mod, reg, rm, is_reg, segment;
+  U8 mod, reg, rm, is_reg, segment, uses_sp;
   U32 offset;
 } PM_MOD;
 static __attribute__((always_inline)) inline U32 pm_register(DOS_VM *vm, unsigned index, unsigned width) {
@@ -1195,6 +1625,7 @@ static __attribute__((always_inline)) inline void pm_set_register(DOS_VM *vm, un
 static U32 pm_read(DOS_VM *vm, unsigned s, U32 offset, unsigned width) {
   if (vm->PendingException) return 0;
   U32 linear;
+  U32 guest_linear = vm->SegmentCache[s].Base + offset;
   unsigned size = width / 8;
   if (!protected_linear(vm, s, offset, size, 0, 0, &linear)) {
     /* A scalar x86 access may straddle two virtual pages whose physical
@@ -1235,6 +1666,23 @@ static U32 pm_read(DOS_VM *vm, unsigned s, U32 offset, unsigned width) {
     if (!queue_protected_fault(vm, s == SS ? 12 : 13, 0))
       fail("DOSVM: protected memory read fault\r\n");
     return 0;
+  }
+  if (vm->BootDisk && guest_linear == 0xc000d5fcu && size == 4u) {
+    static U32 target_reads;
+    if (target_reads++ < 32u)
+      KeLog("[dos-w95-loadhi-probe-read] step=%08x at=%04x:%08x seg=%04x off=%08x linear=%08x physical=%08x value=%08x cr3=%08x cr0=%08x\n",
+            vm->Steps, vm->Segments[CS], vm->CurrentInstructionIp,
+            vm->Segments[s], offset, guest_linear, linear,
+            dos_guest_load(vm->Memory + linear, 4u), vm->Cr3, vm->Cr0);
+  }
+  if (vm->BootDisk && guest_linear >= 0xc0017b5cu &&
+      guest_linear < 0xc0017b60u) {
+    static U32 vdd_flag_reads;
+    if (vdd_flag_reads++ < 128u)
+      KeLog("[dos-w95-vdd-flag-read] at=%04x:%08x linear=%08x width=%u value=%08x cr3=%08x depth=%u\n",
+            vm->Segments[CS], vm->CurrentInstructionIp, guest_linear, width,
+            dos_guest_load(vm->Memory + linear, size), vm->Cr3,
+            vm->PageFaultDepth);
   }
   if (vm->BootDisk && s == DS && (offset == 0x3375u || offset == 0x474bu)) {
     static U32 v86_probe_reads;
@@ -1298,6 +1746,7 @@ static void dos_log_vmm_state_write(DOS_VM *vm, U32 linear, unsigned width, U32 
 static int pm_write(DOS_VM *vm, unsigned s, U32 offset, unsigned width, U32 value) {
   if (vm->PendingException) return 0;
   U32 linear;
+  U32 guest_linear = vm->SegmentCache[s].Base + offset;
   unsigned size = width / 8;
   if (!protected_linear(vm, s, offset, size, 1, 0, &linear)) {
     /* Resolve split-page scalar writes byte by byte.  This matches x86
@@ -1331,6 +1780,23 @@ static int pm_write(DOS_VM *vm, unsigned s, U32 offset, unsigned width, U32 valu
       fail("DOSVM: protected memory write fault\r\n");
     return 0;
   }
+  if (vm->BootDisk && guest_linear == 0xc000d5fcu && size == 4u) {
+    static U32 target_writes;
+    if (target_writes++ < 32u)
+      KeLog("[dos-w95-loadhi-probe-write] step=%08x at=%04x:%08x seg=%04x off=%08x linear=%08x physical=%08x old=%08x value=%08x cr3=%08x cr0=%08x\n",
+            vm->Steps, vm->Segments[CS], vm->CurrentInstructionIp,
+            vm->Segments[s], offset, guest_linear, linear,
+            dos_guest_load(vm->Memory + linear, 4u), value, vm->Cr3, vm->Cr0);
+  }
+  if (vm->BootDisk && guest_linear >= 0xc0017b5cu &&
+      guest_linear < 0xc0017b60u) {
+    static U32 vdd_flag_writes;
+    if (vdd_flag_writes++ < 128u)
+      KeLog("[dos-w95-vdd-flag-write] at=%04x:%08x linear=%08x width=%u old=%08x value=%08x cr3=%08x depth=%u\n",
+            vm->Segments[CS], vm->CurrentInstructionIp, guest_linear, width,
+            dos_guest_load(vm->Memory + linear, size), value,
+            vm->Cr3, vm->PageFaultDepth);
+  }
   dos_log_vmm_state_write(vm, linear, width, value);
   if (vm->BootDisk &&
       (((linear <= 0x3375u && linear + size > 0x3375u) ||
@@ -1360,8 +1826,8 @@ static int pm_write(DOS_VM *vm, unsigned s, U32 offset, unsigned width, U32 valu
             linear, width, value);
   }
   if (linear + size <= 0xa0000u || linear >= 0xb0000u) {
-    if (vm->VideoDisplayMode >= 4u && vm->VideoDisplayMode <= 6u &&
-        linear < 0xbc000u && linear + size > 0xb8000u)
+    if (vm->VideoDisplayMode <= 6u &&
+        linear < 0xc0000u && linear + size > 0xb8000u)
       vm->VideoDirty = TRUE;
     dos_guest_store(vm->Memory + linear, size, value);
   } else if (linear >= 0xa0000u && linear + size <= 0xb0000u &&
@@ -1440,15 +1906,23 @@ static int dpmi_simulate_real_interrupt(U8 vector, U32 structure,
   U32 linear;
   if (!protected_linear(vm, ES, structure, 0x32u, 0, 0, &linear)) return 0;
   U16 debug_input_ax = (U16)pm_read(vm, ES, structure + 0x1cu, 32);
+  U16 debug_input_bx = (U16)pm_read(vm, ES, structure + 0x10u, 32);
+  U16 debug_input_cx = (U16)pm_read(vm, ES, structure + 0x18u, 32);
   U16 debug_input_dx = (U16)pm_read(vm, ES, structure + 0x14u, 32);
   U16 debug_input_ds = (U16)pm_read(vm, ES, structure + 0x24u, 16);
+  U16 debug_input_ss = (U16)pm_read(vm, ES, structure + 0x30u, 16);
+  U16 debug_input_sp = (U16)pm_read(vm, ES, structure + 0x2eu, 32);
+  U16 debug_input_flags = (U16)pm_read(vm, ES, structure + 0x20u, 16);
   if (vm->BootDisk && vector == 0x21u && debug_input_ax == 0x3da0u)
     KeLog("[dos-w95-dpmi-int21-open-in] structure=%08x linear=%08x vector=%04x:%04x force=%u ax=%04x ds:dx=%04x:%04x flags=%04x psp=%04x\n",
           structure, linear, rw(0, 0x84u), rw(0, 0x86u), force_builtin_dos,
           debug_input_ax, debug_input_ds, debug_input_dx,
           (U16)pm_read(vm, ES, structure + 0x20u, 16), vm->CurrentPsp);
   U32 values[8];
+  /* Iteration order follows the interpreter register arrays: AX,CX,DX,BX,
+   * while the DPMI structure's named fields are EAX,ECX,EDX,EBX. */
   static const U8 offsets[8] = {0x1c, 0x18, 0x14, 0x10, 0x2e, 0x08, 0x04, 0x00};
+  static const U8 register_indices[8] = {AX, CX, DX, BX, SP, BP, SI, DI};
   for (U32 i = 0; i < 8; i++) values[i] = pm_read(vm, ES, structure + offsets[i], 32);
   U16 new_flags = (U16)pm_read(vm, ES, structure + 0x20, 16);
   U16 new_es = (U16)pm_read(vm, ES, structure + 0x22, 16);
@@ -1456,18 +1930,30 @@ static int dpmi_simulate_real_interrupt(U8 vector, U32 structure,
   U16 new_fs = (U16)pm_read(vm, ES, structure + 0x26, 16);
   U16 new_gs = (U16)pm_read(vm, ES, structure + 0x28, 16);
   U16 new_sp = (U16)values[SP], new_ss = (U16)pm_read(vm, ES, structure + 0x30, 16);
-  if (!new_ss || !new_sp) { new_ss = 0x0e00; new_sp = 0xfffe; }
+  static U32 real_int_frame_logs;
+  int trace_real_int_frame = vm->BootDisk && vector == 0x21u &&
+                             real_int_frame_logs++ < 24u;
+  /* A zero 16-bit SP is valid: 16-bit pushes wrap to FFFEh, as DOSBox's
+   * real-mode interrupt path does. Substitute a stack only when VMM supplied
+   * neither half of the client stack. */
+  if (!new_ss && !new_sp) { new_ss = 0x8f00; new_sp = 0x1000; }
   if ((U32)new_ss * 16u + new_sp >= DOS_REAL_MEMORY_SIZE) return 0;
   U16 saved_regs[8], saved_segments[6], saved_flags = vm->Flags, saved_ip = vm->Ip;
   U32 saved_regs32[8], saved_eflags = vm->Eflags, saved_eip = vm->Eip;
   U32 saved_cr0 = vm->Cr0;
   BOOLEAN saved_protected = vm->ProtectedMode;
+  DOS_DESCRIPTOR saved_segment_cache[6];
+  U8 saved_cpl = vm->Cpl;
+  U8 saved_interrupt_shadow = vm->InterruptShadow;
+  U32 saved_cr2 = vm->Cr2;
   memcpy(saved_regs, vm->Registers, sizeof(saved_regs));
   memcpy(saved_regs32, vm->Registers32, sizeof(saved_regs32));
   memcpy(saved_segments, vm->Segments, sizeof(saved_segments));
+  memcpy(saved_segment_cache, vm->SegmentCache, sizeof(saved_segment_cache));
   for (U32 i = 0; i < 8; i++) {
-    vm->Registers32[i] = values[i];
-    vm->Registers[i] = (U16)values[i];
+    unsigned reg = register_indices[i];
+    vm->Registers32[reg] = values[i];
+    vm->Registers[reg] = (U16)values[i];
   }
   vm->Registers[SP] = new_sp;
   vm->Registers32[SP] = new_sp;
@@ -1486,13 +1972,46 @@ static int dpmi_simulate_real_interrupt(U8 vector, U32 structure,
   vm->Memory[nested_return_linear] = 0x90u;
   vm->Segments[CS] = nested_return_cs;
   vm->Ip = nested_return_ip;
-  if (force_builtin_dos) {
+  U16 vector_off = rw(0, (U16)(vector * 4u));
+  U16 vector_seg = rw(0, (U16)(vector * 4u + 2u));
+  if (trace_real_int_frame)
+    KeLog("[dos-w95-real-int-frame] n=%u vec=%02x ax=%04x struct=%08x in_ss:sp=%04x:%04x use_ss:sp=%04x:%04x flags=%04x target=%04x:%04x\n",
+          real_int_frame_logs, vector, debug_input_ax, structure,
+          (U16)pm_read(vm, ES, structure + 0x30u, 16u),
+          (U16)values[SP], new_ss, new_sp, new_flags,
+          vector_seg, vector_off);
+  if (force_builtin_dos || (!vector_off && !vector_seg)) {
+    /* The built-in DOS bridge is the fallback when DOS has not installed a
+     * guest handler.  Otherwise Exec_Int must run the IVT target, including
+     * its IRET, just like DOSBox's real-mode interrupt callback. */
     saved_vector_off = rw(0, (U16)(vector * 4u));
     saved_vector_seg = rw(0, (U16)(vector * 4u + 2u));
     ww(0, (U16)(vector * 4u), 0);
     ww(0, (U16)(vector * 4u + 2u), 0);
+    dos_int(vector);
+  } else {
+    /* Software INT frame layout at the new stack top: IP, CS, FLAGS. */
+    vm->Registers[SP] = (U16)(vm->Registers[SP] - 2u);
+    ww(vm->Segments[SS], vm->Registers[SP], vm->Flags);
+    vm->Registers[SP] = (U16)(vm->Registers[SP] - 2u);
+    ww(vm->Segments[SS], vm->Registers[SP], vm->Segments[CS]);
+    vm->Registers[SP] = (U16)(vm->Registers[SP] - 2u);
+    ww(vm->Segments[SS], vm->Registers[SP], vm->Ip);
+    if (trace_real_int_frame)
+      KeLog("[dos-w95-real-int-pushed] ss:sp=%04x:%04x frame=%04x:%04x:%04x mem=%02x%02x%02x%02x%02x%02x\n",
+            vm->Segments[SS], vm->Registers[SP], vm->Ip,
+            vm->Segments[CS], vm->Flags,
+            rb(vm->Segments[SS], vm->Registers[SP]),
+            rb(vm->Segments[SS], (U16)(vm->Registers[SP] + 1u)),
+            rb(vm->Segments[SS], (U16)(vm->Registers[SP] + 2u)),
+            rb(vm->Segments[SS], (U16)(vm->Registers[SP] + 3u)),
+            rb(vm->Segments[SS], (U16)(vm->Registers[SP] + 4u)),
+            rb(vm->Segments[SS], (U16)(vm->Registers[SP] + 5u)));
+    vm->Flags &= (U16)~0x0300u; /* clear TF and IF */
+    vm->Eflags = (vm->Eflags & 0xffff0000u) | vm->Flags;
+    vm->Segments[CS] = vector_seg;
+    vm->Ip = vector_off;
   }
-  dos_int(vector);
   U32 nested_steps = 0;
   while (vm->Running && nested_steps < 100000u &&
          !(vm->Segments[CS] == nested_return_cs && vm->Ip == nested_return_ip)) {
@@ -1504,14 +2023,22 @@ static int dpmi_simulate_real_interrupt(U8 vector, U32 structure,
   vm->Memory[nested_return_linear] = saved_return_byte;
   if (!nested_returned) {
     if (vm->BootDisk)
-      KeLog("[dos-w95-exec-int-timeout] vector=%02x cs:ip=%04x:%04x steps=%u running=%u\n",
-            vector, vm->Segments[CS], vm->Ip, nested_steps, vm->Running);
+      KeLog("[dos-w95-exec-int-timeout] vector=%02x input=%04x bx=%04x cx=%04x dx=%04x ds=%04x in_ss:sp=%04x:%04x in_flags=%04x cur_ss:sp=%04x:%04x cur_flags=%04x cs:ip=%04x:%04x steps=%u running=%u\n",
+            vector, debug_input_ax, debug_input_bx, debug_input_cx,
+            debug_input_dx, debug_input_ds, debug_input_ss, debug_input_sp,
+            debug_input_flags,
+            vm->Segments[SS], vm->Registers[SP], vm->Flags,
+            vm->Segments[CS], vm->Ip, nested_steps, vm->Running);
     memcpy(vm->Registers, saved_regs, sizeof(saved_regs));
     memcpy(vm->Registers32, saved_regs32, sizeof(saved_regs32));
     memcpy(vm->Segments, saved_segments, sizeof(saved_segments));
+    memcpy(vm->SegmentCache, saved_segment_cache, sizeof(saved_segment_cache));
     vm->Flags = saved_flags; vm->Ip = saved_ip;
     vm->Eflags = saved_eflags; vm->Eip = saved_eip; vm->Cr0 = saved_cr0;
     vm->ProtectedMode = saved_protected;
+    vm->Cpl = saved_cpl;
+    vm->InterruptShadow = saved_interrupt_shadow;
+    vm->Cr2 = saved_cr2;
     if (force_builtin_dos) {
       ww(0, (U16)(vector * 4u), saved_vector_off);
       ww(0, (U16)(vector * 4u + 2u), saved_vector_seg);
@@ -1529,31 +2056,37 @@ static int dpmi_simulate_real_interrupt(U8 vector, U32 structure,
   for (U32 i = 0; i < 8; i++)
     vm->Registers32[i] = (vm->Registers32[i] & 0xffff0000u) | vm->Registers[i];
   U32 result[8];
-  for (U32 i = 0; i < 8; i++) result[i] = vm->Registers32[i];
   U16 result_flags = vm->Flags, result_es = vm->Segments[ES];
   U16 result_ds = vm->Segments[DS], result_fs = vm->Segments[FS];
-  U16 result_gs = vm->Segments[GS], result_sp = vm->Registers[SP];
-  U16 result_ss = vm->Segments[SS];
+  U16 result_gs = vm->Segments[GS];
+  for (U32 i = 0; i < 8; i++) result[i] = vm->Registers32[register_indices[i]];
   memcpy(vm->Registers, saved_regs, sizeof(saved_regs));
   memcpy(vm->Registers32, saved_regs32, sizeof(saved_regs32));
   memcpy(vm->Segments, saved_segments, sizeof(saved_segments));
+  memcpy(vm->SegmentCache, saved_segment_cache, sizeof(saved_segment_cache));
   vm->Flags = saved_flags; vm->Ip = saved_ip;
   vm->Eflags = saved_eflags; vm->Eip = saved_eip; vm->Cr0 = saved_cr0;
   vm->ProtectedMode = saved_protected;
-  for (U32 i = 0; i < 8; i++)
+  vm->Cpl = saved_cpl;
+  vm->InterruptShadow = saved_interrupt_shadow;
+  vm->Cr2 = saved_cr2;
+  /* DPMI 0300h returns the general registers and flags, but SS:SP, CS:IP
+   * remain the caller's real-mode context. In particular, writing the
+   * 32-bit SP slot at +2Eh would also overwrite the adjacent SS word. */
+  for (U32 i = 0; i < 8; i++) {
+    if (register_indices[i] == SP) continue;
     if (!pm_write(vm, ES, structure + offsets[i], 32, result[i])) return 0;
+  }
   return pm_write(vm, ES, structure + 0x20, 16, result_flags) &&
          pm_write(vm, ES, structure + 0x22, 16, result_es) &&
          pm_write(vm, ES, structure + 0x24, 16, result_ds) &&
          pm_write(vm, ES, structure + 0x26, 16, result_fs) &&
-         pm_write(vm, ES, structure + 0x28, 16, result_gs) &&
-         pm_write(vm, ES, structure + 0x2e, 16, result_sp) &&
-         pm_write(vm, ES, structure + 0x30, 16, result_ss);
+         pm_write(vm, ES, structure + 0x28, 16, result_gs);
 }
 
 /* VMM service 0001:0084 (Exec_Int) executes an interrupt against the current
- * VM's Client_Reg_Struc. The structure is addressed through EBP in VxD/VMM
- * callbacks; EDX is an ordinary client register and is not an API argument. */
+ * VM's Client_Reg_Struc. The VMM call site passes its pointer in ECX; EDX is
+ * an ordinary client register and is not an API argument. */
 static int vmm_exec_v86_interrupt(U8 vector, U32 client_regs) {
   DOS_VM *vm = current();
   /* A null Client_Reg_Struc asks VMM to use the current client state. Leave
@@ -1572,6 +2105,20 @@ static int vmm_exec_v86_interrupt(U8 vector, U32 client_regs) {
       0x1c, 0x18, 0x14, 0x10, 0x30, 0x08, 0x04, 0x00};
   static const U8 dpmi_offsets[8] = {
       0x1c, 0x18, 0x14, 0x10, 0x2e, 0x08, 0x04, 0x00};
+  U16 client_ax = (U16)pm_read(vm, ES, client_regs + 0x1cu, 16u);
+  U16 client_bx = (U16)pm_read(vm, ES, client_regs + 0x10u, 16u);
+  U16 client_cx = (U16)pm_read(vm, ES, client_regs + 0x18u, 16u);
+  U16 client_dx = (U16)pm_read(vm, ES, client_regs + 0x14u, 16u);
+  BOOLEAN trace_dos_file = vector == 0x21u &&
+      ((client_ax >> 8) == 0x3du || (client_ax >> 8) == 0x3eu ||
+       (client_ax >> 8) == 0x3fu);
+  static U32 exec_int_file_logs;
+  BOOLEAN log_dos_file = vm->BootDisk && trace_dos_file &&
+                         exec_int_file_logs++ < 128u;
+  if (log_dos_file)
+    KeLog("[dos-w95-exec-int-client-in] #%u ax=%04x bx=%04x cx=%04x dx=%04x ds=%04x client=%08x\n",
+          exec_int_file_logs, client_ax, client_bx, client_cx, client_dx,
+          (U16)pm_read(vm, ES, client_regs + 0x3cu, 16u), client_regs);
   for (U32 i = 0; i < 8u; i++)
     if (!pm_write(vm, ES, temp + dpmi_offsets[i], 32,
                   pm_read(vm, ES, client_regs + client_offsets[i], 32)))
@@ -1590,7 +2137,29 @@ static int vmm_exec_v86_interrupt(U8 vector, U32 client_regs) {
                 pm_read(vm, ES, client_regs + 0x34u, 16)))
     return 0;
 
-  if (!dpmi_simulate_real_interrupt(vector, temp, vector == 0x21u)) return 0;
+  /* The synthetic DOS List of Lists must be used for AH=52h so its low-memory
+   * data can be published through the Win9x page alias. Keep all other calls
+   * on the guest IVT: DOSBox's callback stub executes the installed real-mode
+   * vector, and replacing every INT 21h here incorrectly turns VMM service
+   * calls such as AX=0000h into termination of the whole DOS VM. */
+  U16 exec_ax = (U16)pm_read(vm, ES, temp + 0x1cu, 32);
+  U8 exec_ah = (U8)(exec_ax >> 8);
+  int builtin_dos = vector == 0x21u &&
+      (exec_ah == 0x52u || exec_ah == 0x3du || exec_ah == 0x3eu ||
+       exec_ah == 0x3fu || exec_ah == 0x40u || exec_ah == 0x42u);
+  if (!dpmi_simulate_real_interrupt(
+          vector, temp, builtin_dos))
+    return 0;
+
+  if (log_dos_file)
+    KeLog("[dos-w95-exec-int-client-out] #%u ax=%04x bx=%04x cx=%04x dx=%04x ds=%04x flags=%04x\n",
+          exec_int_file_logs,
+          (U16)pm_read(vm, ES, temp + 0x1cu, 16u),
+          (U16)pm_read(vm, ES, temp + 0x10u, 16u),
+          (U16)pm_read(vm, ES, temp + 0x18u, 16u),
+          (U16)pm_read(vm, ES, temp + 0x14u, 16u),
+          (U16)pm_read(vm, ES, temp + 0x24u, 16u),
+          (U16)pm_read(vm, ES, temp + 0x20u, 16u));
 
   for (U32 i = 0; i < 8u; i++)
     if (i != 4u &&
@@ -1660,7 +2229,10 @@ static int vmm_exec_vxd_interrupt(void) {
   U32 pm_dx = vm->Registers32[DX], pm_di = vm->Registers32[DI];
   U32 io_count = (U16)vm->Registers32[CX];
   static U32 exec_vxd_int_trace;
-  int trace_call = vm->BootDisk && exec_vxd_int_trace++ < 96u;
+  int trace_call = vm->BootDisk &&
+      (exec_vxd_int_trace++ < 96u ||
+       (vector == 0x21u && (ah == 0x3du || ah == 0x3eu ||
+                            ah == 0x3fu || ah == 0x42u)));
   if (trace_call)
     KeLog("[dos-w95-exec-vxd-int-in] vector=%02x ax=%04x bx=%04x cx=%04x dx=%04x ds=%04x es=%04x flags=%08x sp=%08x\n",
           vector, (U16)vm->Registers32[AX], (U16)vm->Registers32[BX],
@@ -1724,10 +2296,10 @@ static int vmm_exec_vxd_interrupt(void) {
 
   static const U8 frame_offsets[8] =
       {0x1c, 0x18, 0x14, 0x10, 0x2e, 0x08, 0x04, 0x00};
-  static const U8 register_indices[8] = {AX, BX, CX, DX, SP, BP, SI, DI};
+  static const U8 register_indices[8] = {AX, CX, DX, BX, SP, BP, SI, DI};
   for (U32 i = 0; i < 8u; i++) {
     U32 value = vm->Registers32[register_indices[i]];
-    if (i == 3u) value = (value & 0xffff0000u) | real_dx;
+    if (i == 2u) value = (value & 0xffff0000u) | real_dx;
     if (i == 4u) value = 0xfffeu;
     if (i == 7u) value = (value & 0xffff0000u) | real_di;
     if (!pm_write(vm, ES, frame + frame_offsets[i], 32u, value)) goto fail;
@@ -1738,8 +2310,10 @@ static int vmm_exec_vxd_interrupt(void) {
       !pm_write(vm, ES, frame + 0x26u, 16u, 0u) ||
       !pm_write(vm, ES, frame + 0x28u, 16u, 0u) ||
       !pm_write(vm, ES, frame + 0x30u, 16u, 0x0e00u)) goto fail;
-  if (!dpmi_simulate_real_interrupt((U8)vector, frame,
-                                    vector == 0x21u)) goto fail;
+  /* Preserve the boot disk's guest DOS for non-host-backed paths and handles.
+   * dos_int_dispatch already intercepts files present on host C:; forcing the
+   * built-in handler here loses DOS 7 handles returned for WINDOWS\*.VXD. */
+  if (!dpmi_simulate_real_interrupt((U8)vector, frame, 0)) goto fail;
 
   if (ds_buffer && ah == 0x3fu && ds_stage) {
     U32 done = (U16)pm_read(vm, SS, frame + 0x1cu, 32u);
@@ -1802,6 +2376,7 @@ static PM_MOD pm_decode(DOS_VM *vm, int segment_override, int address32) {
       else {
         base = vm->Registers32[b];
         uses_stack = b == SP || b == BP;
+        m.uses_sp = b == SP;
       }
     } else if (m.mod == 0 && m.rm == 5)
       has_base = 0;
@@ -1872,13 +2447,24 @@ static __attribute__((always_inline)) inline int pm_flat_operand_linear(
 static inline U32 pm_read_rm(DOS_VM *vm, PM_MOD m, unsigned width) {
   if (m.is_reg) return pm_register(vm, m.rm, width);
   U32 linear, size = width / 8u;
+  U32 guest_linear = vm->SegmentCache[m.segment].Base + m.offset;
   if (__builtin_expect(
           pm_flat_operand_linear(vm, m.segment, m.offset, width, 0, &linear), 1) &&
       __builtin_expect(
           (linear + size <= 0xa0000u || linear >= 0xb0000u ||
            (linear >= 0xa0000u && linear + size <= 0xb0000u &&
-            vm->VideoDisplayMode == 0x13u && (vm->VgaSequencer[4] & 8u))), 1))
-    return dos_guest_load(vm->Memory + linear, size);
+            vm->VideoDisplayMode == 0x13u && (vm->VgaSequencer[4] & 8u))), 1)) {
+    U32 value = dos_guest_load(vm->Memory + linear, size);
+    if (vm->BootDisk && guest_linear == 0xc000d5fcu && size == 4u) {
+      static U32 target_reads;
+      if (target_reads++ < 64u)
+        KeLog("[dos-w95-loadhi-fast-read] step=%08x at=%04x:%08x seg=%04x off=%08x linear=%08x physical=%08x value=%08x cr3=%08x cr0=%08x\n",
+              vm->Steps, vm->Segments[CS], vm->CurrentInstructionIp,
+              vm->Segments[m.segment], m.offset, guest_linear, linear,
+              value, vm->Cr3, vm->Cr0);
+    }
+    return value;
+  }
   return pm_read(vm, m.segment, m.offset, width);
 }
 static inline int pm_write_rm(DOS_VM *vm, PM_MOD m, unsigned width, U32 value) {
@@ -1895,8 +2481,8 @@ static inline int pm_write_rm(DOS_VM *vm, PM_MOD m, unsigned width, U32 value) {
             vm->VideoDisplayMode == 0x13u && (vm->VgaSequencer[4] & 8u))), 1)) {
     dos_log_vmm_state_write(vm, linear, width, value);
     if ((linear >= 0xa0000u && linear + size <= 0xb0000u) ||
-        (vm->VideoDisplayMode >= 4u && vm->VideoDisplayMode <= 6u &&
-         linear < 0xbc000u && linear + size > 0xb8000u))
+        (vm->VideoDisplayMode <= 6u &&
+         linear < 0xc0000u && linear + size > 0xb8000u))
       vm->VideoDirty = TRUE;
     dos_guest_store(vm->Memory + linear, size, value);
     return 1;
@@ -1906,6 +2492,7 @@ static inline int pm_write_rm(DOS_VM *vm, PM_MOD m, unsigned width, U32 value) {
 static int pm_load_segment(DOS_VM *vm, unsigned index, U16 selector) {
   if (vm->PendingException) return 0;
   if (!load_segment(index, selector)) {
+    if (vm->PendingException) return 0;
     U32 debug_base = selector & 4u ? vm->LdtCache.Base : vm->Gdtr.Base;
     U32 at = debug_base + (selector & 0xfff8u);
     KeLog("[gdt] base=%08x limit=%04x desc=%08x %08x\n", debug_base, selector & 4u ? vm->LdtCache.Limit : vm->Gdtr.Limit,
@@ -1923,6 +2510,16 @@ static int pm_load_segment(DOS_VM *vm, unsigned index, U16 selector) {
       U8 access = vm->Memory[table_base + slot + 5u];
       if ((access & 0x90u) == 0x10u) vector = index == SS ? 12 : 11;
     }
+    DOS_DESCRIPTOR raw_descriptor = {0};
+    int raw_valid = read_descriptor_raw(selector, &raw_descriptor);
+    if (vm->BootDisk && vm->Segments[CS] == 0x0117u &&
+        vm->CurrentInstructionIp >= 0x00006800u &&
+        vm->CurrentInstructionIp <= 0x00006840u)
+      KeLog("[dos-w95-segment-debug] selector=%04x raw-valid=%u base=%08x limit=%08x access=%02x cpl=%u dpl=%u rpl=%u ldt=%08x:%04x\n",
+          selector, raw_valid, raw_descriptor.Base, raw_descriptor.Limit,
+          raw_descriptor.Access, vm->Cpl,
+          (raw_descriptor.Access >> 5) & 3u, selector & 3u,
+          vm->LdtCache.Base, vm->LdtCache.Limit);
     if (!queue_protected_fault(vm, vector, selector & 0xfffcu))
       fail("DOSVM: protected segment selector fault\r\n");
     return 0;
@@ -2045,6 +2642,18 @@ static void pm_set_v86_segment(DOS_VM *vm, unsigned index, U16 selector) {
       (U32)selector << 4, 0xffffu,
       (U8)(index == CS ? 0xfbu : 0xf3u), 0, TRUE};
 }
+
+static U64 dos_read_tsc(DOS_VM *vm) {
+  U32 low, high;
+  __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+  U64 now = ((U64)high << 32) | low;
+  if (!vm->TscBase) vm->TscBase = now;
+  /* Like DOSBox's clock-based counter, this advances across mode changes
+   * and while the guest is idle. Preserve monotonicity on migration. */
+  if (now >= vm->TscBase && now - vm->TscBase > vm->TscLast)
+    vm->TscLast = now - vm->TscBase;
+  return vm->TscLast;
+}
 static int pm_far_call(DOS_VM *vm, U16 selector, U32 target, unsigned width) {
   if (vm->Eflags & 0x00020000u) {
     if (target > 0xffffu) {
@@ -2143,9 +2752,9 @@ static int protected_interrupt(U8 vector, int software, unsigned width) {
           vm->Registers32[BX], vm->Registers32[CX], vm->Registers32[DX],
           vm->Registers32[SI], vm->Registers32[DI]);
   }
-  /* VMM service 0001:0084 is Exec_Int. Its sole input is EAX=interrupt
-   * number; VMM exposes the current VM's Client_Reg_Struc through EBP. */
-  if (software && vector == 0x20u && vm->Cpl == 0u) {
+  /* A booted Windows VMM handles INT 20h through its own IDT, including
+   * Exec_Int and the transition to its current V86 client. */
+  if (!vm->BootDisk && software && vector == 0x20u && vm->Cpl == 0u) {
     U32 service_physical = 0;
     U32 service = 0xffffffffu;
     if (dos_page_translate_range(vm, vm->SegmentCache[CS].Base + vm->Eip,
@@ -2169,9 +2778,13 @@ static int protected_interrupt(U8 vector, int software, unsigned width) {
     }
     if (service == 0x00010084u) {
       U8 int_vector = (U8)vm->Registers32[AX];
-      U32 client = vm->Registers32[BP];
+      /* VMM's Exec_Int call sites use ECX for the Client_Reg_Struc in the
+       * VMM-internal path. The DOS startup path still has EBP as its pointer
+       * and uses ECX for a small scalar; reject those non-linear values. */
+      U32 client = vm->Registers32[CX];
+      if (client < 0x10000u) client = vm->Registers32[BP];
       U16 client_ax = (U16)pm_read(vm, ES, client + 0x1cu, 32u);
-      U16 client_dx = (U16)pm_read(vm, ES, client + 0x10u, 32u);
+      U16 client_dx = (U16)pm_read(vm, ES, client + 0x14u, 32u);
       U16 client_flags = (U16)pm_read(vm, ES, client + 0x2cu, 16u);
       if (vmm_exec_v86_interrupt(int_vector, client)) {
         vm->Eip += 4u;
@@ -2241,7 +2854,8 @@ static int protected_interrupt(U8 vector, int software, unsigned width) {
     return 0;
   }
   if (software && (current()->Cpl) > dpl) {
-    fail("DOSVM: protected interrupt privilege fault\r\n");
+    if (!queue_protected_fault(vm, 13u, (U16)(vector * 8u + 2u)))
+      fail("DOSVM: protected interrupt privilege fault\r\n");
     return 0;
   }
   U16 selector = (U16)gate[2] | ((U16)gate[3] << 8);
@@ -2254,7 +2868,8 @@ static int protected_interrupt(U8 vector, int software, unsigned width) {
     fail("DOSVM: invalid interrupt code selector\r\n"); return 0;
   }
   U8 level = (code.Access >> 5) & 3u;
-  if (vm->BootDisk && (vector == 6u || vector == 13u || vector == 14u)) {
+  if (vm->BootDisk && (vector == 6u || vector == 7u || vector == 11u ||
+                       vector == 13u || vector == 14u)) {
     static U32 exception_gate_logs;
     if (exception_gate_logs++ < 48u)
       KeLog("[dos-exception-gate] vector=%u from=%04x:%08x cpl=%u v86=%u to=%04x:%08x dpl=%u sp=%08x cr2=%08x error=%04x idtr=%08x/%04x gate=%02x%02x%02x%02x%02x%02x%02x%02x\n",
@@ -2263,6 +2878,12 @@ static int protected_interrupt(U8 vector, int software, unsigned width) {
             vm->PendingExceptionError, vm->Idtr.Base, vm->Idtr.Limit,
             gate[0], gate[1], gate[2], gate[3], gate[4], gate[5], gate[6], gate[7]);
   }
+  if (vm->BootDisk && vector == 7u)
+    KeLog("[dos-w95-nm-gate] from=%04x:%08x cpl=%u gate=%02x%02x%02x%02x%02x%02x%02x%02x target=%04x:%08x cr0=%08x ldtr=%04x ldt=%08x:%04x code-access=%02x code-limit=%08x\n",
+          vm->Segments[CS], vm->CurrentInstructionIp, vm->Cpl,
+          gate[0], gate[1], gate[2], gate[3], gate[4], gate[5], gate[6], gate[7],
+          selector, target, vm->Cr0, vm->Ldtr, vm->LdtCache.Base,
+          vm->LdtCache.Limit, code.Access, code.Limit);
   if (!(code.Access & 4u) && level < vm->Cpl) {
     DOS_DESCRIPTOR tss, stack;
     if (!read_descriptor(vm->Tr, &tss)) { fail("DOSVM: interrupt needs TSS\r\n"); return 0; }
@@ -2324,7 +2945,7 @@ static int protected_interrupt(U8 vector, int software, unsigned width) {
     return 0;
   vm->Eip = target;
   if (from_v86) vm->Eflags &= ~0x00020000u;
-  vm->Eflags &= ~(0x100u | 0x4000u);
+  vm->Eflags &= ~(0x100u | 0x4000u | 0x10000u);
   if (type == 0x06u || type == 0x0eu)
     vm->Eflags &= ~0x200u;
   vm->Flags = (U16)vm->Eflags;
@@ -2359,19 +2980,20 @@ static void dos_timer_update(DOS_VM *vm) {
   UINT32 elapsed = tick - vm->LastTimerTick;
   if (!elapsed) return;
   vm->LastTimerTick = tick;
+  /* PPI port B bit 4 reflects the changing DRAM refresh state. Advance the
+   * emulated input asynchronously with the host clock; IN 61h itself remains
+   * a read of the latched port value. */
+  if (elapsed & 1u) vm->VgaSpeakerControl ^= 0x10u;
   U32 divisor = vm->PitReload ? vm->PitReload : 65536u;
   U32 period = divisor * 100u; /* host clock is 100 Hz */
   UINT64 phase = (UINT64)vm->DosTimerPhase + (UINT64)elapsed * 1193182u;
-  /* The 8259 holds one pending edge while masked. Honour the client's
-   * programmed PIT divisor (Doom installs a 35-Hz timer). */
-  vm->DosTimerPhase = phase >= period ? period : (UINT32)phase;
+  /* The PIT keeps its phase while the PIC holds one pending IRQ edge. */
+  vm->DosTimerPhase = (U32)(phase % period);
+  if (phase >= period) vm->PicIrr[0] |= 1u;
 }
 
 static int dos_timer_irq_due(DOS_VM *vm) {
-  U32 period = (vm->PitReload ? vm->PitReload : 65536u) * 100u;
-  if (vm->DosTimerPhase < period) return 0;
-  vm->DosTimerPhase -= period;
-  return 1;
+  return !!(vm->PicIrr[0] & 1u);
 }
 
 static int pm_irq_installed(DOS_VM *vm, U8 vector, unsigned *width) {
@@ -2411,14 +3033,44 @@ static void dos_pic_acknowledge_irq(DOS_VM *vm, U8 irq) {
   if (irq < 8u) {
     U8 bit = (U8)(1u << irq);
     vm->PicIrr[0] &= (U8)~bit;
-    vm->PicIsr[0] |= bit;
+    if (!vm->PicAutoEoi[0]) vm->PicIsr[0] |= bit;
   } else if (irq < 16u) {
     U8 bit = (U8)(1u << (irq - 8u));
     vm->PicIrr[1] &= (U8)~bit;
-    vm->PicIsr[1] |= bit;
+    if (!vm->PicAutoEoi[1]) vm->PicIsr[1] |= bit;
     vm->PicIrr[0] &= (U8)~(1u << 2);
-    vm->PicIsr[0] |= (U8)(1u << 2);
+    if (!vm->PicAutoEoi[0]) vm->PicIsr[0] |= (U8)(1u << 2);
   }
+}
+
+/* A hardware IRQ in real mode enters the guest's IVT handler.  Keep the
+ * built-in BIOS stubs on their C implementation, but preserve guest-installed
+ * DOS/Windows ISR vectors exactly as the INT instruction path does. */
+static void dos_deliver_real_irq(U8 vector) {
+  if (!dos_has_guest_interrupt_handler(vector)) {
+    dos_int(vector);
+    return;
+  }
+
+  U16 handler_ip = rw(0, (U16)(vector * 4u));
+  U16 handler_cs = rw(0, (U16)(vector * 4u + 2u));
+  if (current()->BootDisk) {
+    static U32 irq_dispatch_logs;
+    if (irq_dispatch_logs++ < 16u)
+      KeLog("[dos-w95-irq-vector] #%u vector=%02x target=%04x:%04x return=%04x:%04x flags=%04x ss:sp=%04x:%04x\n",
+            irq_dispatch_logs, vector, handler_cs, handler_ip, seg[CS], ip,
+            flags, seg[SS], r[SP]);
+  }
+  r[SP] -= 2u;
+  ww(seg[SS], r[SP], flags | 2u);
+  r[SP] -= 2u;
+  ww(seg[SS], r[SP], seg[CS]);
+  r[SP] -= 2u;
+  ww(seg[SS], r[SP], (U16)ip);
+  flags &= (U16)~0x0300u;
+  current()->Eflags = (current()->Eflags & 0xffff0000u) | flags;
+  seg[CS] = handler_cs;
+  ip = handler_ip;
 }
 
 static int dos_dispatch_hardware(DOS_VM *vm) {
@@ -2437,8 +3089,10 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
   U8 serial_vector = (U8)(vm->PicMasterVectorBase + 4u);
   if (vm->ProtectedMode) {
     unsigned irq_width = 16u;
+    U8 in_service = vm->PicIsr[0];
+    if (vm->PicSpecialMask[0]) in_service &= (U8)~vm->PicMasterMask;
     if (pm_irq_installed(vm, timer_vector, &irq_width) &&
-        !(vm->PicMasterMask & 0x01u) && dos_timer_irq_due(vm)) {
+        !(vm->PicMasterMask & 0x01u) && !(in_service & 0x01u) && dos_timer_irq_due(vm)) {
       if (vm->BootDisk && vm->Eip >= 0xc037bd00u && vm->Eip < 0xc037bf00u) {
         static U32 spin_timer_logs;
         if (spin_timer_logs++ < 16u)
@@ -2450,7 +3104,7 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
       return protected_interrupt(timer_vector, 0, irq_width);
     }
     if (pm_irq_installed(vm, keyboard_vector, &irq_width) &&
-        !(vm->PicMasterMask & 0x02u) && !vm->KeyboardDataReady) {
+        !(vm->PicMasterMask & 0x02u) && !(in_service & 0x03u) && !vm->KeyboardDataReady) {
       UINT32 event;
       while (DosReadKey(vm, &event)) {
         if (event & KBD_INPUT_CHARACTER) continue;
@@ -2461,13 +3115,24 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
         return protected_interrupt(keyboard_vector, 0, irq_width);
       }
     }
+    U8 disk_vector = (U8)(vm->PicSlaveVectorBase + 6u);
+    U8 slave_in_service = vm->PicIsr[1];
+    if (vm->PicSpecialMask[1]) slave_in_service &= (U8)~vm->PicSlaveMask;
+    if ((vm->PicIrr[1] & 0x40u) && !(vm->PicSlaveMask & 0x40u) &&
+        !(vm->PicMasterMask & 0x04u) && !(in_service & 0x07u) &&
+        !(slave_in_service & 0x7fu) && pm_irq_installed(vm, disk_vector, &irq_width)) {
+      dos_pic_acknowledge_irq(vm, 14u);
+      return protected_interrupt(disk_vector, 0, irq_width);
+    }
     if (pm_irq_installed(vm, serial2_vector, &irq_width) &&
-        !(vm->PicMasterMask & 0x08u) && DosSerialMouseIrqPending(vm, 0)) {
+        !(vm->PicMasterMask & 0x08u) && !(in_service & 0x0fu) &&
+        DosSerialMouseIrqPending(vm, 0)) {
       dos_pic_acknowledge_irq(vm, 3u);
       return protected_interrupt(serial2_vector, 0, irq_width);
     }
     if (pm_irq_installed(vm, serial_vector, &irq_width) &&
-        !(vm->PicMasterMask & 0x10u) && DosSerialMouseIrqPending(vm, 1)) {
+        !(vm->PicMasterMask & 0x10u) && !(in_service & 0x1fu) &&
+        DosSerialMouseIrqPending(vm, 1)) {
       dos_pic_acknowledge_irq(vm, 4u);
       return protected_interrupt(serial_vector, 0, irq_width);
     }
@@ -2476,7 +3141,7 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
         (rw(0, timer_vector * 4u) || rw(0, timer_vector * 4u + 2u)) &&
         dos_timer_irq_due(vm)) {
       dos_pic_acknowledge_irq(vm, 0u);
-      dos_int(timer_vector);
+      dos_deliver_real_irq(timer_vector);
       return 1;
     }
     if (!(vm->PicMasterMask & 0x02u) &&
@@ -2488,24 +3153,73 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
         if (event & 0x0100u) vm->KeyboardData |= 0x80u;
         vm->KeyboardDataReady = TRUE;
         dos_pic_acknowledge_irq(vm, 1u);
-        dos_int(keyboard_vector);
+        dos_deliver_real_irq(keyboard_vector);
         return 1;
       }
     }
     if (!(vm->PicMasterMask & 0x08u) && DosSerialMouseIrqPending(vm, 0) &&
         (rw(0, serial2_vector * 4u) || rw(0, serial2_vector * 4u + 2u))) {
       dos_pic_acknowledge_irq(vm, 3u);
-      dos_int(serial2_vector);
+      dos_deliver_real_irq(serial2_vector);
       return 1;
     }
     if (!(vm->PicMasterMask & 0x10u) && DosSerialMouseIrqPending(vm, 1) &&
         (rw(0, serial_vector * 4u) || rw(0, serial_vector * 4u + 2u))) {
       dos_pic_acknowledge_irq(vm, 4u);
-      dos_int(serial_vector);
+      dos_deliver_real_irq(serial_vector);
       return 1;
     }
   }
   return 0;
+}
+
+U32 dos_bios_buffer_address(DOS_VM *vm, U16 segment, U16 offset, BOOLEAN write) {
+  U32 physical;
+  return dos_page_translate_range(vm, addr(segment, offset), 1u, write, 0,
+                                  &physical) ? physical : MEM_SIZE;
+}
+
+/* Side-effect-free guest read for focused diagnostics.  Unlike
+ * dos_page_translate_range this neither sets accessed/dirty bits nor queues a
+ * page fault, so logging cannot perturb the fault path being observed. */
+static int dos_w95_peek(DOS_VM *vm, U32 linear, void *out, U32 size) {
+  if (!size) return 1;
+  if (!(vm->Cr0 & 0x80000000u)) {
+    if (linear >= MEM_SIZE || size > MEM_SIZE - linear) return 0;
+    memcpy(out, vm->Memory + linear, size);
+    return 1;
+  }
+  if (vm->Cr4 & 0x20u) return 0;
+  U32 done = 0;
+  while (done < size) {
+    U32 lin = linear + done;
+    U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((lin >> 22) * 4u);
+    if (pde_at > MEM_SIZE - 4u) return 0;
+    U32 pde = dos_guest_load(vm->Memory + pde_at, 4u);
+    if (!(pde & 1u)) return 0;
+    U32 frame;
+    if ((vm->Cr4 & 0x10u) && (pde & 0x80u)) {
+      frame = (pde & 0xffc00000u) | (lin & 0x003ff000u);
+    } else {
+      U32 pte_at = (pde & 0xfffff000u) + (((lin >> 12) & 0x3ffu) * 4u);
+      if (pte_at > MEM_SIZE - 4u) return 0;
+      U32 pte = dos_guest_load(vm->Memory + pte_at, 4u);
+      if (!(pte & 1u)) return 0;
+      frame = pte & 0xfffff000u;
+    }
+    U32 offset = lin & 0xfffu;
+    U32 chunk = 0x1000u - offset;
+    if (chunk > size - done) chunk = size - done;
+    if (frame > MEM_SIZE - offset - chunk) return 0;
+    memcpy((U8 *)out + done, vm->Memory + frame + offset, chunk);
+    done += chunk;
+  }
+  return 1;
+}
+
+static U32 dos_w95_peek32(DOS_VM *vm, U32 linear) {
+  U32 value = 0xdeadbeefu;
+  return dos_w95_peek(vm, linear, &value, 4u) ? value : 0xdeadbeefu;
 }
 
 static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
@@ -2517,10 +3231,165 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
   }
   U8 cs_flags = vm->SegmentCache[CS].Flags;
   vm->CurrentInstructionIp = vm->Eip;
+  /* Focused trace for the Win95 VMM page-fault hook chain.  The generic
+   * instruction traces are exhausted during boot, so capture the hook entry,
+   * the handler result, and VWIN32's range checks for the fault that leads to
+   * the protection error. */
+  if (vm->BootDisk && vm->Segments[CS] == 0x28u) {
+    U32 tip = vm->CurrentInstructionIp;
+    if ((tip == 0xc00081f1u || tip == 0xc00081f6u ||
+         tip == 0xc027ae3cu || tip == 0xc027b033u ||
+         tip == 0xc027b040u || tip == 0xc027b042u) &&
+        (vm->Cr2 == 0xc0148cc4u || vm->Cr2 == 0xc0373d62u)) {
+      static U32 w95_hook_trace;
+      if (w95_hook_trace++ < 512u) {
+        U32 eax = vm->Registers32[AX], ebx = vm->Registers32[BX];
+        U32 ecx = vm->Registers32[CX], edx = vm->Registers32[DX];
+        U32 esi = vm->Registers32[SI], edi = vm->Registers32[DI];
+        U32 ebp = vm->Registers32[BP];
+        KeLog("[dos-w95-hook] n=%u at=%08x cr2=%08x depth=%u mpl=%u flags=%08x eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x ss:sp=%04x:%08x",
+              w95_hook_trace, tip, vm->Cr2, vm->PageFaultDepth, vm->Mpl,
+              vm->Eflags, eax, ebx, ecx, edx, esi, edi, ebp,
+              vm->Segments[SS], pm_stack_pointer(vm));
+        if (tip == 0xc00081f1u) {
+          U32 vtable = 0, handler = 0, next = 0;
+          int have_node = dos_w95_peek(vm, esi, &vtable, 4u);
+          if (have_node) {
+            dos_w95_peek(vm, vtable, &handler, 4u);
+            dos_w95_peek(vm, esi - 4u, &next, 4u);
+          }
+          KeLog(" node=%08x node_ok=%u vtable=%08x handler=%08x next=%08x",
+                esi, (unsigned)have_node, vtable, handler, next);
+        } else if (tip == 0xc00081f6u) {
+          U32 handler = 0, next = 0;
+          dos_w95_peek(vm, eax, &handler, 4u);
+          dos_w95_peek(vm, eax - 4u, &next, 4u);
+          KeLog(" vtable=%08x handler=%08x next=%08x cf=%u",
+                eax, handler, next, vm->Eflags & 1u);
+        } else {
+          U32 cur = dos_w95_peek32(vm, 0xc00106a8u);
+          U32 cur2c = dos_w95_peek32(vm, cur + 0x2cu);
+          U32 arg0 = dos_w95_peek32(vm, ebp + 8u);
+          U32 arg1 = dos_w95_peek32(vm, ebp + 0x0cu);
+          U32 fi0 = dos_w95_peek32(vm, arg1);
+          U32 fi8 = dos_w95_peek32(vm, arg1 + 8u);
+          U32 fi10 = dos_w95_peek32(vm, arg1 + 0x10u);
+          U32 p = dos_w95_peek32(vm, 0xc002315cu);
+          U32 p14 = dos_w95_peek32(vm, p + 0x14u);
+          U32 p18 = dos_w95_peek32(vm, p + 0x18u);
+          U32 p28 = dos_w95_peek32(vm, p + 0x28u);
+          U32 p44 = dos_w95_peek32(vm, p + 0x44u);
+          U32 p64 = dos_w95_peek32(vm, p + 0x64u);
+          U32 f408 = dos_w95_peek32(vm, 0xc000f408u);
+          KeLog(" cur=%08x cur2c=%08x arg0=%08x arg1=%08x fi=%08x/%08x/%08x p=%08x p14=%08x p18=%08x p28=%08x p44=%08x p64=%08x f408=%08x",
+                cur, cur2c, arg0, arg1, fi0, fi8, fi10, p, p14, p18,
+                p28, p44, p64, f408);
+        }
+        KeLog("\n");
+      }
+    }
+  }
+  /* Focused trace for the VDD late-init chain: the two service calls whose
+   * carry result gates the VDD initialized flag at c0017b5c. */
+  if (vm->BootDisk && vm->Segments[CS] == 0x28u) {
+    U32 tip = vm->CurrentInstructionIp;
+    if (tip == 0xc0373c59u || tip == 0xc03350ccu ||
+        tip == 0xc037d0ccu || tip == 0xc0373cdeu ||
+        tip == 0xc0373ce3u ||
+        tip == 0xc0374359u || tip == 0xc0373d58u || tip == 0xc0373d5au) {
+      static U32 w95_vdd_call_trace;
+      if (w95_vdd_call_trace++ < 64u) {
+        U32 ssp = vm->SegmentCache[SS].Base + pm_stack_pointer(vm);
+        U32 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        U8 code[16];
+        int have_code = dos_w95_peek(vm, 0xc03350ccu, code, sizeof(code));
+        dos_w95_peek(vm, ssp, &s0, 4u);
+        dos_w95_peek(vm, ssp + 4u, &s1, 4u);
+        dos_w95_peek(vm, ssp + 8u, &s2, 4u);
+        dos_w95_peek(vm, ssp + 12u, &s3, 4u);
+        KeLog("[dos-w95-vdd-call] n=%u at=%08x step=%08x cr2=%08x depth=%u mpl=%u cf=%u zf=%u eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x ss:sp=%04x:%08x stack=%08x %08x %08x %08x code33=%d ",
+              w95_vdd_call_trace, tip, vm->Steps, vm->Cr2,
+              vm->PageFaultDepth, vm->Mpl, vm->Eflags & 1u,
+              (vm->Eflags >> 6) & 1u, vm->Registers32[AX],
+              vm->Registers32[BX], vm->Registers32[CX], vm->Registers32[DX],
+              vm->Registers32[SI], vm->Registers32[DI], vm->Registers32[BP],
+              vm->Segments[SS], pm_stack_pointer(vm), s0, s1, s2, s3,
+              have_code);
+        if (have_code) {
+          for (unsigned i = 0; i < sizeof(code); i++)
+            KeLog("%02x%s", code[i], i + 1u == sizeof(code) ? "\n" : " ");
+        } else {
+          KeLog("\n");
+        }
+        if (tip == 0xc03350ccu || tip == 0xc037d0ccu ||
+            tip == 0xc0373c59u || tip == 0xc0373ce3u ||
+            tip == 0xc0373d58u) {
+          U8 f13 = 0, f15 = 0, f1e = 0, f1f = 0, f23 = 0, f60 = 0;
+          U8 f67 = 0, f6a = 0, f7c = 0, f5b3 = 0;
+          U32 edi = vm->Registers32[DI];
+          dos_w95_peek(vm, edi + 0x13u, &f13, 1u);
+          dos_w95_peek(vm, edi + 0x15u, &f15, 1u);
+          dos_w95_peek(vm, edi + 0x1eu, &f1e, 1u);
+          dos_w95_peek(vm, edi + 0x1fu, &f1f, 1u);
+          dos_w95_peek(vm, edi + 0x23u, &f23, 1u);
+          dos_w95_peek(vm, edi + 0x60u, &f60, 1u);
+          dos_w95_peek(vm, edi + 0x67u, &f67, 1u);
+          dos_w95_peek(vm, edi + 0x6au, &f6a, 1u);
+          dos_w95_peek(vm, edi + 0x7cu, &f7c, 1u);
+          dos_w95_peek(vm, edi + 0x5b3u, &f5b3, 1u);
+          KeLog("[dos-w95-vdd-mode] edi=%08x f13=%02x f15=%02x f1e=%02x f1f=%02x f23=%02x f60=%02x f67=%02x f6a=%02x f7c=%02x f5b3=%02x\n",
+                edi, f13, f15, f1e, f1f, f23, f60, f67, f6a,
+                f7c, f5b3);
+        }
+        if (tip == 0xc0373cdeu) {
+          U8 callb[8];
+          if (dos_w95_peek(vm, 0xc0373cdeu, callb, sizeof(callb))) {
+            U32 disp = (U32)callb[1] | ((U32)callb[2] << 8) |
+                       ((U32)callb[3] << 16) | ((U32)callb[4] << 24);
+            KeLog("[dos-w95-vdd-call-target] bytes=");
+            for (unsigned i = 0; i < sizeof(callb); i++)
+              KeLog("%02x%s", callb[i], i + 1u == sizeof(callb) ? "\n" : " ");
+            KeLog("[dos-w95-vdd-call-target] disp=%08x target=%08x\n",
+                  disp, 0xc0373ce3u + disp);
+          }
+        }
+      }
+    }
+  }
+  /* VDD's VM/mode validator (VDD object 1 at +0x25c).  Its carry result
+   * gates bit 0 of the VDD initialized flag, so trace every branch that
+   * can produce it. */
+  if (vm->BootDisk && vm->Segments[CS] == 0x28u) {
+    U32 tip = vm->CurrentInstructionIp;
+    if (tip == 0xc00177bcu || tip == 0xc00177ccu || tip == 0xc00177d2u ||
+        tip == 0xc00177dcu || tip == 0xc00177e2u || tip == 0xc00177e7u ||
+        tip == 0xc00177f1u || tip == 0xc0017811u || tip == 0xc0017814u) {
+      static U32 w95_vdd_helper_trace;
+      if (w95_vdd_helper_trace++ < 96u) {
+        U32 ebx = vm->Registers32[BX], edi = vm->Registers32[DI];
+        U32 high = 0, hook = 0, curvm = 0, delta = 0, ret = 0;
+        U8 mode = 0, e1 = 0, e7c = 0, mem449 = vm->Memory[0x449u];
+        dos_w95_peek(vm, ebx + 4u, &high, 4u);
+        dos_w95_peek(vm, high + 0x449u, &mode, 1u);
+        dos_w95_peek(vm, edi + 1u, &e1, 1u);
+        dos_w95_peek(vm, edi + 0x7cu, &e7c, 1u);
+        dos_w95_peek(vm, 0xc0017bf4u, &hook, 4u);
+        dos_w95_peek(vm, 0xc0017c50u, &curvm, 4u);
+        dos_w95_peek(vm, 0xc0017b64u, &delta, 4u);
+        ret = pm_read(vm, SS, pm_stack_pointer(vm), 32u);
+        KeLog("[dos-w95-vdd-helper] at=%08x cf=%u al=%02x eax=%08x ebx=%08x edi=%08x high=%08x mode=%02x mem449=%02x e1=%02x e7c=%02x hook=%08x curvm=%08x delta=%08x ret=%08x\n",
+              tip, vm->Eflags & 1u, (U8)vm->Registers32[AX],
+              vm->Registers32[AX], ebx, edi, high, mode, mem449, e1,
+              e7c, hook, curvm, delta, ret);
+      }
+    }
+  }
+  static U32 w95_exec_int_stub_logs;
   if (vm->BootDisk && vm->Segments[CS] == 0x28u &&
       (vm->CurrentInstructionIp == 0xc0003528u ||
        vm->CurrentInstructionIp == 0xc000352eu ||
-       vm->CurrentInstructionIp == 0xc000e460u)) {
+       vm->CurrentInstructionIp == 0xc000e460u) &&
+      w95_exec_int_stub_logs++ < 128u) {
     U32 p = 0, q = 0, code_physical = 0;
     U32 a = 0xffffffffu, b = 0xffffffffu;
     int code_mapped = dos_page_translate_range(vm, vm->CurrentInstructionIp,
@@ -2566,6 +3435,81 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
   int operand32 = default32, address32 = default32;
   int segment_override = -1, rep = 0;
   U8 op = (U8)protected_fetch(vm, 1);
+  if (vm->BootDisk && vm->CurrentInstructionIp == 0xc0003246u) {
+    U32 event = vm->Registers32[AX];
+    U32 restrictions = pm_read(vm, DS, event + 8u, 32u);
+    if ((restrictions & 0x131u) == 0x131u) {
+      static U32 ios_event_logs;
+      if (ios_event_logs++ < 12u) {
+        U32 control = vm->Registers32[BX];
+        U32 thread = vm->Registers32[DI];
+        U32 client = pm_read(vm, DS, control + 8u, 32u);
+        KeLog("[dos-ios-event] callback=%08x restrictions=%08x declined=%08x vm=%08x vm1e=%02x vm98=%02x th73=%02x client=%08x clientflags=%08x\n",
+              pm_read(vm, DS, event, 32u), restrictions,
+              restrictions & vm->Registers32[CX], control,
+              pm_read(vm, DS, control + 0x1eu, 8u),
+              pm_read(vm, DS, control - 0x68u, 8u),
+              pm_read(vm, DS, thread + 0x73u, 8u), client,
+              pm_read(vm, DS, client + 0x2cu, 32u));
+      }
+    }
+  }
+  if (vm->BootDisk && (vm->Eflags & 0x00020000u) &&
+      vm->Segments[CS] == DOS_BUILTIN_SEGMENT &&
+      vm->CurrentInstructionIp >= DOS_BUILTIN_OFFSET(0) &&
+      vm->CurrentInstructionIp <= DOS_BUILTIN_OFFSET(255) &&
+      !(vm->CurrentInstructionIp & 3u)) {
+    U8 vector = (U8)((vm->CurrentInstructionIp - DOS_BUILTIN_OFFSET(0)) / 4u);
+    static U8 bios_trace_count[256];
+    if (bios_trace_count[vector] < 8u) {
+      bios_trace_count[vector]++;
+      KeLog("[dos-v86-bios] int=%02x opcode=%02x ax=%04x bx=%04x ds:dx=%04x:%04x\n",
+            vector, op, vm->Registers[AX], vm->Registers[BX],
+            vm->Segments[DS], vm->Registers[DX]);
+    }
+  }
+  if (vm->BootDisk && (vm->Eflags & 0x00020000u) && op == 0x90u &&
+      vm->Segments[CS] == DOS_BUILTIN_SEGMENT &&
+      (vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x10) ||
+       vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x13) ||
+       vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x16))) {
+    U32 frame_flags = (U16)(pm_stack_pointer(vm) + 4u);
+    U16 saved_flags = (U16)pm_read(vm, SS, frame_flags, 16u);
+    if (vm->PendingException) return;
+    vm->Flags = (U16)vm->Eflags;
+    U16 result_mask = 0;
+    BOOLEAN trace_disk_io = FALSE;
+    if (vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x13)) {
+      U8 function = (U8)(vm->Registers[AX] >> 8);
+      dos_bios_disk();
+      result_mask = CF | 0x0200u;
+      trace_disk_io = (function == 0x02u || function == 0x42u) &&
+                      !(vm->Flags & CF) && DosIdePort(vm, 0x1f0u);
+    } else if (vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x16)) {
+      U8 function = (U8)(vm->Registers[AX] >> 8);
+      dos_bios_keyboard_service();
+      if (function == 0x01u || function == 0x11u) result_mask = CF | ZF;
+    } else {
+      U16 previous_es = vm->Segments[ES];
+      dos_bios_video_service();
+      if (vm->Segments[ES] != previous_es)
+        pm_set_v86_segment(vm, ES, vm->Segments[ES]);
+    }
+    for (U32 i = 0; i < 8u; i++)
+      vm->Registers32[i] = (vm->Registers32[i] & 0xffff0000u) | vm->Registers[i];
+    if (result_mask)
+      pm_write(vm, SS, frame_flags, 16u,
+               (saved_flags & ~result_mask) | (vm->Flags & result_mask));
+    if (trace_disk_io && !vm->PendingException) {
+      U32 rom = (U32)DOS_BUILTIN_SEGMENT << 4;
+      memcpy(vm->Memory + rom + DOS_IDE_BIOS_TASK_FILE,
+             vm->IdeTaskFile + 2, 5u);
+      vm->Eflags &= ~0x0200u;
+      vm->Flags = (U16)vm->Eflags;
+      vm->Eip = DOS_IDE_BIOS_IO_OFFSET;
+    }
+    return;
+  }
   if (vm->BootDisk && (vm->Eflags & 0x00020000u) &&
       vm->Segments[CS] == 0x0299u &&
       vm->CurrentInstructionIp >= 0x2ff0u &&
@@ -2692,8 +3636,85 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
       }
     }
   }
+  if (vm->BootDisk && w95_ring_armed) {
+    W95_RING_ENTRY *e = &w95_pre_ring[w95_pre_ring_count % W95_PRE_RING_SIZE];
+    e->Cs = vm->Segments[CS];
+    e->Ip = vm->CurrentInstructionIp;
+    e->Op = op;
+    e->Eflags = vm->Eflags;
+    e->Ax = vm->Registers32[AX];
+    e->Bx = vm->Registers32[BX];
+    e->Cx = vm->Registers32[CX];
+    e->Dx = vm->Registers32[DX];
+    e->Si = vm->Registers32[SI];
+    e->Di = vm->Registers32[DI];
+    e->Bp = vm->Registers32[BP];
+    e->Sp = pm_stack_pointer(vm);
+    w95_pre_ring_count++;
+  }
+  if (vm->BootDisk && vm->Segments[CS] == 0x28u) {
+    unsigned entry = 3u;
+    if (vm->CurrentInstructionIp == 0xc0223b62u) entry = 0u;
+    else if (vm->CurrentInstructionIp == 0xc0223bb0u) entry = 1u;
+    else if (vm->CurrentInstructionIp == 0xc0223bc0u) entry = 2u;
+    if (entry < 3u && !w95_shutdown_entry_logged[entry]) {
+      w95_shutdown_entry_logged[entry] = 1u;
+      U32 sp = pm_stack_pointer(vm);
+      KeLog("[dos-w95-shutdown-entry] which=%u ip=%08x flags=%08x eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x ss:sp=%04x:%08x stack=",
+            entry, vm->CurrentInstructionIp, vm->Eflags,
+            vm->Registers32[AX], vm->Registers32[BX], vm->Registers32[CX],
+            vm->Registers32[DX], vm->Registers32[SI], vm->Registers32[DI],
+            vm->Registers32[BP], vm->Segments[SS], sp);
+      for (unsigned i = 0; i < 16u; i++)
+        KeLog("%08x%s", pm_read(vm, SS, sp + i * 4u, 32u),
+              i == 15u ? "\n" : " ");
+      U32 n = w95_pre_ring_count < 192u ? w95_pre_ring_count : 192u;
+      U32 start = w95_pre_ring_count - n;
+      KeLog("[dos-w95-pre-ring] count=%u n=%u\n", w95_pre_ring_count, n);
+      for (U32 i = start; i < w95_pre_ring_count; i++) {
+        W95_RING_ENTRY *e = &w95_pre_ring[i % W95_PRE_RING_SIZE];
+        KeLog("[dos-w95-pre-ring] #%u cs=%04x at=%08x op=%02x flags=%08x ax=%08x bx=%08x cx=%08x dx=%08x si=%08x di=%08x bp=%08x sp=%08x\n",
+              i, e->Cs, e->Ip, e->Op, e->Eflags, e->Ax, e->Bx, e->Cx,
+              e->Dx, e->Si, e->Di, e->Bp, e->Sp);
+      }
+    }
+  }
   if (vm->BootDisk && dos_trace_vmm_exit) {
     static U32 vmm_final_trace;
+    {
+      W95_RING_ENTRY *e = &w95_ring[w95_ring_count % W95_RING_SIZE];
+      e->Cs = vm->Segments[CS];
+      e->Ip = vm->CurrentInstructionIp;
+      e->Op = op;
+      e->Eflags = vm->Eflags;
+      e->Ax = vm->Registers32[AX];
+      e->Bx = vm->Registers32[BX];
+      e->Cx = vm->Registers32[CX];
+      e->Dx = vm->Registers32[DX];
+      e->Si = vm->Registers32[SI];
+      e->Di = vm->Registers32[DI];
+      e->Bp = vm->Registers32[BP];
+      e->Sp = pm_stack_pointer(vm);
+      w95_ring_count++;
+    }
+    if (vm->CurrentInstructionIp == 0xc0223b62u ||
+        vm->CurrentInstructionIp == 0xc0223b87u ||
+        vm->CurrentInstructionIp == 0xc0223b8eu ||
+        vm->CurrentInstructionIp == 0xc0004444u) {
+      static U32 w95_fatal_entry_logs;
+      if (w95_fatal_entry_logs++ < 24u) {
+        U32 sp = pm_stack_pointer(vm);
+        KeLog("[dos-w95-fatal-entry] cs=%04x ip=%08x ss:sp=%04x:%08x eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x stack=",
+              vm->Segments[CS], vm->CurrentInstructionIp, vm->Segments[SS], sp,
+              vm->Registers32[AX], vm->Registers32[BX],
+              vm->Registers32[CX], vm->Registers32[DX],
+              vm->Registers32[SI], vm->Registers32[DI],
+              vm->Registers32[BP]);
+        for (unsigned i = 0; i < 16u; i++)
+          KeLog("%08x%s", pm_read(vm, SS, sp + i * 4u, 32u),
+                i == 15u ? "\n" : " ");
+      }
+    }
     if (vmm_final_trace++ < 4000u) {
       U32 physical;
       KeLog("[dos-vmm-final] #%u cs=%04x at=%08x op=%02x flags=%08x ax=%08x bx=%08x cx=%08x dx=%08x si=%08x di=%08x ss:sp=%04x:%08x",
@@ -2715,14 +3736,98 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
   if (vm->BootDisk && dos_trace_vmm_exit && vm->Segments[CS] == 0x28u &&
       vm->CurrentInstructionIp == 0xc0223c3eu) {
     U32 sp = pm_stack_pointer(vm);
-    KeLog("[dos-w95-vmm-error-context] flags=%08x eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x ss:sp=%04x:%08x ds=%04x es=%04x fs=%04x gs=%04x stack=",
-          vm->Eflags, vm->Registers32[AX], vm->Registers32[BX],
+      U32 pf0_entry = vm->PageFaultStack[0].PageEntryAddress;
+      U32 pf1_entry = vm->PageFaultStack[1].PageEntryAddress;
+      U32 pf0_value = pf0_entry <= MEM_SIZE - 4u
+          ? dos_guest_load(vm->Memory + pf0_entry, 4u) : 0u;
+      U32 pf1_value = pf1_entry <= MEM_SIZE - 4u
+          ? dos_guest_load(vm->Memory + pf1_entry, 4u) : 0u;
+      KeLog("[dos-w95-vmm-error-context] flags=%08x mpl=%u pf-depth=%u pf0=%u/%04x:%08x/%08x entry=%08x:%08x pf1=%u/%04x:%08x/%08x entry=%08x:%08x eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x ss:sp=%04x:%08x ds=%04x es=%04x fs=%04x gs=%04x stack=",
+          vm->Eflags, vm->Mpl, vm->PageFaultDepth,
+          vm->PageFaultStack[0].PreviousMpl, vm->PageFaultStack[0].Cs,
+          vm->PageFaultStack[0].Eip, vm->PageFaultStack[0].Linear,
+          pf0_entry, pf0_value,
+          vm->PageFaultStack[1].PreviousMpl, vm->PageFaultStack[1].Cs,
+          vm->PageFaultStack[1].Eip, vm->PageFaultStack[1].Linear,
+          pf1_entry, pf1_value,
+          vm->Registers32[AX], vm->Registers32[BX],
           vm->Registers32[CX], vm->Registers32[DX], vm->Registers32[SI],
           vm->Registers32[DI], vm->Registers32[BP], vm->Segments[SS], sp,
           vm->Segments[DS], vm->Segments[ES], vm->Segments[FS], vm->Segments[GS]);
     for (unsigned i = 0; i < 12u; i++)
       KeLog("%08x%s", pm_read(vm, SS, sp + i * 4u, 32u),
             i == 11u ? "\n" : " ");
+    {
+      U32 n = w95_ring_count < 2048u ? w95_ring_count : 2048u;
+      U32 start = w95_ring_count - n;
+      KeLog("[dos-w95-ring] count=%u n=%u\n", w95_ring_count, n);
+      for (U32 i = start; i < w95_ring_count; i++) {
+        W95_RING_ENTRY *e = &w95_ring[i % W95_RING_SIZE];
+        KeLog("[dos-w95-ring] #%u cs=%04x at=%08x op=%02x flags=%08x ax=%08x bx=%08x cx=%08x dx=%08x si=%08x di=%08x bp=%08x sp=%08x\n",
+              i, e->Cs, e->Ip, e->Op, e->Eflags, e->Ax, e->Bx, e->Cx,
+              e->Dx, e->Si, e->Di, e->Bp, e->Sp);
+      }
+    }
+    if (vm->PageFaultDepth) {
+      U32 fault_linear = vm->PageFaultStack[vm->PageFaultDepth - 1u].Linear;
+      U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((fault_linear >> 22) * 4u);
+      U32 pde = pde_at <= MEM_SIZE - 4u
+          ? dos_guest_load(vm->Memory + pde_at, 4u) : 0u;
+      U32 pte_at = (pde & 1u)
+          ? (pde & 0xfffff000u) + (((fault_linear >> 12) & 0x3ffu) * 4u)
+          : 0xffffffffu;
+      U32 pte = pte_at <= MEM_SIZE - 4u
+          ? dos_guest_load(vm->Memory + pte_at, 4u) : 0u;
+      KeLog("[dos-w95-vmm-error-pf-state] current=%04x:%08x fault=%08x cr2=%08x pde@%08x=%08x pte@%08x=%08x\n",
+            vm->Segments[CS], vm->Eip, fault_linear, vm->Cr2,
+            pde_at, pde, pte_at, pte);
+      {
+        U32 flag_lin = 0xc0017b5cu;
+        U32 flag_pde_at = (vm->Cr3 & 0xfffff000u) + ((flag_lin >> 22) * 4u);
+        U32 flag_pde = flag_pde_at <= MEM_SIZE - 4u
+            ? dos_guest_load(vm->Memory + flag_pde_at, 4u) : 0u;
+        U32 flag_pte_at = (flag_pde & 1u)
+            ? (flag_pde & 0xfffff000u) + (((flag_lin >> 12) & 0x3ffu) * 4u)
+            : 0xffffffffu;
+        U32 flag_pte = flag_pte_at <= MEM_SIZE - 4u
+            ? dos_guest_load(vm->Memory + flag_pte_at, 4u) : 0u;
+        U32 flag_phys = (flag_pte & 1u)
+            ? (flag_pte & 0xfffff000u) + (flag_lin & 0xfffu) : 0xffffffffu;
+        KeLog("[dos-w95-vdd-flag-state] linear=%08x pde@%08x=%08x pte@%08x=%08x phys=%08x value=%08x\n",
+              flag_lin, flag_pde_at, flag_pde, flag_pte_at, flag_pte,
+              flag_phys, flag_phys <= MEM_SIZE - 4u
+                  ? dos_guest_load(vm->Memory + flag_phys, 4u) : 0u);
+      }
+      /* Classify the VMM32 page table.  A large population of 0x4000 entries
+       * means the value is a free/not-present marker rather than a swap-file
+       * offset, which changes how the page-fault path should be diagnosed. */
+      U32 vmm_pde_at = (vm->Cr3 & 0xfffff000u) + ((0xc0000000u >> 22) * 4u);
+      U32 vmm_pde = vmm_pde_at <= MEM_SIZE - 4u
+          ? dos_guest_load(vm->Memory + vmm_pde_at, 4u) : 0u;
+      U32 vmm_pt = vmm_pde & 0xfffff000u;
+      if ((vmm_pde & 1u) && vmm_pt <= MEM_SIZE - 4096u) {
+        U32 n4000 = 0, npresent = 0, nother = 0;
+        for (unsigned i = 0; i < 1024u; i++) {
+          U32 e = dos_guest_load(vm->Memory + vmm_pt + i * 4u, 4u);
+          if (e == 0x4000u) n4000++;
+          else if (e & 1u) npresent++;
+          else nother++;
+        }
+        U32 p8100 = 0, p229a = 0, p373d = 0, p148c = 0;
+        U32 at;
+        at = vmm_pt + (((0xc0008100u >> 12) & 0x3ffu) * 4u);
+        if (at <= MEM_SIZE - 4u) p8100 = dos_guest_load(vm->Memory + at, 4u);
+        at = vmm_pt + (((0xc0229a70u >> 12) & 0x3ffu) * 4u);
+        if (at <= MEM_SIZE - 4u) p229a = dos_guest_load(vm->Memory + at, 4u);
+        at = vmm_pt + (((0xc0373d62u >> 12) & 0x3ffu) * 4u);
+        if (at <= MEM_SIZE - 4u) p373d = dos_guest_load(vm->Memory + at, 4u);
+        at = vmm_pt + (((0xc0148cc4u >> 12) & 0x3ffu) * 4u);
+        if (at <= MEM_SIZE - 4u) p148c = dos_guest_load(vm->Memory + at, 4u);
+        KeLog("[dos-w95-pt-summary] pde=%08x pt=%08x n4000=%u npresent=%u nother=%u pte(c0008100)=%08x pte(c0229a70)=%08x pte(c0373d62)=%08x pte(c0148cc4)=%08x\n",
+              vmm_pde, vmm_pt, n4000, npresent, nother,
+              p8100, p229a, p373d, p148c);
+      }
+    }
     for (unsigned i = 0; i < 12u; i++) {
       U32 pointer = pm_read(vm, SS, sp + i * 4u, 32u);
       U32 text_physical = 0;
@@ -2758,6 +3863,50 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
       for (unsigned i = 0; i < 64u; i++)
         KeLog("%02x%s", vm->Memory[physical + i], i == 63u ? "\n" : " ");
     }
+    /* One-shot dump of the page-fault path so it can be disassembled from the
+     * loaded (compressed VxD) image rather than the on-disk file. */
+    static BOOLEAN vmm_code_dumped;
+    if (!vmm_code_dumped) {
+      vmm_code_dumped = TRUE;
+      static const U32 dump_linear[] = {
+          0xc0001100u, 0xc00012b8u, 0xc00039b0u, 0xc0008100u,
+          0xc0008180u, 0xc0008200u, 0xc0008280u, 0xc0005660u,
+          0xc0007fb0u, 0xc0003a80u, 0xc0003ad0u, 0xc0004440u,
+          0xc0001400u, 0xc0009c00u, 0xc0229a70u, 0xc0223c20u};
+      for (unsigned d = 0; d < sizeof(dump_linear) / sizeof(dump_linear[0]);
+           d++) {
+        U32 dump_phys = 0;
+        if (dos_page_translate_range(vm, dump_linear[d], 160u, 0, 1,
+                                     &dump_phys) &&
+            dump_phys <= MEM_SIZE - 160u) {
+          KeLog("[dos-w95-vmm-code-dump] linear=%08x phys=%08x\n",
+                dump_linear[d], dump_phys);
+          for (unsigned i = 0; i < 160u; i++)
+            KeLog("%02x%s", vm->Memory[dump_phys + i],
+                  (i % 32u == 31u) ? "\n" : " ");
+        } else {
+          KeLog("[dos-w95-vmm-code-dump] linear=%08x unmapped\n",
+                dump_linear[d]);
+        }
+      }
+      static const U32 dump_data[] = {0xc000ea10u, 0xc000ea20u, 0xc000e640u};
+      for (unsigned d = 0; d < sizeof(dump_data) / sizeof(dump_data[0]);
+           d++) {
+        U32 dump_phys = 0;
+        if (dos_page_translate_range(vm, dump_data[d], 64u, 0, 0,
+                                     &dump_phys) &&
+            dump_phys <= MEM_SIZE - 64u) {
+          KeLog("[dos-w95-vmm-data-dump] linear=%08x phys=%08x",
+                dump_data[d], dump_phys);
+          for (unsigned i = 0; i < 64u; i++)
+            KeLog(" %02x", vm->Memory[dump_phys + i]);
+          KeLog("\n");
+        } else {
+          KeLog("[dos-w95-vmm-data-dump] linear=%08x unmapped\n",
+                dump_data[d]);
+        }
+      }
+    }
   }
   if (vm->BootDisk && dos_trace_vmm_ud && vm->Segments[CS] == 0x28u &&
       vm->Eip >= 0xc0001200u && vm->Eip < 0xc0001800u) {
@@ -2784,7 +3933,9 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
    * real #PF. The broad VMM trace can exhaust its quota during normal boot,
    * which otherwise hides the page-fault handler that decides whether to
    * resolve the transition PTE or abort VMM initialization. */
-  if (vm->BootDisk && dos_trace_page_fault && dos_page_fault_trace_steps < 192u) {
+  U32 page_fault_trace_limit = vm->Cr2 == 0xc0373d62u ? 6000u : 64u;
+  if (vm->BootDisk && dos_trace_page_fault &&
+      dos_page_fault_trace_steps < page_fault_trace_limit) {
     U32 trace_no = ++dos_page_fault_trace_steps;
     U32 fault_address = vm->Cr2;
     U8 saved_exception = vm->PendingException;
@@ -2806,12 +3957,39 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
     vm->Cr2 = fault_address;
     vm->PendingException = saved_exception;
     vm->PendingExceptionError = saved_error;
-    KeLog("[dos-page-fault-trace] n=%u at=%04x:%08x op=%02x cpl=%u flags=%08x cr2=%08x pte=%08x eax=%08x ecx=%08x edi=%08x ss:sp=%04x:%08x bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+    KeLog("[dos-page-fault-trace] n=%u at=%04x:%08x op=%02x cpl=%u flags=%08x cr2=%08x pte=%08x eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x ss:sp=%04x:%08x bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
           trace_no, vm->Segments[CS], vm->CurrentInstructionIp, op,
           vm->Cpl, vm->Eflags, fault_address, pte_value,
-          vm->Registers32[AX], vm->Registers32[CX], vm->Registers32[DI],
+          vm->Registers32[AX], vm->Registers32[BX], vm->Registers32[CX],
+          vm->Registers32[DX], vm->Registers32[SI], vm->Registers32[DI],
+          vm->Registers32[BP],
           vm->Segments[SS], pm_stack_pointer(vm), bytes[0], bytes[1],
           bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]);
+    if (trace_no == 1015u) {
+      U32 descriptor = 0, lists = 0;
+      U32 saved_cr2 = vm->Cr2;
+      U8 saved_exception = vm->PendingException;
+      U16 saved_error = vm->PendingExceptionError;
+      int descriptor_mapped = dos_page_translate_range(
+          vm, vm->Registers32[SI], 32u, 0, 0, &descriptor);
+      int lists_mapped = dos_page_translate_range(vm, 0xc000ea00u, 64u,
+                                                   0, 0, &lists);
+      vm->Cr2 = saved_cr2;
+      vm->PendingException = saved_exception;
+      vm->PendingExceptionError = saved_error;
+      KeLog("[dos-page-fault-descriptor] esi=%08x mapped=%u physical=%08x bytes=",
+            vm->Registers32[SI], (unsigned)descriptor_mapped, descriptor);
+      for (U32 i = 0; i < 32u; ++i)
+        KeLog("%02x%s", descriptor_mapped && descriptor + i < MEM_SIZE
+                                ? vm->Memory[descriptor + i] : 0u,
+              i == 31u ? "\n" : " ");
+      KeLog("[dos-page-fault-lists] mapped=%u physical=%08x bytes=",
+            (unsigned)lists_mapped, lists);
+      for (U32 i = 0; i < 64u; ++i)
+        KeLog("%02x%s", lists_mapped && lists + i < MEM_SIZE
+                                ? vm->Memory[lists + i] : 0u,
+              i == 63u ? "\n" : " ");
+    }
   }
   if (vm->BootDisk && vm->Segments[CS] == 0x28u &&
       (vm->CurrentInstructionIp == 0xc0223bb0u ||
@@ -2855,6 +4033,131 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
   vm->CurrentOpcode = op;
   vm->CurrentRepeatPrefix = (U8)rep;
   unsigned width = operand32 ? 32 : 16;
+  if (vm->BootDisk && vm->Segments[CS] == 0x0117u &&
+      vm->CurrentInstructionIp >= 0x00006500u &&
+      vm->CurrentInstructionIp <= 0x00006530u) {
+    static U32 farret_window_trace;
+    if (farret_window_trace++ < 128u) {
+      U32 sp = pm_stack_pointer(vm);
+      U32 linear = vm->SegmentCache[CS].Base + vm->CurrentInstructionIp;
+      U32 physical = 0;
+      int mapped = dos_page_translate_range(vm, linear, 12u, 0, 1,
+                                            &physical);
+      KeLog("[dos-w95-farret-window] n=%u step=%08x at=%04x:%08x op=%02x width=%u cpl=%u ss:sp=%04x:%08x ax=%08x bx=%08x cx=%08x dx=%08x si=%08x di=%08x bp=%08x flags=%08x stack=%08x %08x %08x %08x code=",
+          farret_window_trace, vm->Steps, vm->Segments[CS],
+          vm->CurrentInstructionIp, op, width, vm->Cpl, vm->Segments[SS],
+          sp, vm->Registers32[AX], vm->Registers32[BX], vm->Registers32[CX],
+          vm->Registers32[DX], vm->Registers32[SI], vm->Registers32[DI],
+          vm->Registers32[BP], vm->Eflags, pm_read(vm, SS, sp, 32u),
+          pm_read(vm, SS, sp + 4u, 32u), pm_read(vm, SS, sp + 8u, 32u),
+          pm_read(vm, SS, sp + 12u, 32u));
+      for (U32 i = 0; i < 12u; ++i)
+        KeLog("%02x%s", mapped && physical + i < MEM_SIZE
+                  ? vm->Memory[physical + i] : 0u,
+              i == 11u ? "\n" : " ");
+    }
+  }
+  if (vm->BootDisk && (vm->Eflags & 0x00020000u) &&
+      vm->Segments[CS] == 0x0410u && vm->Eip >= 0x01cau &&
+      vm->Eip <= 0x01e5u) {
+    static U32 w95_v86_scan_trace;
+    if (w95_v86_scan_trace++ < 96u) {
+      U32 linear = vm->SegmentCache[CS].Base + 0x000cu;
+      U32 physical = 0;
+      int mapped = dos_page_translate_range(vm, linear, 2u, 0, 1,
+                                            &physical);
+      U16 compare = mapped && physical <= MEM_SIZE - 2u
+          ? (U16)(vm->Memory[physical] |
+                  ((U16)vm->Memory[physical + 1u] << 8)) : 0xffffu;
+      KeLog("[dos-w95-v86-scan] step=%08x eip=%08x op=%02x bp=%04x csbase=%08x cs0c=%04x linear=%08x mapped=%u physical=%08x flags=%08x bytes=%02x %02x %02x %02x\n",
+            vm->Steps, vm->Eip - 1u, op, vm->Registers[BP],
+            vm->SegmentCache[CS].Base, compare, linear, mapped, physical,
+            vm->Eflags, vm->Memory[linear], vm->Memory[linear + 1u],
+            vm->Memory[linear + 2u], vm->Memory[linear + 3u]);
+    }
+  }
+  if (vm->BootDisk && vm->Segments[CS] == 0x28u &&
+      vm->CurrentInstructionIp >= 0xc037cd70u &&
+      vm->CurrentInstructionIp <= 0xc037cdf0u) {
+    static U32 w95_ios_init_trace;
+    if (w95_ios_init_trace++ < 128u) {
+      U32 trace_physical = 0;
+      int trace_mapped = dos_page_translate_range(
+          vm, vm->CurrentInstructionIp, 16u, 0, 1, &trace_physical);
+      U32 sp = pm_stack_pointer(vm);
+      KeLog("[dos-w95-ios-init-trace] #%u at=%08x op=%02x width=%u eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x ss:sp=%04x:%08x bytes=",
+            w95_ios_init_trace, vm->CurrentInstructionIp, op, width,
+            vm->Registers32[AX], vm->Registers32[BX],
+            vm->Registers32[CX], vm->Registers32[DX],
+            vm->Registers32[SI], vm->Registers32[DI],
+            vm->Registers32[BP], vm->Segments[SS], sp);
+      for (unsigned i = 0; i < 16u; i++)
+        KeLog("%02x%s",
+              trace_mapped && trace_physical + i < MEM_SIZE
+                  ? vm->Memory[trace_physical + i] : 0,
+              i == 15u ? "\n" : " ");
+      if (vm->CurrentInstructionIp == 0xc037cdddu) {
+        static U32 w95_lol_dumps;
+        U32 lol_phys = 0xffffffffu, cnt_phys = 0xffffffffu;
+        int lol_mapped = dos_page_translate_range(vm, 0x6022u, 1u, 0, 0,
+                                                  &lol_phys);
+        int cnt_mapped = dos_page_translate_range(vm, 0x6043u, 1u, 0, 0,
+                                                  &cnt_phys);
+        if (w95_lol_dumps++ < 2u) {
+          KeLog("[dos-w95-lol] cr3=%08x cr0=%08x pm=%u cpl=%u ds=%04x dsbase=%08x lolmap=%d lolphys=%08x cntmap=%d cntphys=%08x identity=%02x phys6043=%02x\n",
+                vm->Cr3, vm->Cr0, (unsigned)vm->ProtectedMode, vm->Cpl,
+                vm->Segments[DS], vm->SegmentCache[DS].Base, lol_mapped,
+                lol_phys, cnt_mapped, cnt_phys, vm->Memory[0x6043],
+                cnt_mapped && cnt_phys < MEM_SIZE
+                    ? vm->Memory[cnt_phys] : 0xffu);
+          KeLog("[dos-w95-lol-bytes] phys6022=");
+          for (unsigned i = 0; i < 0x30u; i++)
+            KeLog("%02x%s", vm->Memory[0x6022u + i],
+                  i == 0x2fu ? "\n" : " ");
+          KeLog("[dos-w95-lol-mapped] ");
+          for (unsigned i = 0; i < 0x30u; i++) {
+            U32 p = 0;
+            int ok = dos_page_translate_range(vm, 0x6022u + i, 1u, 0, 0, &p);
+            KeLog("%02x%s", ok && p < MEM_SIZE ? vm->Memory[p] : 0xffu,
+                  i == 0x2fu ? "\n" : " ");
+          }
+          KeLog("[dos-w95-lol-seg] ds:6022=");
+          for (unsigned i = 0; i < 0x30u; i++)
+            KeLog("%02x%s", (unsigned)pm_read(vm, DS, 0x6022u + i, 8u),
+                  i == 0x2fu ? "\n" : " ");
+          static const U32 low_probe[] = {
+              0x0000u, 0x0400u, 0x0500u, 0x1000u, 0x6000u, 0x6022u,
+              0x7000u, 0x7200u, 0x7600u, 0x7c00u, 0xa0000u, 0xb8000u,
+              0xc0000u, 0x100000u};
+          for (unsigned i = 0; i < sizeof(low_probe) / sizeof(low_probe[0]); i++) {
+            U32 p = 0;
+            int ok = dos_page_translate_range(vm, low_probe[i], 8u, 0, 0, &p);
+            KeLog("[dos-w95-lowmap] linear=%08x mapped=%d phys=%08x bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                  low_probe[i], ok, p,
+                  ok && p < MEM_SIZE ? vm->Memory[p] : 0,
+                  ok && p + 1u < MEM_SIZE ? vm->Memory[p + 1u] : 0,
+                  ok && p + 2u < MEM_SIZE ? vm->Memory[p + 2u] : 0,
+                  ok && p + 3u < MEM_SIZE ? vm->Memory[p + 3u] : 0,
+                  ok && p + 4u < MEM_SIZE ? vm->Memory[p + 4u] : 0,
+                  ok && p + 5u < MEM_SIZE ? vm->Memory[p + 5u] : 0,
+                  ok && p + 6u < MEM_SIZE ? vm->Memory[p + 6u] : 0,
+                  ok && p + 7u < MEM_SIZE ? vm->Memory[p + 7u] : 0);
+          }
+          if (cnt_mapped && cnt_phys < MEM_SIZE) {
+            U32 page = cnt_phys & 0xfffff000u;
+            KeLog("[dos-w95-lowmap-page] phys=%08x nonzero=", page);
+            unsigned nonzero = 0;
+            for (unsigned i = 0; i < 0x1000u; i++)
+              if (vm->Memory[page + i]) nonzero++;
+            KeLog("%u first=", nonzero);
+            for (unsigned i = 0; i < 0x40u; i++)
+              KeLog("%02x%s", vm->Memory[page + i],
+                    i == 0x3fu ? "\n" : " ");
+          }
+        }
+      }
+    }
+  }
 
   /* DOS/4G clients use IN/OUT for VGA, PIT, PIC and the 8042. Never execute
    * host port instructions: route every guest access through the virtual PC. */
@@ -2975,7 +4278,15 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
   }
   if (op == 0xfe) {
     PM_MOD m = pm_decode(vm, segment_override, address32);
-    if (m.reg > 1u) { fail("DOSVM: invalid protected FE group\r\n"); return; }
+    if (m.reg > 1u) {
+      /* FE /2-/7 are undefined encodings. Let the guest's #UD handler
+       * inspect the instruction, as a real 386 does, instead of killing the
+       * whole DOS VM. This also keeps stale or aliased code fetches diagnosable
+       * through the guest exception path. */
+      if (!queue_invalid_opcode(vm))
+        fail("DOSVM: unhandled protected invalid opcode\r\n");
+      return;
+    }
     U32 old_cf = vm->Eflags & CF;
     U32 value = pm_alu(vm, m.reg ? 5u : 0u, pm_read_rm(vm, m, 8), 1, 8);
     vm->Eflags = (vm->Eflags & ~CF) | old_cf;
@@ -3078,6 +4389,37 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
                                            : (vm->Registers[AX] & 0x8000u ? 0xffffu : 0u));
     return;
   }
+  if (op == 0xd4 || op == 0xd5) {
+    /* AAM/AAD are ordinary 8086 instructions and remain valid in
+     * protected mode.  DOSBox's normal CPU core decodes the immediate radix
+     * for both opcodes (the default radix is encoded by the guest as 0x0a).
+     */
+    U8 radix = (U8)protected_fetch(vm, 1);
+    U8 al = (U8)pm_register(vm, AX, 8);
+    if (op == 0xd4) {
+      if (!radix) {
+        vm->Eip = vm->CurrentInstructionIp;
+        if (!queue_protected_fault(vm, 0, 0))
+          fail("DOSVM: unable to deliver AAM divide error\r\n");
+        return;
+      }
+      U8 ah = (U8)pm_register(vm, 4, 8);
+      pm_set_register(vm, 4, 8, (U8)(ah / radix));
+      al = (U8)(al % radix);
+      pm_set_register(vm, AX, 8, al);
+    } else {
+      al = (U8)(al + (U16)pm_register(vm, 4, 8) * radix);
+      pm_set_register(vm, AX, 8, al);
+      pm_set_register(vm, 4, 8, 0);
+    }
+    vm->Eflags &= ~(CF | OF | AF | SF | ZF | 4u);
+    vm->Eflags |= 2u;
+    if (!al) vm->Eflags |= ZF;
+    if (al & 0x80u) vm->Eflags |= SF;
+    if (parity(al)) vm->Eflags |= 4u;
+    vm->Flags = (U16)vm->Eflags;
+    return;
+  }
   if (op == 0x9e) { /* SAHF */
     vm->Eflags = (vm->Eflags & ~0xd5u) |
                  (pm_register(vm, 4, 8) & 0xd5u) | 2u;
@@ -3088,21 +4430,90 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
     pm_set_register(vm, 4, 8, vm->Eflags);
     return;
   }
-  /* The DOS4G stub and many 16-bit runtimes issue these legacy x87
-   * control instructions during startup.  DOSVM has no hardware FPU state;
-   * the no-op controls below have no observable effect for this VM. */
+  /* Win95 keeps CR0.EM set while running its VMM and reflects client x87
+   * instructions through #NM. The VMM itself must still be able to use the
+   * software-backed FPU; delivering its CPL0 #NM through the client's LDT
+   * gate is invalid and would fault before the guest handler can run. TS
+   * remains a task-switch trap at every privilege level. */
+  if (vm->BootDisk && op >= 0xd8u && op <= 0xdfu &&
+      ((vm->Cr0 & 8u) || ((vm->Cr0 & 4u) && vm->Cpl != 0u))) {
+    KeLog("[dos-w95-x87-nm] at=%04x:%08x op=%02x cr0=%08x cpl=%u flags=%08x\n",
+          vm->Segments[CS], vm->CurrentInstructionIp, op, vm->Cr0,
+          vm->Cpl, vm->Eflags);
+    if (!queue_protected_fault(vm, 7u, 0u)) fail("DOSVM: unable to deliver x87 #NM\r\n");
+    return;
+  }
   if (op == 0xdb) {
     PM_MOD m = pm_decode(vm, segment_override, address32);
-    if (m.is_reg && m.reg == 4 && m.rm <= 4) return; /* FENI..FSETPM */
+    if (m.is_reg && m.reg == 4 && m.rm <= 4) {
+      if (m.rm == 2) { /* FNCLEX */
+        if (!vm->FpuInitialized) x87_initialize(vm);
+        __asm__ volatile("fnclex" : : : "memory");
+        x87_capture_status(vm);
+      } else if (m.rm == 3) { /* FNINIT */
+        x87_initialize(vm);
+      }
+      return;
+    }
     KeLog("[dos] unsupported x87 DB /%u mod=%u rm=%u at CS=%04x EIP=%08x\n",
           m.reg, m.mod, m.rm, vm->Segments[CS], vm->Eip);
     fail("DOSVM: unsupported x87 instruction\r\n");
     return;
   }
+  if (op == 0xde) {
+    PM_MOD m = pm_decode(vm, segment_override, address32);
+    if (!m.is_reg) {
+      /* DOSBox's x87 ESC path treats DE /0..7 as signed 16-bit integer
+       * arithmetic against ST(0). Windows 95 uses this while probing its
+       * protected-mode FPU support. */
+      if (!vm->FpuInitialized) x87_initialize(vm);
+      x87_apply_control(vm);
+      U16 operand = (U16)pm_read_rm(vm, m, 16u);
+      x87_integer_arithmetic(0xdeu, m.reg, operand, 16u);
+      x87_capture_status(vm);
+      return;
+    }
+    KeLog("[dos] unsupported protected x87 DE register /%u rm=%u at CS=%04x EIP=%08x\n",
+          m.reg, m.rm, vm->Segments[CS], vm->CurrentInstructionIp);
+    fail("DOSVM: unsupported protected x87 DE register instruction\r\n");
+    return;
+  }
   if (op == 0xdd) {
     PM_MOD m = pm_decode(vm, segment_override, address32);
     if (!m.is_reg && m.reg == 7) { /* FNSTSW m16 */
-      pm_write_rm(vm, m, 16, 0);
+      pm_write_rm(vm, m, 16, vm->FpuStatus);
+      return;
+    }
+    if (!m.is_reg && (m.reg == 4 || m.reg == 6)) { /* FRSTOR / FNSAVE */
+      U8 state[108], guest_state[94];
+      U32 physical[108];
+      U32 size = operand32 ? sizeof(state) : sizeof(guest_state);
+      int save = m.reg == 6;
+      U8 *guest = operand32 ? state : guest_state;
+      for (U32 i = 0; i < size; i++) {
+        if (m.offset > 0xffffffffu - i ||
+            !protected_linear(vm, m.segment, m.offset + i, 1u, save, 0, &physical[i])) {
+          if (!queue_protected_fault(vm, m.segment == SS ? 12u : 13u, 0u))
+            fail("DOSVM: x87 state operand is outside its segment\r\n");
+          return;
+        }
+      }
+      if (!vm->FpuInitialized) x87_initialize(vm);
+      if (save) {
+        __asm__ volatile("fnsave %0" : "=m"(state) : : "memory");
+        state[0] = (U8)vm->FpuControl;
+        state[1] = (U8)(vm->FpuControl >> 8);
+        if (!operand32) x87_state108_to_guest94(state, guest_state);
+        for (U32 i = 0; i < size; i++) vm->Memory[physical[i]] = guest[i];
+        vm->FpuControl = 0x037fu;
+      } else {
+        for (U32 i = 0; i < size; i++) guest[i] = vm->Memory[physical[i]];
+        if (!operand32) x87_state16_to_host108(guest_state, state);
+        vm->FpuControl = word(state);
+        state[0] |= 0x3fu;
+        __asm__ volatile("frstor %0" : : "m"(state) : "memory");
+      }
+      x87_capture_status(vm);
       return;
     }
     KeLog("[dos] unsupported x87 DD /%u mod=%u rm=%u at CS=%04x EIP=%08x\n",
@@ -3221,9 +4632,12 @@ unsupported_pm_d9:
     return;
   }
   if (op == 0x9c) {
-    /* PUSHF is permitted in VM86 regardless of IOPL. Only POPF is
-     * privilege-checked; DOSBox's normal core follows this distinction. */
-    pm_push(vm, vm->Eflags | 2u, width);
+    if ((vm->Eflags & 0x00020000u) && ((vm->Eflags >> 12) & 3u) < 3u) {
+      if (!queue_protected_fault(vm, 13, 0))
+        fail("DOSVM: virtual-8086 PUSHF privilege fault\r\n");
+      return;
+    }
+    pm_push(vm, (vm->Eflags & 0x00fcffffu) | 2u, width);
     return;
   }
   if (op == 0x9d) {
@@ -3234,8 +4648,14 @@ unsupported_pm_d9:
       return;
     }
     U32 value = pm_pop(vm, width);
-    vm->Eflags = width == 16 ? ((vm->Eflags & 0xffff0000u) | (value & 0xffffu))
-                            : value;
+    if (vm->Eflags & 0x00020000u) {
+      /* DOSBox preserves IOPL and VM when POPF executes inside V86. */
+      U32 mask = width == 16 ? 0x00004fd5u : 0x00244fd5u;
+      vm->Eflags = (vm->Eflags & ~mask) | (value & mask);
+    } else {
+      vm->Eflags = width == 16 ? ((vm->Eflags & 0xffff0000u) | (value & 0xffffu))
+                              : value;
+    }
     vm->Eflags |= 2u;
     vm->Flags = (U16)vm->Eflags;
     return;
@@ -3351,6 +4771,48 @@ unsupported_pm_d9:
                                   1u, 1, 0,
                                   &destination_physical))
               break;
+            /* The bulk MOVS path writes guest physical memory directly for
+             * speed. Preserve pageable guest pages before a REP clears a
+             * present PTE to the VMM's 0x4000 swap marker, just as the
+             * scalar dos_guest_store path does. */
+            if (vm->BootDisk &&
+                ((!backwards && !(destination_physical & 3u)) ||
+                 (backwards && offset >= 3u &&
+                  (destination_physical & 3u) == 3u)) &&
+                dos_is_active_page_table(vm, destination_physical)) {
+              U32 low_offset = backwards ? offset - 3u : offset;
+              U32 new_pte = 0;
+              int contiguous = 1;
+              for (U32 byte = 0; byte < 4u; ++byte) {
+                U32 src_p, dst_p;
+                if (!protected_linear(vm, bulk_source_segment,
+                                      source_start + low_offset + byte, 1u,
+                                      0, 0, &src_p) ||
+                    !protected_linear(vm, ES,
+                                      destination_start + low_offset + byte,
+                                      1u, 1, 0, &dst_p) ||
+                    dst_p != (destination_physical & ~3u) + byte) {
+                  contiguous = 0;
+                  break;
+                }
+                new_pte |= (U32)vm->Memory[src_p] << (byte * 8u);
+              }
+              U32 pte_physical = destination_physical & ~3u;
+              if (contiguous && new_pte == 0x4000u &&
+                  pte_physical <= MEM_SIZE - 4u)
+                dos_page_backing_save(vm, pte_physical,
+                    dos_guest_load(vm->Memory + pte_physical, 4u));
+            }
+            if (vm->BootDisk && destination_physical >= 0x29bdc0u &&
+                destination_physical < 0x29bdd0u) {
+              static U32 page_table_bulk_writes;
+              if (page_table_bulk_writes++ < 256u)
+                KeLog("[dos-w95-target-pte-bulk-write] step=%08x at=%04x:%08x op=%02x source=%08x destination=%08x old=%02x new=%02x cr3=%08x\n",
+                      vm->Steps, vm->Segments[CS], vm->CurrentInstructionIp,
+                      op, source_physical, destination_physical,
+                      vm->Memory[destination_physical],
+                      vm->Memory[source_physical], vm->Cr3);
+            }
             vm->Memory[destination_physical] = vm->Memory[source_physical];
           }
         } else {
@@ -3443,7 +4905,12 @@ unsupported_pm_d9:
     else if (op == 0x86 || op == 0x87) {
       pm_write_rm(vm, m, w, b); pm_set_register(vm, m.reg, w, a);
     } else if (op == 0xc6 || op == 0xc7) {
-      if (m.reg) fail("DOSVM: invalid protected MOV group\r\n");
+      if (m.reg) {
+        /* C6/C7 only define /0. Reserved encodings raise #UD; let VMM32
+         * inspect/emulate the fault instead of terminating the DOS VM. */
+        if (!queue_invalid_opcode(vm))
+          fail("DOSVM: unhandled invalid protected MOV group\r\n");
+      }
       else pm_write_rm(vm, m, w, protected_fetch(vm, w / 8));
     } else if (op >= 0x80 && op <= 0x83) {
       U32 immediate = op == 0x83 ? (U32)(INT32)(INT8)protected_fetch(vm, 1)
@@ -3503,7 +4970,16 @@ unsupported_pm_d9:
   if (op == 0x8f) {
     PM_MOD m = pm_decode(vm, segment_override, address32);
     if (m.reg) fail("DOSVM: invalid protected POP operand\r\n");
-    else pm_write_rm(vm, m, width, pm_pop(vm, width));
+    else {
+      U32 value = pm_pop(vm, width);
+      /* Intel POP r/m computes an ESP-based destination after incrementing
+       * ESP. This matters for POP [ESP+disp], used by the Win95 VMM while
+       * constructing a far-return frame; other effective addresses retain
+       * their pre-increment value. */
+      if (!vm->PendingException && m.uses_sp)
+        m.offset += width / 8u;
+      if (!vm->PendingException) pm_write_rm(vm, m, width, value);
+    }
     return;
   }
   if (op == 0xc4 || op == 0xc5) {
@@ -3587,6 +5063,35 @@ unsupported_pm_d9:
     return;
   }
   if (op == 0xcb || op == 0xca) {
+    if (vm->BootDisk && vm->Segments[CS] == 0x0117u &&
+        vm->CurrentInstructionIp >= 0x00006500u &&
+        vm->CurrentInstructionIp <= 0x00006540u) {
+      U32 sp = pm_stack_pointer(vm);
+      U32 target_word = pm_read(vm, SS, sp, width);
+      U16 selector_word = (U16)pm_read(vm, SS, sp + width / 8u, width);
+      U32 new_sp_word = pm_read(vm, SS, sp + width / 4u, width);
+      U16 new_ss_word = (U16)pm_read(vm, SS, sp + width * 3u / 8u, width);
+      DOS_DESCRIPTOR descriptor = {0};
+      int descriptor_valid = read_descriptor(selector_word, &descriptor);
+      U32 descriptor_table_base = (selector_word & 4u)
+          ? vm->LdtCache.Base : vm->Gdtr.Base;
+      U32 descriptor_linear = descriptor_table_base + (selector_word & 0xfff8u);
+      U32 descriptor_physical = 0;
+      int descriptor_mapped = dos_page_translate_range(vm, descriptor_linear,
+          8u, 0, 0, &descriptor_physical);
+      KeLog("[dos-w95-farret-debug] at=%04x:%08x op=%02x width=%u cpl=%u ss:sp=%04x:%08x cs=%04x target=%08x selector=%04x new-ss:sp=%04x:%08x desc-valid=%u base=%08x limit=%08x access=%02x ldtr=%04x ldt=%08x:%04x gdt=%08x:%04x desc-linear=%08x mapped=%u physical=%08x raw=%08x:%08x\n",
+          vm->Segments[CS], vm->CurrentInstructionIp, op, width, vm->Cpl,
+          vm->Segments[SS], sp, vm->Segments[CS], target_word, selector_word,
+          new_ss_word, new_sp_word, descriptor_valid, descriptor.Base,
+          descriptor.Limit, descriptor.Access, vm->Ldtr,
+          vm->LdtCache.Base, vm->LdtCache.Limit,
+          vm->Gdtr.Base, vm->Gdtr.Limit, descriptor_linear, descriptor_mapped,
+          descriptor_physical,
+          descriptor_mapped && descriptor_physical <= MEM_SIZE - 4u
+              ? dos_guest_load(vm->Memory + descriptor_physical, 4u) : 0u,
+          descriptor_mapped && descriptor_physical <= MEM_SIZE - 8u
+              ? dos_guest_load(vm->Memory + descriptor_physical + 4u, 4u) : 0u);
+    }
     U32 target = pm_pop(vm, width);
     U16 selector = (U16)pm_pop(vm, width);
     U16 discard = op == 0xca ? (U16)protected_fetch(vm, 2) : 0;
@@ -3628,7 +5133,8 @@ unsupported_pm_d9:
       }
       pm_set_v86_segment(vm, CS, selector);
       vm->Eip = target;
-      U32 mask = width == 16 ? 0xffffu : 0x003f7fd7u;
+      /* IRET within V86 restores the client's flags but cannot change IOPL. */
+      const U32 mask = 0x00004fd5u;
       vm->Eflags = ((vm->Eflags & ~mask) | (new_flags & mask) | 0x00020002u);
       vm->Flags = (U16)vm->Eflags;
       return;
@@ -3661,6 +5167,7 @@ unsupported_pm_d9:
           fail("DOSVM: invalid virtual-8086 IRET frame\r\n");
         return;
       }
+      U32 iret_frame_sp = pm_stack_pointer(vm);
       U32 new_sp = pm_pop(vm, 32);
       U16 new_ss = (U16)pm_pop(vm, 32);
       U16 new_es = (U16)pm_pop(vm, 32);
@@ -3682,10 +5189,24 @@ unsupported_pm_d9:
       vm->Flags = (U16)vm->Eflags;
       if (vm->BootDisk) {
         static U32 v86_iret_logs;
-        if (v86_iret_logs++ < 32u)
-          KeLog("[dos-v86-iret] from=%04x:%08x to=%04x:%08x flags=%08x ss:sp=%04x:%08x\n",
-                vm->Segments[CS], vm->CurrentInstructionIp, selector, target,
-                vm->Eflags, new_ss, new_sp);
+        if (v86_iret_logs++ < 32u) {
+          U32 linear = ((U32)selector << 4) + target, physical = 0;
+          U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((linear >> 22) * 4u);
+          U32 pde = pde_at <= MEM_SIZE - 4u ? dos_guest_load(vm->Memory + pde_at, 4u) : 0u;
+          U32 pte_at = (pde & 0xfffff000u) + (((linear >> 12) & 0x3ffu) * 4u);
+          U32 pte = pte_at <= MEM_SIZE - 4u ? dos_guest_load(vm->Memory + pte_at, 4u) : 0u;
+          int mapped = dos_page_translate_range(vm, linear, 16u, 0, 1, &physical);
+          KeLog("[dos-v86-iret] from=%04x:%08x frame=%04x:%08x target=%04x:%08x flags=%08x return-ss:sp=%04x:%08x es=%04x ds=%04x fs=%04x gs=%04x\n",
+                vm->Segments[CS], vm->CurrentInstructionIp,
+                vm->Segments[SS], iret_frame_sp,
+                selector, target, new_flags, new_ss, new_sp,
+                new_es, new_ds, new_fs, new_gs);
+          KeLog("[dos-v86-iret-target] linear=%08x cr3=%08x pde=%08x pte=%08x mapped=%u physical=%08x bytes=",
+                linear, vm->Cr3, pde, pte, mapped, physical);
+          for (unsigned i = 0; i < 16u; i++)
+            KeLog("%02x%s", mapped && physical + i < MEM_SIZE ? vm->Memory[physical + i] : 0,
+                  i == 15u ? "\n" : " ");
+        }
       }
       return;
     }
@@ -3832,6 +5353,12 @@ unsupported_pm_d9:
   }
   if (op == 0x0f) {
     U8 second = (U8)protected_fetch(vm, 1);
+    if (second == 0x06u) { /* CLTS */
+      if (vm->Cpl) {
+        if (!queue_protected_fault(vm, 13u, 0u)) fail("DOSVM: CLTS privilege fault\r\n");
+      } else vm->Cr0 &= ~0x08u;
+      return;
+    }
     if (second >= 0xc8u && second <= 0xcfu) { /* BSWAP r32 */
       unsigned reg = second & 7u;
       U32 value = pm_register(vm, reg, 32u);
@@ -3923,8 +5450,13 @@ unsupported_pm_d9:
       if (condition_flags(vm->Eflags, second & 15)) pm_set_near_ip(vm, vm->Eip + displacement, width);
       return;
     }
-    if (second == 0x31) { /* RDTSC: deterministic virtual instruction counter */
-      U64 counter = (U64)vm->Steps * 1000ULL + vm->Eip;
+    if (second == 0x31) {
+      if ((vm->Cr4 & 4u) && vm->Cpl) {
+        if (!queue_protected_fault(vm, 13u, 0u))
+          fail("DOSVM: RDTSC privilege fault\r\n");
+        return;
+      }
+      U64 counter = dos_read_tsc(vm);
       pm_set_register(vm, AX, 32, (U32)counter);
       pm_set_register(vm, DX, 32, (U32)(counter >> 32));
       return;
@@ -4186,22 +5718,13 @@ unsupported_pm_d9:
           fail("DOSVM: invalid debug-register operation\r\n");
         return;
       }
-      if (dr == 4u || dr == 5u) {
-        if (vm->Cr4 & 8u) {
-          if (!queue_invalid_opcode(vm))
-            fail("DOSVM: reserved debug register\r\n");
-          return;
-        }
-        dr += 2u;
+      U32 value = second == 0x21 ? 0u : vm->Registers32[reg];
+      if (!dos_debug_register(vm, dr, second == 0x23, &value)) {
+        if (!queue_invalid_opcode(vm))
+          fail("DOSVM: reserved debug register\r\n");
+        return;
       }
-      if (dr == 6u && second == 0x23)
-        vm->DebugRegisters[6] = vm->Registers32[reg] | 0xffff0ff0u;
-      else if (dr == 7u && second == 0x23)
-        vm->DebugRegisters[7] = vm->Registers32[reg] & 0xffff23ffu;
-      else if (second == 0x21)
-        pm_set_register(vm, reg, 32, vm->DebugRegisters[dr]);
-      else
-        vm->DebugRegisters[dr] = vm->Registers32[reg];
+      if (second == 0x21) pm_set_register(vm, reg, 32, value);
       return;
     }
     if (second == 0x24 || second == 0x26) {
@@ -4257,6 +5780,28 @@ unsupported_pm_d9:
     }
     if (op != 0xce || (vm->Eflags & OF))
       protected_interrupt(vector, 1, width);
+    return;
+  }
+  if (op == 0xf4) {
+    /* HLT is privileged even when a V86 task has IOPL=3.  It must trap
+     * through #GP so the VMM can virtualize it; treating it as an unknown
+     * opcode terminates the whole DOS VM instead of letting the guest
+     * monitor handle the instruction. */
+    if (vm->Cpl != 0u || (vm->Eflags & 0x00020000u)) {
+      if (!queue_protected_fault(vm, 13u, 0u))
+        fail("DOSVM: unable to deliver HLT privilege fault\r\n");
+      return;
+    }
+    if (vm->BootDisk) vm->Halted = TRUE;
+    else if (vm->Eflags & 0x200u) KeYield();
+    return;
+  }
+  if (op == 0x27u || op == 0x2fu || op == 0x37u || op == 0x3fu) {
+    U16 adjusted_flags = (U16)vm->Eflags;
+    U16 adjusted_ax = decimal_adjust(op, (U16)vm->Registers32[AX],
+                                    &adjusted_flags);
+    pm_set_register(vm, AX, 16u, adjusted_ax);
+    vm->Eflags = (vm->Eflags & 0xffff0000u) | adjusted_flags | 2u;
     return;
   }
   U32 code_base = vm->SegmentCache[CS].Base;
@@ -4939,6 +6484,20 @@ static int x87_real(DOS_VM *vm, U8 opcode, int override, int address32,
         /* DE D9 (ModR/M /3,rm=1) is the special FCOMPP encoding.
          * DE C9 is FMULP ST(1),ST(0), handled by /1 below. */
         if (m.reg == 3 && m.rm == 1) __asm__ volatile("fcompp" : : : "memory");
+        else if (m.reg == 3) {
+          /* DE /3 compares ST(0) with ST(i), then pops once.  rm=1 is the
+           * overlapping FCOMPP encoding handled above; the other stack
+           * registers are ordinary FCOMP instructions. */
+          switch (m.rm) {
+          case 0: __asm__ volatile("fcomp %%st(0)" : : : "memory"); break;
+          case 2: __asm__ volatile("fcomp %%st(2)" : : : "memory"); break;
+          case 3: __asm__ volatile("fcomp %%st(3)" : : : "memory"); break;
+          case 4: __asm__ volatile("fcomp %%st(4)" : : : "memory"); break;
+          case 5: __asm__ volatile("fcomp %%st(5)" : : : "memory"); break;
+          case 6: __asm__ volatile("fcomp %%st(6)" : : : "memory"); break;
+          case 7: __asm__ volatile("fcomp %%st(7)" : : : "memory"); break;
+          }
+        }
         else {
           switch (m.reg) {
           case 0: switch (m.rm) {
@@ -5183,7 +6742,7 @@ static int x87_real(DOS_VM *vm, U8 opcode, int override, int address32,
       default:
         /* Reserved register forms raise #UD. DOSX probes these encodings
          * while selecting an x87-compatible execution path. */
-        if (rw(0, 24u) || rw(0, 26u)) {
+        if (dos_has_guest_interrupt_handler(6u)) {
           ip = instruction_ip;
           dos_int(6);
           return vm->Running;
@@ -5723,6 +7282,13 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
   }
   if (!vm || !vm->Running) return;
   if (vm->MouseCallbackActive && DosMouseCallbackReturn(vm)) return;
+  if (vm->Halted) {
+    /* A halted CPU resumes at its saved EIP after an interrupt, rather
+     * than executing the next instruction on every host scheduler yield. */
+    if (dos_dispatch_hardware(vm)) vm->Halted = FALSE;
+    else KeYield();
+    return;
+  }
   if (dos_hardware_poll_due(vm) && dos_dispatch_hardware(vm)) return;
   if ((vm->Steps & 0x3fffu) == 0) {
     DosXPoll(vm);
@@ -5733,6 +7299,11 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     }
   }
   if (vm->ProtectedMode) {
+    /* DOSBox-X's PageFaultCore stops recursive execution as soon as the
+     * faulting CS:EIP is reached again and its saved paging entry is present.
+     * Restore the caller's MPL before retrying that instruction so it sees
+     * the same privilege level as the original access. */
+    dos_page_fault_resume_mpl(vm);
     U16 saved_regs[8], saved_segments[6];
     U32 saved_regs32[8]; DOS_DESCRIPTOR saved_cache[6];
     __builtin_memcpy(saved_regs, vm->Registers, sizeof(saved_regs));
@@ -5740,6 +7311,9 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     __builtin_memcpy(saved_segments, vm->Segments, sizeof(saved_segments));
     __builtin_memcpy(saved_cache, vm->SegmentCache, sizeof(saved_cache));
     U32 saved_ip = vm->Eip, saved_flags = vm->Eflags;
+    U32 previous_ip = vm->CurrentInstructionIp;
+    U32 previous_cs_base = vm->SegmentCache[CS].Base;
+    U16 previous_cs = vm->Segments[CS];
     U8 saved_cpl = vm->Cpl;
     step_protected(vm);
     if (vm->PendingException) {
@@ -5748,6 +7322,47 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
           vm->CurrentOpcode != 0xa8u && vm->CurrentOpcode != 0xa9u;
       U8 vector = vm->PendingException - 1u;
       U16 error = vm->PendingExceptionError;
+      if (vm->BootDisk && vector == 14u && vm->PageFaultDepth) {
+        static U32 recursive_fault_logs;
+        if (recursive_fault_logs++ < 32u) {
+          U32 linear = vm->Cr2;
+          U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((linear >> 22) * 4u);
+          U32 pde = pde_at <= MEM_SIZE - 4u
+              ? dos_guest_load(vm->Memory + pde_at, 4u) : 0u;
+          U32 pte_at = (pde & 1u)
+              ? (pde & 0xfffff000u) + (((linear >> 12) & 0x3ffu) * 4u)
+              : 0xffffffffu;
+          U32 pte = pte_at <= MEM_SIZE - 4u
+              ? dos_guest_load(vm->Memory + pte_at, 4u) : 0u;
+          KeLog("[dos-w95-recursive-pf] depth=%u mpl=%u current=%04x:%08x linear=%08x error=%04x pte=%08x\n",
+                vm->PageFaultDepth, vm->Mpl, saved_segments[CS], saved_ip,
+                linear, error, pte);
+        }
+      }
+      if (vm->BootDisk && vector == 14u &&
+          (saved_ip == 0xc0373d62u || vm->Cr2 == 0xc0373d62u)) {
+        U8 bytes[16] = {0};
+        U32 saved_cr2 = vm->Cr2;
+        U8 saved_exception = vm->PendingException;
+        U16 saved_error = vm->PendingExceptionError;
+        U32 physical = 0;
+        if (dos_page_translate_range(vm, previous_cs_base + previous_ip,
+                                     sizeof(bytes), 0, 1, &physical) &&
+            physical <= MEM_SIZE - sizeof(bytes))
+          memcpy(bytes, vm->Memory + physical, sizeof(bytes));
+        vm->Cr2 = saved_cr2;
+        vm->PendingException = saved_exception;
+        vm->PendingExceptionError = saved_error;
+        KeLog("[dos-w95-pf-origin] depth=%u mpl=%u error=%04x previous=%04x:%08x linear=%08x fault=%04x:%08x eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x esp=%08x bytes=",
+              vm->PageFaultDepth, vm->Mpl, error,
+              previous_cs, previous_ip, previous_cs_base + previous_ip,
+              vm->Segments[CS], saved_ip, vm->Registers32[AX],
+              vm->Registers32[BX], vm->Registers32[CX], vm->Registers32[DX],
+              vm->Registers32[SI], vm->Registers32[DI], vm->Registers32[BP],
+              vm->Registers32[SP]);
+        for (U32 i = 0; i < sizeof(bytes); ++i)
+          KeLog("%02x%s", bytes[i], i + 1u == sizeof(bytes) ? "\n" : " ");
+      }
       U16 progress_regs[8];
       U32 progress_regs32[8], progress_flags = vm->Eflags;
       if (repeated_string) {
@@ -5762,8 +7377,10 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
        * while servicing the previous fault, so retaining any cached
        * translation here can make the retried instruction fault forever or
        * access the old frame. */
-      if (vector == 14u)
+      if (vector == 14u) {
+        w95_ring_armed = 1;
         memset(vm->PageCache, 0, sizeof(vm->PageCache));
+      }
       __builtin_memcpy(vm->Registers, saved_regs, sizeof(saved_regs));
       __builtin_memcpy(vm->Registers32, saved_regs32, sizeof(saved_regs32));
       __builtin_memcpy(vm->Segments, saved_segments, sizeof(saved_segments));
@@ -5785,14 +7402,25 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
           vm->Flags = (U16)progress_flags;
         }
       }
-      KeLog("[dos] guest exception %u error=%04x cr2=%08x cr3=%08x at %04x:%08x cpl=%u flags=%08x\n",
-            vector, error, vm->Cr2, vm->Cr3, seg[CS], saved_ip,
-            saved_cpl, saved_flags);
+      static U32 v86_fault_logs;
+      int log_fault = !(saved_flags & 0x00020000u) || v86_fault_logs < 2048u;
+      if (log_fault) {
+        if (saved_flags & 0x00020000u) v86_fault_logs++;
+        KeLog("[dos] guest exception %u error=%04x cr2=%08x cr3=%08x at %04x:%08x cpl=%u flags=%08x\n",
+              vector, error, vm->Cr2, vm->Cr3, seg[CS], saved_ip,
+              saved_cpl, saved_flags);
+      }
       if (vector == 14u) {
-        dos_trace_page_fault = 1u;
+        /* Keep one instruction trace for the Win95 VMM code-page fault that
+         * previously reached the protection-error path. Earlier boot faults
+         * otherwise consume the bounded diagnostic window. */
+        dos_trace_page_fault =
+            (vm->BootDisk && vector == 14u &&
+             saved_ip == 0xc0373d62u && vm->Cr2 == 0xc0373d62u) ||
+            dos_page_fault_trace_count++ < 16u;
         dos_page_fault_trace_steps = 0;
       }
-      if (vm->BootDisk && vector == 6u && (saved_flags & 0x00020000u)) {
+      if (vm->BootDisk && log_fault && vector == 6u && (saved_flags & 0x00020000u)) {
         U32 linear = ((U32)saved_segments[CS] << 4) + (saved_ip & 0xffffu);
         U32 physical = 0;
         int mapped = dos_page_translate_range(vm, linear, 16u, 0, 1, &physical);
@@ -5803,7 +7431,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
           KeLog("%02x%s", mapped && physical + i < MEM_SIZE ? vm->Memory[physical + i] : 0,
                 i == 15u ? "\n" : " ");
       }
-      if (vm->BootDisk && vector == 13u && (saved_flags & 0x00020000u)) {
+      if (vm->BootDisk && log_fault && vector == 13u && (saved_flags & 0x00020000u)) {
         U32 linear = ((U32)saved_segments[CS] << 4) + (saved_ip & 0xffffu);
         KeLog("[dos-v86-gp-context] cs:ip=%04x:%04x ss:sp=%04x:%04x ax=%04x bx=%04x cx=%04x dx=%04x si=%04x di=%04x bp=%04x bytes=",
               saved_segments[CS], (U16)saved_ip, saved_segments[SS], saved_regs[SP],
@@ -5837,6 +7465,34 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       unsigned frame_width = access & 8u ? 32u : 16u;
       int has_error = vector == 8 || (vector >= 10 && vector <= 14) || vector == 17;
       U32 exception_stack_before = pm_stack_pointer(vm);
+      /* Fault return frames suppress an instruction breakpoint on retry. */
+      if (vector == 0u || vector == 5u || vector == 6u || vector == 7u ||
+          vector == 10u || vector == 11u || vector == 12u || vector == 13u ||
+          vector == 14u || vector == 16u || vector == 17u || vector == 19u)
+        vm->Eflags |= 0x10000u;
+      if (vector == 14u && vm->PageFaultDepth <
+                               sizeof(vm->PageFaultStack) /
+                                   sizeof(vm->PageFaultStack[0])) {
+        U32 pf_slot = vm->PageFaultDepth++;
+        if (vm->BootDisk && pf_slot < 4u) {
+          KeLog("[dos-w95-pf-push] slot=%u previous-mpl=%u current-mpl=%u cs=%04x eip=%08x linear=%08x\n",
+                pf_slot, vm->Mpl, vm->Mpl,
+                saved_segments[CS], saved_ip, vm->Cr2);
+        }
+        vm->PageFaultStack[pf_slot].PreviousMpl = vm->Mpl;
+        vm->PageFaultStack[pf_slot].Cs = saved_segments[CS];
+        vm->PageFaultStack[pf_slot].Eip = saved_ip;
+        vm->PageFaultStack[pf_slot].Linear = vm->Cr2;
+        U32 pde_at = (vm->Cr3 & 0xfffff000u) + ((vm->Cr2 >> 22) * 4u);
+        U32 pde = pde_at <= MEM_SIZE - 4u
+            ? dos_guest_load(vm->Memory + pde_at, 4u) : 0u;
+        U32 page_entry = pde_at;
+        if ((pde & 1u) && !((vm->Cr4 & 0x10u) && (pde & 0x80u)))
+          page_entry = (pde & 0xfffff000u) +
+                       (((vm->Cr2 >> 12) & 0x3ffu) * 4u);
+        vm->PageFaultStack[pf_slot].PageEntryAddress = page_entry;
+        vm->Mpl = 3u;
+      }
       if (!protected_interrupt(vector, 0, frame_width) ||
           (has_error && !pm_push(vm, error, frame_width))) {
         vm->PendingException = 0; fail("DOSVM: exception delivery failed\r\n");
@@ -5883,7 +7539,8 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     if (running && seg[CS] == bridge_cs && ip == bridge_ip) {
       U16 return_ip = pop(), return_cs = pop(), return_flags = pop();
       ip = return_ip; seg[CS] = return_cs;
-      flags = (flags & 0x0cd5u) | (return_flags & ~0x0cd5u) | 2u;
+      U16 result_mask = vector == 0x13u ? 0x0ed5u : 0x0cd5u;
+      flags = (flags & result_mask) | (return_flags & ~result_mask) | 2u;
       vm->Eflags = (vm->Eflags & 0xffff0000u) | flags;
     }
     return;
@@ -5897,6 +7554,33 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     return;
   }
   U16 instruction_cs = seg[CS], instruction_ip = ip;
+  if (vm->BootDisk && instruction_cs == 0x13feu &&
+      (instruction_ip == 0x01b4u || instruction_ip == 0x01b7u ||
+       (instruction_ip >= 0x0344u && instruction_ip <= 0x0372u))) {
+    static U32 w95_exec_helper_logs;
+    if (w95_exec_helper_logs++ < 64u)
+      KeLog("[dos-w95-loader-helper] step=%08x pm=%u eip=%08x at=%04x:%04x AX=%04x BX=%04x CX=%04x DX=%04x SI=%04x DI=%04x DS:ES=%04x:%04x SS:SP=%04x:%04x flags=%04x bytes=%02x %02x %02x %02x\n",
+            vm->Steps, vm->ProtectedMode, vm->Eip, instruction_cs, instruction_ip, r[AX], r[BX], r[CX],
+            r[DX], r[SI], r[DI], seg[DS], seg[ES], seg[SS], r[SP], flags,
+            rb(instruction_cs, instruction_ip),
+            rb(instruction_cs, (U16)(instruction_ip + 1u)),
+            rb(instruction_cs, (U16)(instruction_ip + 2u)),
+            rb(instruction_cs, (U16)(instruction_ip + 3u)));
+  }
+  if (vm->BootDisk && instruction_cs == 0x13feu &&
+      instruction_ip == 0x033cu) {
+    static BOOLEAN w95_checksum_entry_logged;
+    if (!w95_checksum_entry_logged) {
+      w95_checksum_entry_logged = TRUE;
+      U32 base = (U32)instruction_cs << 4;
+      KeLog("[dos-w95-check-entry] AX=%04x BX=%04x CX=%04x DX=%04x SI=%04x DI=%04x DS:ES=%04x:%04x SS:SP=%04x:%04x flags=%04x bytes=",
+            r[AX], r[BX], r[CX], r[DX], r[SI], r[DI], seg[DS], seg[ES],
+            seg[SS], r[SP], flags);
+      for (U32 i = 0; i < 96u; ++i)
+        KeLog("%02x%s", vm->Memory[base + 0x033cu + i],
+              i == 95u ? "\n" : " ");
+    }
+  }
   vm->CurrentInstructionIp = instruction_ip;
   U8 op = fetch8();
   for (unsigned i = 0; i < 8; i++) {
@@ -6225,7 +7909,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
   case 0x62: { /* BOUND r16/r32, m16&16/m32&32 */
     MOD m = decode(override, address32);
     if (m.mod == 3) {
-      if (rw(0, 24u) || rw(0, 26u)) dos_int(6);
+      if (dos_has_guest_interrupt_handler(6u)) dos_int(6);
       return;
     }
     if (operand32) {
@@ -6270,6 +7954,181 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
   }
   case 0x0f: {
     U8 extension = fetch8();
+    if (extension == 0x06u) { /* CLTS */
+      vm->Cr0 &= ~0x08u;
+      return;
+    }
+    if (extension >= 0x19u && extension <= 0x1fu) {
+      /* DOSBox treats 0F 19-1F as Pentium hinting NOPs. They still carry a
+       * ModRM byte (and possibly an address displacement), which must be
+       * consumed or execution resumes in the middle of the instruction. */
+      (void)decode(override, address32);
+      return;
+    }
+    if (extension == 0x14u || extension == 0x15u) {
+      /* UNPCKLPS/HPS and their 66-prefixed UNPCKLPD/HPD forms. */
+      MOD m = decode(override, address32);
+      U32 source[4], destination[4], result[4];
+      if (m.mod == 3u) {
+        memcpy(source, vm->XmmRegisters[m.rm], sizeof(source));
+      } else {
+        for (unsigned i = 0; i < 4u; i++)
+          source[i] = read32(m.segment, m.off + i * 4u);
+      }
+      memcpy(destination, vm->XmmRegisters[m.reg], sizeof(destination));
+      if (operand32) {
+        unsigned low = extension == 0x14u ? 0u : 2u;
+        result[0] = destination[low];
+        result[1] = source[low];
+        result[2] = destination[low + 1u];
+        result[3] = source[low + 1u];
+      } else if (extension == 0x14u) {
+        result[0] = destination[0]; result[1] = source[0];
+        result[2] = destination[1]; result[3] = source[1];
+      } else {
+        result[0] = destination[2]; result[1] = source[2];
+        result[2] = destination[3]; result[3] = source[3];
+      }
+      memcpy(vm->XmmRegisters[m.reg], result, sizeof(result));
+      return;
+    }
+    if (extension == 0x12u || extension == 0x13u ||
+        extension == 0x16u || extension == 0x17u) {
+      /* MOVLPS/MOVHPS and the register-only MOVHLPS/MOVLHPS aliases.
+       * The memory forms transfer exactly 64 bits; the register forms
+       * preserve the other half of the destination XMM register. */
+      MOD m = decode(override, address32);
+      if ((extension == 0x13u || extension == 0x17u) && m.mod == 3u) {
+        if (dos_has_guest_interrupt_handler(6u)) {
+          ip = instruction_ip;
+          dos_int(6);
+        } else fail("DOS: invalid MOVLPS/MOVHPS register destination\r\n");
+        return;
+      }
+      if (m.mod == 3u) {
+        if (extension == 0x12u) { /* MOVHLPS xmm, xmm/m64 */
+          vm->XmmRegisters[m.reg][0] = vm->XmmRegisters[m.rm][2];
+          vm->XmmRegisters[m.reg][1] = vm->XmmRegisters[m.rm][3];
+        } else { /* MOVLHPS xmm, xmm/m64 */
+          vm->XmmRegisters[m.reg][2] = vm->XmmRegisters[m.rm][0];
+          vm->XmmRegisters[m.reg][3] = vm->XmmRegisters[m.rm][1];
+        }
+      } else if (extension == 0x12u || extension == 0x16u) {
+        unsigned half = extension == 0x12u ? 0u : 2u;
+        vm->XmmRegisters[m.reg][half] = read32(m.segment, m.off);
+        vm->XmmRegisters[m.reg][half + 1u] = read32(m.segment, m.off + 4u);
+      } else {
+        unsigned half = extension == 0x13u ? 0u : 2u;
+        write32(m.segment, m.off, vm->XmmRegisters[m.reg][half]);
+        write32(m.segment, m.off + 4u, vm->XmmRegisters[m.reg][half + 1u]);
+      }
+      return;
+    }
+    if (extension == 0x10u || extension == 0x11u ||
+        extension == 0x28u || extension == 0x29u) {
+      /* DOSBox's 0F 28/29 handlers implement MOVAPS and its 66-prefixed
+       * MOVAPD alias; 0F 10/11 are the unaligned MOVUPS/MOVUPD forms,
+       * with MOVSS/MOVSD selected by F3/F2. */
+      MOD m = decode(override, address32);
+      U32 lanes[4];
+      unsigned width = (rep == 0xf3 ? 1u : rep == 0xf2 ? 2u : 4u);
+      int load = extension == 0x10u || extension == 0x28u;
+      int aligned = extension == 0x28u || extension == 0x29u;
+      if (m.mod == 3u) {
+        if (load) {
+          memcpy(lanes, vm->XmmRegisters[m.rm], width * sizeof(U32));
+          if (extension == 0x10u && rep == 0xf3) {
+            vm->XmmRegisters[m.reg][0] = lanes[0];
+          } else if (extension == 0x10u && rep == 0xf2) {
+            vm->XmmRegisters[m.reg][0] = lanes[0];
+            vm->XmmRegisters[m.reg][1] = lanes[1];
+          } else {
+            memcpy(vm->XmmRegisters[m.reg], lanes, width * sizeof(U32));
+          }
+        } else if (extension == 0x11u && (rep == 0xf2 || rep == 0xf3)) {
+          vm->XmmRegisters[m.rm][0] = vm->XmmRegisters[m.reg][0];
+          if (rep == 0xf2)
+            vm->XmmRegisters[m.rm][1] = vm->XmmRegisters[m.reg][1];
+        } else {
+          memcpy(vm->XmmRegisters[m.rm], vm->XmmRegisters[m.reg],
+                 width * sizeof(U32));
+        }
+      } else {
+        if (aligned && (m.off & 15u)) {
+          if (dos_has_guest_interrupt_handler(13u)) {
+            ip = instruction_ip;
+            dos_int(13);
+          }
+          return;
+        }
+        if (load) {
+          for (unsigned lane = 0; lane < width; lane++)
+            lanes[lane] = read32(m.segment, m.off + lane * 4u);
+          memcpy(vm->XmmRegisters[m.reg], lanes, width * sizeof(U32));
+          if (rep == 0xf2 || rep == 0xf3)
+            for (unsigned lane = width; lane < 4; lane++)
+              vm->XmmRegisters[m.reg][lane] = 0;
+        } else {
+          memcpy(lanes, vm->XmmRegisters[m.reg], sizeof(lanes));
+          for (unsigned lane = 0; lane < width; lane++)
+            write32(m.segment, m.off + lane * 4u, lanes[lane]);
+        }
+      }
+      return;
+    }
+    if (extension == 0x24u || extension == 0x26u) {
+      /* The 386 test-register transfers use a 32-bit GPR even in a 16-bit
+       * code segment. DOSBox exposes TR6/TR7 and rejects other register
+       * numbers or memory operands as #UD. */
+      U8 modrm = fetch8();
+      unsigned tr = (modrm >> 3) & 7u;
+      unsigned reg = modrm & 7u;
+      if ((modrm >> 6) != 3u || tr < 6u) {
+        if (dos_has_guest_interrupt_handler(6u)) {
+          ip = instruction_ip;
+          dos_int(6);
+        } else {
+          KeLog("[dos] invalid 0F %02x test-register ModRM=%02x at %04x:%04x\n",
+                extension, modrm, instruction_cs, instruction_ip);
+          fail("DOS: invalid test-register instruction\r\n");
+        }
+        return;
+      }
+      if (extension == 0x24u) {
+        r32[reg] = vm->TestRegisters[tr - 6u];
+        r[reg] = (U16)r32[reg];
+      } else {
+        vm->TestRegisters[tr - 6u] = r32[reg];
+      }
+      return;
+    }
+    if (extension == 0x21u || extension == 0x23u) {
+      U8 modrm = fetch8();
+      unsigned dr = (modrm >> 3) & 7u, reg = modrm & 7u;
+      if ((modrm >> 6) != 3u) {
+        /* MOV DR, r/m is encoded with a register operand only. Invalid
+         * encodings raise #UD on the 386; preserve the faulting IP for the
+         * installed guest handler just as DOSBox's decoder does. */
+        if (dos_has_guest_interrupt_handler(6u)) {
+          ip = instruction_ip;
+          dos_int(6);
+        } else fail("DOSVM: invalid debug-register operand\r\n");
+        return;
+      }
+      U32 value = extension == 0x21u ? 0u : r32[reg];
+      if (!dos_debug_register(vm, dr, extension == 0x23u, &value)) {
+        if (dos_has_guest_interrupt_handler(6u)) {
+          ip = instruction_ip;
+          dos_int(6);
+        } else fail("DOSVM: reserved debug register\r\n");
+        return;
+      }
+      if (extension == 0x21u) {
+        r32[reg] = value;
+        r[reg] = (U16)value;
+      }
+      return;
+    }
     if (extension >= 0xc8u && extension <= 0xcfu) { /* BSWAP r32 */
       unsigned reg = extension & 7u;
       U32 value = r32[reg];
@@ -6360,19 +8219,60 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       }
       return;
     }
-    if (extension == 0x02) { /* LAR r16/r32, r/m16. */
+    if (extension == 0x02 || extension == 0x03) { /* LAR / LSL. */
+      /* DOSBox's 286+ decoder rejects LAR/LSL outside protected mode and
+       * in VM86, then reports #UD through the CPU exception path. */
+      if ((vm->Eflags & 0x00020000u) || !vm->ProtectedMode) {
+        if (!queue_invalid_opcode(vm))
+          fail("DOSVM: unable to deliver LAR/LSL invalid-opcode exception\r\n");
+        return;
+      }
       MOD m = decode(override, address32);
       U16 selector = read_rm(m, 1);
       DOS_DESCRIPTOR descriptor;
-      if (read_descriptor(selector, &descriptor)) {
-        U32 rights = ((U32)descriptor.Access << 8) |
-                     ((U32)(descriptor.Flags & 0x0fu) << 20);
-        if (operand32) r32[m.reg] = rights;
-        else r[m.reg] = (U16)rights;
-        flags |= ZF;
-      } else {
-        flags &= ~ZF;
+      int valid = 0;
+      if (selector && read_descriptor_raw(selector, &descriptor)) {
+        U8 type = descriptor.Access & 0x0fu;
+        U8 dpl = (descriptor.Access >> 5) & 3u;
+        U8 cpl = vm->Cpl;
+        U8 rpl = selector & 3u;
+        int system = !(descriptor.Access & 0x10u);
+        int code = !system && (type & 8u);
+        int conforming = code && (type & 4u);
+        int privilege_ok = conforming || (dpl >= cpl && dpl >= rpl);
+        if (extension == 0x02) {
+          /* LAR accepts the architecturally defined system descriptor types,
+           * data descriptors, and non-conforming code descriptors. */
+          int accepted_system = system &&
+              (type == 1u || type == 2u || type == 3u || type == 4u ||
+               type == 5u || type == 9u || type == 11u || type == 12u);
+          int accepted_user = !system && (!code || !conforming);
+          valid = (accepted_system || (accepted_user && privilege_ok));
+          if (valid) {
+            U32 raw_limit = descriptor.Limit;
+            if (descriptor.Flags & 8u) raw_limit >>= 12;
+            U32 rights = ((U32)descriptor.Access << 8) |
+                         (((raw_limit >> 16) & 0x0fu) << 16) |
+                         ((U32)(descriptor.Flags & 0x0fu) << 20);
+            if (operand32) r32[m.reg] = rights;
+            else r[m.reg] = (U16)rights;
+          }
+        } else {
+          /* LSL additionally accepts conforming code and LDT/TSS system
+           * descriptors; other system descriptors are not limit-readable. */
+          int accepted_system = system &&
+              (type == 1u || type == 2u || type == 3u || type == 9u ||
+               type == 11u);
+          int accepted_user = !system;
+          valid = accepted_system || (accepted_user && privilege_ok);
+          if (valid) {
+            if (operand32) r32[m.reg] = descriptor.Limit;
+            else r[m.reg] = (U16)descriptor.Limit;
+          }
+        }
       }
+      if (valid) flags |= ZF;
+      else flags &= (U16)~ZF;
       return;
     }
     if (extension == 0x2d) { /* CVTSS2SI r32, xmm/m32. */
@@ -6381,6 +8281,23 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
                               : read32(m.segment, m.off);
       r32[m.reg] = cvtss_to_i32(source);
       r[m.reg] = (U16)r32[m.reg];
+      return;
+    }
+    if (extension == 0x52 && !rep) { /* RSQRTPS xmm, xmm/m128. */
+      MOD m = decode(override, address32);
+      U32 source[4], result[4];
+      if (m.mod == 3) {
+        memcpy(source, vm->XmmRegisters[m.rm], sizeof(source));
+      } else {
+        for (unsigned lane = 0; lane < 4; lane++)
+          source[lane] = read32(m.segment, (U16)(m.off + lane * 4u));
+      }
+      /* RSQRTPS is intentionally approximate on x86. Use the host's SSE
+       * instruction so its NaN, zero, denormal, and rounding behavior match
+       * the guest ISA without requiring a libm dependency. */
+      __asm__ volatile("movdqu %1, %%xmm0; rsqrtps %%xmm0, %%xmm0; movdqu %%xmm0, %0"
+                       : "=m"(result) : "m"(source) : "memory");
+      memcpy(vm->XmmRegisters[m.reg], result, sizeof(result));
       return;
     }
     if (extension == 0x06) { /* CLTS: no task-switched FPU in this VM. */
@@ -6394,7 +8311,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
         extension == 0xeb || extension == 0xef ||
         extension == 0x64 || extension == 0x65 || extension == 0x66 ||
         extension == 0x74 || extension == 0x75 || extension == 0x76 ||
-        extension == 0xec ||
+        extension == 0xe1 || extension == 0xe3 || extension == 0xec ||
         extension == 0x6e || extension == 0x6f ||
         extension == 0x7e || extension == 0x7f) {
       MOD m = decode(override, address32);
@@ -6440,6 +8357,27 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
           if (sum > 127) sum = 127;
           if (sum < -128) sum = -128;
           result |= (U64)(U8)(INT8)sum << (lane * 8u);
+        }
+        vm->MmxRegisters[m.reg] = result;
+      }
+      else if (extension == 0xe3) { /* PAVGB: rounded unsigned byte average. */
+        U64 result = 0;
+        for (unsigned lane = 0; lane < 8; lane++) {
+          U32 left = (U8)(vm->MmxRegisters[m.reg] >> (lane * 8u));
+          U32 right = (U8)(source >> (lane * 8u));
+          result |= (U64)((left + right + 1u) >> 1u) << (lane * 8u);
+        }
+        vm->MmxRegisters[m.reg] = result;
+      }
+      else if (extension == 0xe1) { /* PSRAW: arithmetic shift right words. */
+        U64 result = 0;
+        unsigned count = (unsigned)(source & 0xffu);
+        for (unsigned lane = 0; lane < 4; lane++) {
+          INT16 value = (INT16)(vm->MmxRegisters[m.reg] >> (lane * 16u));
+          INT16 shifted;
+          if (count >= 16u) shifted = value < 0 ? -1 : 0;
+          else shifted = (INT16)(value >> count);
+          result |= (U64)(U16)shifted << (lane * 16u);
         }
         vm->MmxRegisters[m.reg] = result;
       }
@@ -6578,8 +8516,8 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       }
       return;
     }
-    if (extension == 0x31) { /* RDTSC: deterministic virtual instruction time */
-      U64 ticks = current()->Steps;
+    if (extension == 0x31) {
+      U64 ticks = dos_read_tsc(current());
       r32[AX] = (U32)ticks;
       r32[DX] = (U32)(ticks >> 32);
       r[AX] = (U16)r32[AX];
@@ -6707,6 +8645,15 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
           tr->Limit = rw(m.segment, m.off);
           tr->Base = read32(m.segment, (U16)(m.off + 2));
           if (!operand32) tr->Base &= 0x00ffffffu;
+          if (current()->BootDisk && m.reg == 2)
+            KeLog("[dos-w95-lgdt] at=%04x:%04x operand32=%u addr32=%u mem=%04x:%04x limit=%04x base=%08x bytes=%02x %02x %02x %02x %02x %02x\n",
+                  instruction_cs, instruction_ip, operand32, address32,
+                  m.segment, m.off, tr->Limit, tr->Base,
+                  rb(m.segment, m.off), rb(m.segment, (U16)(m.off + 1u)),
+                  rb(m.segment, (U16)(m.off + 2u)),
+                  rb(m.segment, (U16)(m.off + 3u)),
+                  rb(m.segment, (U16)(m.off + 4u)),
+                  rb(m.segment, (U16)(m.off + 5u)));
         } else if (m.reg == 4) {
           write_rm(m, 1, (U16)current()->Cr0);
         } else if (m.reg == 6) {
@@ -6765,7 +8712,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     }
     /* Unimplemented 0F opcodes fault as #UD on the emulated 386. Give an
      * installed guest exception handler the original instruction address. */
-    if (rw(0, 24u) || rw(0, 26u)) {
+    if (dos_has_guest_interrupt_handler(6u)) {
       ip = instruction_ip;
       dos_int(6);
     } else {
@@ -6855,7 +8802,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       /* 8F /1-/7 are reserved. DOSX probes reserved encodings while
        * selecting its CPU path; let a guest #UD handler inspect the original
        * instruction instead of terminating the whole DOS VM. */
-      if (rw(0, 24u) || rw(0, 26u)) {
+      if (dos_has_guest_interrupt_handler(6u)) {
         ip = instruction_ip;
         dos_int(6);
       }
@@ -6908,7 +8855,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     MOD m = decode(override, address32);
     if (m.reg > 5 || (op == 0x8e && m.reg == CS)) {
       /* Invalid MOV Sreg encodings raise #UD; extenders probe these forms. */
-      if (rw(0, 24u) || rw(0, 26u)) {
+      if (dos_has_guest_interrupt_handler(6u)) {
         ip = instruction_ip;
         dos_int(6);
       } /* No #UD vector is installed yet; ignore this CPU probe encoding. */
@@ -6939,7 +8886,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       /* LES/LDS require a memory operand; register forms raise #UD. DOSX
        * probes the CPU with these encodings, so deliver the guest exception
        * when a real-mode handler is installed. */
-      if (rw(0, 24u) || rw(0, 26u)) {
+      if (dos_has_guest_interrupt_handler(6u)) {
         ip = instruction_ip;
         dos_int(6);
       } else {
@@ -6970,6 +8917,17 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
   }
   case 0xdd: {
     MOD m = decode(override, address32);
+    if (m.mod != 3 && m.reg == 1) { /* FISTTP m64int. */
+      U16 old = (U16)((vm->FpuControl ? vm->FpuControl : 0x037fu) | 0x003fu);
+      U16 trunc = (U16)((old & (U16)~0x0c00u) | 0x0c00u);
+      U64 raw64;
+      __asm__ volatile("fldcw %0" : : "m"(trunc) : "memory");
+      __asm__ volatile("fistpll %0" : "=m"(raw64) : : "memory");
+      __asm__ volatile("fldcw %0" : : "m"(old) : "memory");
+      for (U32 i = 0; i < 8; ++i)
+        wb(m.segment, (U16)(m.off + i), (U8)(raw64 >> (i * 8u)));
+      return;
+    }
     /* DOS4G uses FNSTSW as an FPU-presence/status probe.  The VM exposes a
      * cleared status word because it does not model a physical x87 unit. */
     if (m.mod != 3 && m.reg == 7) {
@@ -7162,7 +9120,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     if (m.reg) {
       /* C6/C7 reserve ModRM.reg=0; DOS extenders use the invalid form when
        * probing the processor and expect the #UD handler to decide. */
-      if (rw(0, 24u) || rw(0, 26u)) {
+      if (dos_has_guest_interrupt_handler(6u)) {
         ip = instruction_ip;
         dos_int(6);
       }
@@ -7225,6 +9183,41 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
           KeLog("\n");
         }
       }
+      /* The Windows swap file is created and grown through INT 21h from the
+       * V86 system VM, not through the host file bridge.  Trace only paths
+       * that contain SWP so the boot log stays readable. */
+      if (vm->BootDisk && vector == 0x21u &&
+          (api_ah == 0x3cu || api_ah == 0x3du || api_ah == 0x40u ||
+           api_ah == 0x42u)) {
+        BOOLEAN swp = FALSE;
+        char swp_path[80];
+        swp_path[0] = 0;
+        if (api_ah == 0x3cu || api_ah == 0x3du) {
+          for (U32 i = 0; i < sizeof(swp_path) - 1u; i++) {
+            U8 ch = rb(seg[DS], (U16)(api_dx + i));
+            swp_path[i] = ch >= 32u && ch < 127u ? (char)ch : 0;
+            if (!ch) break;
+          }
+          swp_path[sizeof(swp_path) - 1u] = 0;
+          for (const char *p = swp_path; *p; p++)
+            if ((p[0] == 'S' || p[0] == 's') &&
+                (p[1] == 'W' || p[1] == 'w') &&
+                (p[2] == 'P' || p[2] == 'p')) swp = TRUE;
+        } else if (api_bx < DOS_MAX_HANDLES && files[api_bx]) {
+          const char *p = files[api_bx]->Path;
+          for (; *p; p++)
+            if ((p[0] == 'S' || p[0] == 's') &&
+                (p[1] == 'W' || p[1] == 'w') &&
+                (p[2] == 'P' || p[2] == 'p')) swp = TRUE;
+        }
+        if (swp) {
+          static U32 swp_api_logs;
+          if (swp_api_logs++ < 256u)
+            KeLog("[dos-w95-swp-api] #%u AH=%02x BX=%04x CX=%04x DX=%04x path=%s at=%04x:%04x\n",
+                  swp_api_logs, api_ah, api_bx, api_cx, api_dx, swp_path,
+                  int_cs, int_ip);
+        }
+      }
       if (vm->BootDisk && vector == 0x21u) {
         static U32 int21_trace;
         if (int21_trace++ < 48u)
@@ -7277,12 +9270,69 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
         if (linear <= DOS_REAL_MEMORY_SIZE - DOS_X_PACKET_SIZE) DosXAgent(vm, vm->Memory + linear);
         return;
       }
+      /* The raw-boot DOS image installs its own INT 2Fh chain, which has no
+       * XMS driver.  WIN.COM's startup check requires INT 2Fh AX=4300h to
+       * report an installed driver and AX=4310h to return its entry point.
+       * Answer those two multiplex functions from the built-in XMS shim
+       * before chaining, and keep the far-call bridge at F000:0600 on the
+       * host implementation as well. */
+      if (vector == 0x2fu && r[AX] == 0x4300u) {
+        set8(0, 0x80u);
+        flags &= ~CF;
+        return;
+      }
+      if (vector == 0x2fu && r[AX] == 0x4310u) {
+        seg[ES] = 0xf000u;
+        r[BX] = 0x0600u;
+        flags &= ~CF;
+        return;
+      }
+      if (vector == 0x2fu && seg[CS] == 0xf000u && int_ip == 0x0607u) {
+        DosXmsCall(vm);
+        return;
+      }
       /* INT 2Fh is a DOS multiplex chain. The installed DOS handler and any
        * TSR handlers chained behind it must run as guest code so DOS 7
        * services used by WIN.COM reach their previous handler. */
+      if (vm->BootDisk && vector == 0x2fu) {
+        static U32 w95_int2f_entry_logs;
+        if (w95_int2f_entry_logs++ < 128u) {
+          U16 ivt_ip = rw(0, 0x2fu * 4u);
+          U16 ivt_cs = rw(0, 0x2fu * 4u + 2u);
+          KeLog("[dos-w95-int2f-entry] #%u AX=%04x BX=%04x DS:DX=%04x:%04x ES:DI=%04x:%04x at=%04x:%04x ivt=%04x:%04x guest=%u\n",
+                w95_int2f_entry_logs, r[AX], r[BX], seg[DS], r[DX], seg[ES],
+                r[DI], int_cs, (U16)(int_ip - 2u), ivt_cs, ivt_ip,
+                (unsigned)dos_has_guest_interrupt_handler(vector));
+        }
+      }
       if (vector == 0x2fu && dos_has_guest_interrupt_handler(vector)) {
         U16 handler_ip = rw(0, (U16)(vector * 4u));
         U16 handler_cs = rw(0, (U16)(vector * 4u + 2u));
+        if (vm->BootDisk && r[AX] == 0x160eu) {
+          static U32 w95_160e_chain_logs;
+          if (w95_160e_chain_logs++ < 8u)
+            KeLog("[dos-w95-160e-chain] #%u BL=%02x from=%04x:%04x handler=%04x:%04x flags=%04x ss:sp=%04x:%04x bytes=%02x %02x %02x %02x\n",
+                  w95_160e_chain_logs, (U8)r[BX], int_cs, (U16)(int_ip - 2u),
+                  handler_cs, handler_ip, flags, seg[SS], r[SP],
+                  rb(handler_cs, handler_ip), rb(handler_cs, (U16)(handler_ip + 1u)),
+                  rb(handler_cs, (U16)(handler_ip + 2u)), rb(handler_cs, (U16)(handler_ip + 3u)));
+          if (w95_160e_chain_logs == 1u &&
+              rb(handler_cs, handler_ip) == 0xeau) {
+            U16 target_ip = rw(handler_cs, (U16)(handler_ip + 1u));
+            U16 target_cs = rw(handler_cs, (U16)(handler_ip + 3u));
+            U16 next_ip = rw(target_cs, 0x0f92u);
+            U16 next_cs = rw(target_cs, 0x0f94u);
+            KeLog("[dos-w95-160e-target] %04x:%04x next=%04x:%04x bytes=",
+                  target_cs, target_ip, next_cs, next_ip);
+            for (U32 i = 0; i < 32u; ++i)
+              KeLog("%02x%s", rb(target_cs, (U16)(target_ip + i)),
+                    i == 31u ? "\n" : " ");
+            KeLog("[dos-w95-160e-next] %04x:%04x bytes=", next_cs, next_ip);
+            for (U32 i = 0; i < 24u; ++i)
+              KeLog("%02x%s", rb(next_cs, (U16)(next_ip + i)),
+                    i == 23u ? "\n" : " ");
+          }
+        }
         push(flags);
         push(seg[CS]);
         push((U16)ip);
@@ -7347,6 +9397,17 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       U16 return_ip = pop();
       U16 return_cs = pop();
       U16 return_flags = pop();
+      if (vm->BootDisk && (!return_cs || return_cs == 0xffffu)) {
+        static U32 bad_real_iret_logs;
+        if (bad_real_iret_logs++ < 32u)
+          KeLog("[dos-w95-bad-real-iret] step=%08x from=%04x:%04x stack=%04x:%04x frame=%04x:%04x flags=%04x nextsp=%04x bytes=%02x%02x%02x%02x\n",
+                vm->Steps, instruction_cs, instruction_ip, seg[SS],
+                (U16)(r[SP] - 6u), return_cs, return_ip, return_flags, r[SP],
+                rb(seg[SS], (U16)(r[SP] - 6u)),
+                rb(seg[SS], (U16)(r[SP] - 5u)),
+                rb(seg[SS], (U16)(r[SP] - 4u)),
+                rb(seg[SS], (U16)(r[SP] - 3u)));
+      }
       if (vm->BootDisk && return_cs == 0x68beu)
         KeLog("[dos-w95-iret] from=%04x:%04x to=%04x:%04x sp=%04x op=cf\n",
               instruction_cs, instruction_ip, return_cs, return_ip, r[SP]);
@@ -7720,7 +9781,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
         /* Reserved group selectors raise #UD; DOS extenders install a guest
          * handler while probing CPU behavior. On older 8086-compatible
          * clients without one, preserve their historical undefined no-op. */
-        if (rw(0, 24u) || rw(0, 26u)) dos_int(6);
+        if (dos_has_guest_interrupt_handler(6u)) dos_int(6);
         return;
       }
       U16 value = read_rm(m, 0);
@@ -7767,7 +9828,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       if (m.mod == 3) {
         /* Invalid FF register encodings raise #UD on x86. DOSX probes these
          * encodings during CPU detection; dispatch a guest handler if set. */
-        if (rw(0, 24u) || rw(0, 26u)) dos_int(6);
+        if (dos_has_guest_interrupt_handler(6u)) dos_int(6);
         return;
       }
       U16 target_segment = rw(m.segment, (U16)(m.off + (operand32 ? 4u : 2u)));
@@ -7826,7 +9887,7 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
       if (operand32) push32(value); else push((U16)value);
       return;
     default: /* /7 is reserved and raises #UD. */
-      if (rw(0, 24u) || rw(0, 26u)) dos_int(6);
+      if (dos_has_guest_interrupt_handler(6u)) dos_int(6);
       return;
     }
   }
@@ -7850,7 +9911,65 @@ void step_vm(DOS_VM *vm) { step_vm_body(vm); }
 U32 DosCpuRunBatch(DOS_VM *vm, U32 max_steps) {
   if (!vm || !max_steps) return 0;
   U32 executed = 0;
-  while (executed < max_steps && vm->Running) {
+  /* DOSBox-X's PageFaultCore runs DOSBOX_RunMachine() recursively until the
+   * faulting CS:EIP is reached again with a present PTE. Keep executing the
+   * guest across ordinary batch boundaries while any such recursive fault
+   * is outstanding; returning to run_vm here would split that synchronous
+   * page-in operation across scheduler turns. */
+  while ((executed < max_steps || vm->PageFaultDepth) && vm->Running) {
+    if (vm->PanicScreen) break;
+    if (vm->BootDisk && vm->Segments[CS] == 0x13feu &&
+        ((vm->Ip >= 0x01aeu && vm->Ip <= 0x01ecu) ||
+         (vm->Ip >= 0x0344u && vm->Ip <= 0x0372u))) {
+      static U32 w95_loader_path_trace;
+      if (w95_loader_path_trace++ < 160u)
+        KeLog("[dos-w95-loader-path] step=%08x pm=%u eip=%08x at=%04x:%04x AX=%04x BX=%04x CX=%04x DX=%04x DS:DX=%04x:%04x ES=%04x SI=%04x DI=%04x SS:SP=%04x:%04x flags=%04x op=%02x\n",
+              vm->Steps, vm->ProtectedMode, vm->Eip, vm->Segments[CS], vm->Ip, vm->Registers[AX],
+              vm->Registers[BX], vm->Registers[CX], vm->Registers[DX],
+              vm->Segments[DS], vm->Registers[DX], vm->Segments[ES],
+              vm->Registers[SI], vm->Registers[DI], vm->Segments[SS],
+              vm->Registers[SP], vm->Flags,
+              vm->Memory[(((U32)vm->Segments[CS] << 4) + vm->Ip) & 0xfffffu]);
+    }
+    if (vm->BootDisk && !vm->ProtectedMode &&
+        vm->Segments[CS] == 0x13feu && vm->Ip == 0x033cu) {
+      static BOOLEAN w95_checksum_entry_logged;
+      if (!w95_checksum_entry_logged) {
+        w95_checksum_entry_logged = TRUE;
+        U32 base = (U32)vm->Segments[CS] << 4;
+        KeLog("[dos-w95-check-entry] AX=%04x BX=%04x CX=%04x DX=%04x SI=%04x DI=%04x DS:ES=%04x:%04x SS:SP=%04x:%04x flags=%04x bytes=",
+              vm->Registers[AX], vm->Registers[BX], vm->Registers[CX],
+              vm->Registers[DX], vm->Registers[SI], vm->Registers[DI],
+              vm->Segments[DS], vm->Segments[ES], vm->Segments[SS],
+              vm->Registers[SP], vm->Flags);
+        for (U32 i = 0; i < 96u; ++i)
+          KeLog("%02x%s", vm->Memory[base + 0x033cu + i],
+                i == 95u ? "\n" : " ");
+      }
+    }
+    if (vm->BootDisk && !vm->ProtectedMode &&
+        vm->Segments[CS] == 0x13feu) {
+      static U32 w95_startup_trace;
+      U16 tip = vm->Ip;
+      if (w95_startup_trace < 256u &&
+          (tip == 0x09e3u || tip == 0x09f2u || tip == 0x0a0bu ||
+           tip == 0x1011u || tip == 0x1014u || tip == 0x101cu ||
+           tip == 0x11ecu || tip == 0x11f2u || tip == 0x11fau ||
+           tip == 0x12f4u || tip == 0x12fau ||
+           tip == 0x1345u || tip == 0x1348u || tip == 0x134eu ||
+           tip == 0x1351u || tip == 0x136du || tip == 0x1375u ||
+           tip == 0x3c71u || tip == 0x3c75u || tip == 0x3bd2u ||
+           tip == 0x3bd4u)) {
+        w95_startup_trace++;
+        KeLog("[dos-w95-startup] at=%04x:%04x AX=%04x BX=%04x CX=%04x DX=%04x SI=%04x DI=%04x DS:ES=%04x:%04x SS:SP=%04x:%04x flags=%04x psp16=%04x ivt2f=%04x:%04x op=%02x\n",
+              vm->Segments[CS], tip, vm->Registers[AX], vm->Registers[BX],
+              vm->Registers[CX], vm->Registers[DX], vm->Registers[SI],
+              vm->Registers[DI], vm->Segments[DS], vm->Segments[ES],
+              vm->Segments[SS], vm->Registers[SP], vm->Flags,
+              rw(0x13feu, 0x16u), rw(0, 0xbcu), rw(0, 0xbeu),
+              vm->Memory[(((U32)vm->Segments[CS] << 4) + tip) & 0xfffffu]);
+      }
+    }
     /* Capture the path into Win95's real-mode post-logo idle loop. */
     if (vm->BootDisk && !vm->ProtectedMode && vm->Segments[CS] == 0x04e2u &&
         vm->Ip < 0x0200u) {
@@ -7890,6 +10009,70 @@ U32 DosCpuRunBatch(DOS_VM *vm, U32 max_steps) {
               vm->Registers[AX], vm->Registers[BX], vm->Registers[CX],
               vm->Registers[DX], vm->Segments[DS], vm->Segments[ES],
               vm->Registers[SI], vm->Registers[DI], vm->Flags);
+      }
+    }
+    if (vm->BootDisk && !vm->ProtectedMode &&
+        vm->Segments[CS] == 0x05a0u && vm->Ip == 0x072cu) {
+      static U32 w95_spin_dump;
+      if (w95_spin_dump++ < 1u) {
+        /* Present the protection-error frame before the serial dump below:
+         * the dump is large enough that a screenshot taken as soon as the
+         * message reaches the log would otherwise miss the frame. */
+        vm->VideoDirty = TRUE;
+        DosVideoPresent(vm);
+        KeLog("[dos-w95-spin-video] active=%u dirty=%u mode=%02x display=%02x x=%u\n",
+              vm->VideoActive, vm->VideoDirty, vm->VideoMode,
+              vm->VideoDisplayMode, vm->XSession);
+        U16 spin_flags = (U16)(vm->Memory[0x5a2au] |
+                               ((U16)vm->Memory[0x5a2bu] << 8));
+        KeLog("[dos-w95-spin] flags=%04x w26=%04x w2c=%04x w4e=%04x w56=%08x w5d=%04x ss:sp=%04x:%04x\n",
+              spin_flags,
+              (unsigned)(vm->Memory[0x5a26u] | (vm->Memory[0x5a27u] << 8)),
+              (unsigned)(vm->Memory[0x5a2cu] | (vm->Memory[0x5a2du] << 8)),
+              (unsigned)(vm->Memory[0x5a4eu] | (vm->Memory[0x5a4fu] << 8)),
+              (unsigned)(vm->Memory[0x5a56u] | (vm->Memory[0x5a57u] << 8) |
+                         (vm->Memory[0x5a58u] << 16) | (vm->Memory[0x5a59u] << 24)),
+              (unsigned)(vm->Memory[0x5a5du] | (vm->Memory[0x5a5eu] << 8)),
+              vm->Segments[SS], vm->Registers[SP]);
+        KeLog("[dos-w95-spin-msg] ");
+        for (U32 i = 0; i < 300u; i++) {
+          U8 ch = vm->Memory[0x5a2du + i];
+          if (!ch) break;
+          KeLog("%c", (ch >= 32u && ch < 127u) ? (char)ch : '.');
+        }
+        KeLog("\n[dos-w95-spin-mem]");
+        for (U32 i = 0; i < 0x60u; i++)
+          KeLog(" %02x", vm->Memory[0x5a10u + i]);
+        KeLog("\n[dos-w95-spin-code]");
+        for (U32 i = 0; i < 0x30u; i++)
+          KeLog(" %02x", vm->Memory[0x5ff0u + i]);
+        KeLog("\n[dos-w95-spin-tramp]");
+        for (U32 i = 0; i < 0x30u; i++)
+          KeLog(" %02x", vm->Memory[0x5b0u + i]);
+        KeLog("\n[dos-w95-spin-stack]");
+        for (U32 i = 0; i < 0x40u; i++)
+          KeLog(" %02x", vm->Memory[0x65ccu + i]);
+        KeLog("\n");
+        if (vm->VideoMode == 3u) {
+          for (U32 row = 0; row < 25u; row++) {
+            char screen_row[81];
+            const U8 *cell = vm->Memory + 0xb8000u + row * 160u;
+            for (U32 col = 0; col < 80u; col++) {
+              U8 ch = cell[col * 2u];
+              screen_row[col] = ch >= 32u && ch < 127u ? (char)ch : ' ';
+            }
+            screen_row[80] = 0;
+            KeLog("[dos-w95-spin-screen] row=%u |%s|\n", row, screen_row);
+          }
+        }
+        /* The VMM error stub prints and then immediately exits to DOS.  Push
+         * the text frame out now so the message is visible even if the shell
+         * clears the screen in the same host scheduling quantum. */
+        vm->VideoDirty = TRUE;
+        DosVideoPresent(vm);
+        /* Stop before the stub's INT 21h/AH=4Ch so COMMAND.COM never gets a
+         * chance to switch back to mode 3 and erase the message. */
+        vm->PanicScreen = TRUE;
       }
     }
     if (vm->BootDisk && !(vm->Steps & 0x00ffffffu)) {
@@ -7942,13 +10125,36 @@ U32 DosCpuRunBatch(DOS_VM *vm, U32 max_steps) {
         w95_data[1] = vm->Memory[w95_probe + 1u];
       }
       if (!vm->ProtectedMode) memcpy(ivt08, vm->Memory + 0x20u, sizeof(ivt08));
-      KeLog("[dos-w95-progress] step=%08x mode=%u cs:ip=%04x:%08x bytes=%02x %02x %02x %02x flags=%04x ax=%04x bx=%04x cx=%04x es:bp=%04x:%04x data=%02x%02x di=%04x ss:sp=%04x:%04x ivt08=%02x %02x %02x %02x\n",
+      if (!vm->ProtectedMode && vm->Segments[CS] == 0x05a0u &&
+          vm->Ip >= 0x05f0u && vm->Ip <= 0x0730u) {
+        static U32 stub_dumps;
+        if (stub_dumps++ < 1u) {
+          U16 stub_flags = (U16)(vm->Memory[0x5a2au] |
+                                 ((U16)vm->Memory[0x5a2bu] << 8));
+          KeLog("[dos-w95-stub] ip=%04x flag=%04x word4e=%04x word56=%04x msg=",
+                vm->Ip, stub_flags,
+                (unsigned)(vm->Memory[0x5a4eu] | (vm->Memory[0x5a4fu] << 8)),
+                (unsigned)(vm->Memory[0x5a56u] | (vm->Memory[0x5a57u] << 8)));
+          for (U32 i = 0; i < 240u; i++) {
+            U8 ch = vm->Memory[0x5a2du + i];
+            if (!ch) break;
+            KeLog("%c", (ch >= 32u && ch < 127u) ? (char)ch : '.');
+          }
+          KeLog("\n[dos-w95-stub-hex]");
+          for (U32 i = 0; i < 96u; i++)
+            KeLog(" %02x", vm->Memory[0x5a10u + i]);
+          KeLog("\n");
+        }
+      }
+      KeLog("[dos-w95-progress] step=%08x mode=%u cs:ip=%04x:%08x bytes=%02x %02x %02x %02x flags=%04x ax=%04x bx=%04x cx=%04x es:bp=%04x:%04x data=%02x%02x di=%04x ss:sp=%04x:%04x ivt08=%02x %02x %02x %02x irq-mask=%02x pit=%u phase=%u speaker=%02x\n",
             vm->Steps, vm->ProtectedMode, vm->Segments[CS],
             w95_ip, w95_bytes[0], w95_bytes[1], w95_bytes[2], w95_bytes[3], vm->Flags,
             vm->Registers[AX], vm->Registers[BX], vm->Registers[CX],
             vm->Segments[ES], vm->Registers[BP], w95_data[1], w95_data[0],
             vm->Registers[DI], vm->Segments[SS], vm->Registers[SP],
-            ivt08[0], ivt08[1], ivt08[2], ivt08[3]);
+            ivt08[0], ivt08[1], ivt08[2], ivt08[3],
+            vm->PicMasterMask, vm->PitReload, vm->DosTimerPhase,
+            vm->VgaSpeakerControl);
       if (vm->ProtectedMode) {
         KeLog("[dos-w95-code] linear=%08x around=", w95_linear);
         for (U32 i = 0; i < sizeof(w95_code); i++)
@@ -8023,6 +10229,24 @@ U32 DosCpuRunBatch(DOS_VM *vm, U32 max_steps) {
       static U32 w95_io_error_trace;
       if (w95_io_error_trace++ < 48u) {
         U32 at = ((U32)vm->Segments[CS] << 4) + vm->Ip;
+        if (w95_io_error_trace == 1u) {
+          KeLog("[dos-w95-io-context] %04x:%04x bytes=",
+                vm->Segments[CS], (U16)(vm->Ip - 0x40u));
+          for (U32 i = 0; i < 0x90u; ++i)
+            KeLog("%02x%s", vm->Memory[(((U32)vm->Segments[CS] << 4) +
+                     (U16)(vm->Ip - 0x40u + i)) & 0xfffffu],
+                  (i & 15u) == 15u ? "\n" : " ");
+          KeLog("[dos-w95-io-data] ES=%04x:0f00 bytes=", vm->Segments[ES]);
+          for (U32 i = 0; i < 0x80u; ++i)
+            KeLog("%02x%s", vm->Memory[(((U32)vm->Segments[ES] << 4) +
+                     0x0f00u + i) & 0xfffffu],
+                  (i & 15u) == 15u ? "\n" : " ");
+          KeLog("[dos-w95-check-code] %04x:033c bytes=", vm->Segments[CS]);
+          for (U32 i = 0; i < 0x80u; ++i)
+            KeLog("%02x%s", vm->Memory[(((U32)vm->Segments[CS] << 4) +
+                     0x033cu + i) & 0xfffffu],
+                  (i & 15u) == 15u ? "\n" : " ");
+        }
         U32 expected = ((U32)vm->Segments[ES] << 4) + 0x0f5eu;
         U16 check_ds = vm->Memory[((U32)vm->Segments[ES] << 4) + 0x0f21u] |
                        ((U16)vm->Memory[((U32)vm->Segments[ES] << 4) + 0x0f22u] << 8);

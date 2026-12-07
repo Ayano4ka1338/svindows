@@ -8,6 +8,7 @@ CONFIG ?= release
 FAT_FAULT_AFTER ?= -1
 INITRD_SIZE_MB ?= 320
 # Use the multiprocessor scheduler by default. `make SMP=0` keeps a UP build
+# Use the multiprocessor scheduler by default. `make SMP=0` keeps a UP build
 # available for firmware and hardware where AP startup is unavailable.
 SMP ?= 1
 ifeq ($(CONFIG),release)
@@ -669,6 +670,7 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	mcopy -i $(INITRD) user/d/win3x.bat ::DOS/WIN3X.BAT
 	mcopy -i $(INITRD) user/d/win7x.bat ::DOS/WIN7X.BAT
 	mcopy -i $(INITRD) user/d/win2.x.img ::
+	mcopy -i $(INITRD) ~/Downloads/dos/win95/128.img ::
 	mcopy -i $(INITRD) user/d/xwin/XWIN.EXE ::WINDOWS3/XWIN.EXE
 	mmd -i $(INITRD) ::TESTS
 	mcopy -i $(INITRD) $(BUILD)/dos-tests/COMSMOKE.COM ::TESTS/COMSMOKE.COM

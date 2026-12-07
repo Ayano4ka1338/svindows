@@ -187,7 +187,7 @@ static void dos_xms_result(U8 error) {
   set8(3, error); /* BL is the XMS error code. */
 }
 
-static void dos_xms_call(DOS_VM *vm) {
+void DosXmsCall(DOS_VM *vm) {
   U8 function = (U8)(r[AX] >> 8);
   switch (function) {
   case 0x00: /* Get XMS version. */
@@ -593,6 +593,41 @@ static U8 dos_parse_fcb(void) {
 
   r[SI] = source;
   return wildcard ? 1u : 0u;
+}
+
+BOOLEAN dos_bios_keyboard_service(void) {
+  U8 ah = get8(4);
+  if (r[AX] == 0x6f00u) {
+    /* HP Vectra EX-BIOS installation probe: no vendor BIOS installed. */
+    return TRUE;
+  }
+  if (ah == 0x01 || ah == 0x11) {
+    U16 head = rw(0x40u, 0x1au);
+    U16 tail = rw(0x40u, 0x1cu);
+    flags &= (U16)~(CF | ZF);
+    if (head == tail) flags |= ZF;
+    if (head < tail) flags |= CF;
+    if (head != tail) r[AX] = rw(0x40u, head);
+    return TRUE;
+  }
+  if (ah == 0 || ah == 0x10) {
+    U16 head = rw(0x40u, 0x1au);
+    if (head != rw(0x40u, 0x1cu)) {
+      r[AX] = rw(0x40u, head);
+      ww(0x40u, 0x1au, head + 2u < 0x3eu ? head + 2u : 0x1eu);
+      return TRUE;
+    }
+    U8 ch = 0;
+    U32 done = 0;
+    transfer(0, &ch, 1, &done, FALSE);
+    r[AX] = ch;
+    return TRUE;
+  }
+  if (ah == 0x02) {
+    set8(0, rb(0x0040u, 0x0017u)); /* BIOS keyboard shift/lock flags */
+    return TRUE;
+  }
+  return FALSE;
 }
 
 static void dos_bios_keyboard(void) {
@@ -1282,6 +1317,80 @@ static U16 dos_exec_shared(BOOLEAN execute) {
   return 0;
 }
 
+/* DOSBox EXEC subfunction 03h loads an overlay at the segment supplied in
+ * the overlay parameter block.  In particular, Win95's IO.SYS uses this for
+ * raw .SYS device drivers; they are not child EXE programs and must not go
+ * through dos_exec()/PSP creation. */
+/* Only files that live at the root of the host C: volume may be served by the
+ * host DOS bridge.  The boot image's own DOS already reads everything below
+ * its subdirectories (WINDOWS\HIMEM.SYS, WINDOWS\IFSHLP.SYS, ...), and
+ * shadowing those files with host handles breaks their device-driver
+ * initialisation. */
+static BOOLEAN dos_host_root_file(const char *path) {
+  if (!path || path[0] != 'C' || path[1] != ':' || path[2] != '\\')
+    return FALSE;
+  for (const char *p = path + 3; *p; p++)
+    if (*p == '\\' || *p == '/')
+      return FALSE;
+  return path[3] != 0;
+}
+
+static U16 dos_exec_overlay(const char *path, U16 parameter_segment,
+                            U16 parameter_offset) {
+  void *image = NULL;
+  SIZE_T size = 0;
+  if (!NT_SUCCESS(FatLoadFile(path, &image, &size, NULL))) return 2;
+  if (!size) { ExFreePool(image); return 5; }
+
+  U8 *src = image;
+  U32 header = 0, image_bytes = (U32)size;
+  BOOLEAN mz = size >= 28u && src[0] == 'M' && src[1] == 'Z';
+  if (mz) {
+    U32 pages = word(src + 4), last = word(src + 2);
+    U32 file_bytes = pages * 512u;
+    if (!pages || (last && last > 511u)) {
+      ExFreePool(image); return 11;
+    }
+    if (last) file_bytes -= 512u - last;
+    header = (U32)word(src + 8) * 16u;
+    U32 reloc_offset = word(src + 24);
+    U32 reloc_count = word(src + 6);
+    if (file_bytes > size || header < 28u || header > file_bytes ||
+        reloc_offset > header || reloc_count > (header - reloc_offset) / 4u) {
+      ExFreePool(image); return 11;
+    }
+    image_bytes = file_bytes - header;
+  }
+
+  U16 load_segment = rw(parameter_segment, parameter_offset);
+  U16 relocation = rw(parameter_segment, (U16)(parameter_offset + 2u));
+  U32 dest = (U32)load_segment << 4;
+  if (dest > MEM_SIZE || image_bytes > MEM_SIZE - dest) {
+    ExFreePool(image); return 8;
+  }
+  U8 *memory = current()->Memory;
+  memcpy(memory + dest, src + header, image_bytes);
+  if (mz) {
+    U32 count = word(src + 6), reloc_offset = word(src + 24);
+    for (U32 i = 0; i < count; i++) {
+      U8 *entry = src + reloc_offset + i * 4u;
+      U32 patch = ((U32)word(entry + 2) << 4) + word(entry);
+      if (patch + 2u > image_bytes) {
+        ExFreePool(image); return 11;
+      }
+      U32 address = dest + patch;
+      U16 value = (U16)(memory[address] | ((U16)memory[address + 1u] << 8));
+      value = (U16)(value + relocation);
+      memory[address] = (U8)value;
+      memory[address + 1u] = (U8)(value >> 8);
+    }
+  }
+  KeLog("[dos-w95-overlay] path=%s segment=%04x relocation=%04x bytes=%08x mz=%u\n",
+        path, load_segment, relocation, image_bytes, mz);
+  ExFreePool(image);
+  return 0;
+}
+
 static U16 dos_exec(void) {
   DOS_VM *parent = current();
   if (parent->ExecDepth >= 4)
@@ -1289,6 +1398,12 @@ static U16 dos_exec(void) {
   char path[260];
   if (!guest_path(seg[DS], r[DX], path))
     return 3;
+  static U32 boot_exec_trace;
+  BOOLEAN trace_boot_exec = parent->BootDisk && boot_exec_trace++ < 64u;
+  if (trace_boot_exec)
+    KeLog("[dos-w95-exec-start] depth=%u version=%04x path=%s at=%04x:%04x param=%04x:%04x\n",
+          parent->ExecDepth, parent->DosVersion, path, seg[CS], ip,
+          seg[ES], r[BX]);
   void *image = NULL;
   SIZE_T size = 0;
   NTSTATUS status = FatLoadFile(path, &image, &size, NULL);
@@ -1307,10 +1422,16 @@ static U16 dos_exec(void) {
       status = FatLoadFile(path, &image, &size, NULL);
     }
     if (!NT_SUCCESS(status)) {
+      if (trace_boot_exec)
+        KeLog("[dos-w95-exec-load-fail] path=%s status=%08x\n", path,
+              (U32)status);
       return 2;
     }
   }
   if (!DosIsImage(path, image, size)) {
+    if (trace_boot_exec)
+      KeLog("[dos-w95-exec-invalid-image] path=%s size=%u\n", path,
+            (U32)size);
     ExFreePool(image);
     return 11;
   }
@@ -1349,6 +1470,9 @@ static U16 dos_exec(void) {
   PVOID context = NULL;
   status = DosCreateVm(image, size, command, &context);
   if (!NT_SUCCESS(status)) {
+    if (trace_boot_exec)
+      KeLog("[dos-w95-exec-create-fail] path=%s status=%08x\n", path,
+            (U32)status);
     ExFreePool(image);
     return status == STATUS_NO_MEMORY ? 8 : 11;
   }
@@ -1381,6 +1505,9 @@ static U16 dos_exec(void) {
   KeGetCurrentThread()->DosContext = child;
   U8 child_status = run_vm(child);
   U8 termination_type = child->Fault ? 2 : 0;
+  if (trace_boot_exec)
+    KeLog("[dos-w95-exec-return] path=%s code=%02x type=%02x fault=%u steps=%08x\n",
+          path, child_status, termination_type, child->Fault, child->Steps);
   KeGetCurrentThread()->DosContext = parent;
   DosVideoInherit(parent, child);
   DosDestroyVm(child);
@@ -1395,9 +1522,11 @@ static U16 dos_exec(void) {
 }
 
 static void dos_sync_system_data(void) {
+  DOS_VM *vm = current();
+  if (vm->BootDisk) return;
   PKPROCESS process = KeGetCurrentThread()->Process;
   const char *cwd = process ? process->CurrentDirectory : "C:\\";
-  DosSyncSystemData(current(), cwd);
+  DosSyncSystemData(vm, cwd);
 }
 
 static BOOLEAN dos_terminate_nested_psp(U8 code) {
@@ -1454,6 +1583,7 @@ static BOOLEAN dos_terminate_nested_psp(U8 code) {
 }
 
 static void dos_int13_result(U8 status) {
+  flags |= 0x0200u; /* BIOS disk callbacks return with interrupts enabled. */
   if (status) {
     r[AX] = (U16)((r[AX] & 0x00ffu) | ((U16)status << 8));
     flags |= CF;
@@ -1504,6 +1634,17 @@ static BOOLEAN dos_disk_transfer(DOS_VM *vm, U32 lba, U16 count,
     }
     for (U32 byte = 0; byte < 512u; byte++) {
       U16 offset = (U16)(guest_offset + byte);
+      if (vm->ProtectedMode) {
+        U32 physical = dos_bios_buffer_address(vm, buffer_segment, offset, !write);
+        if (physical >= MEM_SIZE) return FALSE;
+        if (write) {
+          vm->BootDisk[image_offset + byte] = vm->Memory[physical];
+          vm->BootDiskDirty = TRUE;
+        } else {
+          vm->Memory[physical] = vm->BootDisk[image_offset + byte];
+        }
+        continue;
+      }
       if (write) {
         vm->BootDisk[image_offset + byte] = rb(buffer_segment, offset);
         vm->BootDiskDirty = TRUE;
@@ -1512,21 +1653,63 @@ static BOOLEAN dos_disk_transfer(DOS_VM *vm, U32 lba, U16 count,
       }
     }
   }
+  if (write) {
+    static U32 int13_write_logs;
+    if (int13_write_logs++ < 64u) {
+      U32 first = lba * 512u;
+      KeLog("[dos-w95-int13-write] lba=%08x count=%u dst=%04x:%04x first=",
+            lba, count, buffer_segment, buffer_offset);
+      for (unsigned i = 0; i < 32u; i++)
+        KeLog("%02x", vm->BootDisk[first + i]);
+      KeLog("\n");
+    }
+  }
   return TRUE;
 }
 
-static void dos_bios_disk(void) {
+static U16 dos_disk_packet_read(U16 offset) {
+  DOS_VM *vm = current();
+  if (!vm->ProtectedMode) return rw(seg[DS], offset);
+  U32 low = dos_bios_buffer_address(vm, seg[DS], offset, FALSE);
+  if (low >= MEM_SIZE) return 0;
+  U32 high = dos_bios_buffer_address(vm, seg[DS], (U16)(offset + 1u), FALSE);
+  if (high >= MEM_SIZE) return 0;
+  return vm->Memory[low] | ((U16)vm->Memory[high] << 8);
+}
+
+static void dos_disk_packet_write(U16 offset, U16 value) {
+  DOS_VM *vm = current();
+  if (!vm->ProtectedMode) {
+    ww(seg[DS], offset, value);
+    return;
+  }
+  if (vm->PendingException) return;
+  U32 low = dos_bios_buffer_address(vm, seg[DS], offset, TRUE);
+  if (low >= MEM_SIZE) return;
+  U32 high = dos_bios_buffer_address(vm, seg[DS], (U16)(offset + 1u), TRUE);
+  if (high >= MEM_SIZE) return;
+  vm->Memory[low] = (U8)value;
+  vm->Memory[high] = (U8)(value >> 8);
+}
+
+void dos_bios_disk(void) {
   DOS_VM *vm = current();
   U16 input_ax = r[AX], input_bx = r[BX], input_cx = r[CX], input_dx = r[DX];
   U16 input_si = r[SI], input_ds = seg[DS], input_es = seg[ES];
   U8 function = get8(4);
   U8 drive = get8(2);
   U8 status = 0;
+  if (function == 0x01u) {
+    set8(4, vm->BootDiskLastStatus);
+    dos_int13_result(vm->BootDiskLastStatus);
+    return;
+  }
   if (vm->BootDisk) {
-    static U32 boot_disk_probe_count;
-    if (boot_disk_probe_count++ < 96u)
+    static U32 boot_disk_probe_count, v86_disk_probe_count;
+    U32 *counter = vm->ProtectedMode ? &v86_disk_probe_count : &boot_disk_probe_count;
+    if ((*counter)++ < (vm->ProtectedMode ? 192u : 96u))
       KeLog("[dosbox-boot-int13] #%u AH=%02x DL=%02x AX=%04x BX=%04x CX=%04x DX=%04x DS:SI=%04x:%04x ES:BX=%04x:%04x CHS=%u/%u/%u\n",
-            boot_disk_probe_count, function, drive, r[AX], r[BX], r[CX],
+            *counter, function, drive, r[AX], r[BX], r[CX],
             r[DX], seg[DS], r[SI], seg[ES], r[BX],
             (unsigned)(get8(5) | ((get8(1) & 0xc0u) << 2)),
             (unsigned)get8(6), (unsigned)(get8(1) & 0x3fu));
@@ -1546,6 +1729,7 @@ static void dos_bios_disk(void) {
     if (vm->BootDisk)
       KeLog("[dosbox-boot-int13-error] AH=%02x DL=%02x status=%02x AX=%04x BX=%04x CX=%04x DX=%04x\n",
             function, drive, status, input_ax, input_bx, input_cx, input_dx);
+    vm->BootDiskLastStatus = status;
     dos_int13_result(status);
     return;
   }
@@ -1554,8 +1738,7 @@ static void dos_bios_disk(void) {
   set8(4, 0u);
   switch (function) {
   case 0x00: /* reset disk system */
-    break;
-  case 0x01: /* return last status */
+    if (drive >= 0x80u) DosIdeReset(vm);
     break;
   case 0x02: /* read sectors using CHS */
   case 0x03: { /* write sectors using CHS */
@@ -1563,6 +1746,10 @@ static void dos_bios_disk(void) {
     U16 sector = get8(1) & 0x3fu;
     U16 head = get8(6);
     U16 count = get8(0);
+    if (!count) {
+      status = 0x01u;
+      break;
+    }
     if (!sector || sector > vm->BootDiskSectorsPerTrack ||
         head >= vm->BootDiskHeads || cylinder >= vm->BootDiskCylinders) {
       status = 0x04u;
@@ -1572,8 +1759,10 @@ static void dos_bios_disk(void) {
               vm->BootDiskSectorsPerTrack + sector - 1u;
     if (!dos_disk_transfer(vm, lba, count, seg[ES], r[BX], function == 0x03u))
       status = 0x04u;
-    else
+    else {
       set8(0, (U8)count);
+      if (function == 0x02u) DosIdeBiosRead(vm, lba + count - 1u, FALSE);
+    }
     break;
   }
   case 0x08: { /* get drive parameters */
@@ -1615,18 +1804,21 @@ static void dos_bios_disk(void) {
   case 0x42: /* extended read */
   case 0x43: { /* extended write */
     U16 dap = r[SI];
-    U16 dap_size = rw(seg[DS], dap);
-    U16 count = rw(seg[DS], (U16)(dap + 2u));
-    U16 offset = rw(seg[DS], (U16)(dap + 4u));
-    U16 segment = rw(seg[DS], (U16)(dap + 6u));
-    U32 lba_low = rw(seg[DS], (U16)(dap + 8u)) |
-                  ((U32)rw(seg[DS], (U16)(dap + 10u)) << 16);
-    U32 lba_high = rw(seg[DS], (U16)(dap + 12u)) |
-                   ((U32)rw(seg[DS], (U16)(dap + 14u)) << 16);
-    if (dap_size < 0x10u || lba_high ||
+    U16 dap_size = dos_disk_packet_read(dap);
+    U16 count = dos_disk_packet_read((U16)(dap + 2u));
+    U16 offset = dos_disk_packet_read((U16)(dap + 4u));
+    U16 segment = dos_disk_packet_read((U16)(dap + 6u));
+    U32 lba_low = dos_disk_packet_read((U16)(dap + 8u)) |
+                  ((U32)dos_disk_packet_read((U16)(dap + 10u)) << 16);
+    U32 lba_high = dos_disk_packet_read((U16)(dap + 12u)) |
+                   ((U32)dos_disk_packet_read((U16)(dap + 14u)) << 16);
+    if (vm->PendingException) return;
+    if (dap_size < 0x10u || !count || lba_high ||
         !dos_disk_transfer(vm, lba_low, count, segment, offset,
                            function == 0x43u))
       status = 0x04u;
+    else if (function == 0x42u)
+      DosIdeBiosRead(vm, lba_low + count - 1u, TRUE);
     break;
   }
   case 0x44: /* verify */
@@ -1643,24 +1835,24 @@ static void dos_bios_disk(void) {
   }
   case 0x48: { /* get extended drive parameters */
     U16 dap = r[SI];
-    if (rw(seg[DS], dap) < 0x1au) {
+    if (dos_disk_packet_read(dap) < 0x1au) {
       status = 0x01u;
       break;
     }
     /* EDD 1.1 parameter table: three 32-bit geometry values, a 64-bit
      * sector count, then bytes/sector. Keep the packet layout exact since
      * IOS may query it while switching to protected-mode disk access. */
-    ww(seg[DS], (U16)(dap + 2u), 0u);
-    ww(seg[DS], (U16)(dap + 4u), vm->BootDiskCylinders);
-    ww(seg[DS], (U16)(dap + 6u), 0u);
-    ww(seg[DS], (U16)(dap + 8u), vm->BootDiskHeads);
-    ww(seg[DS], (U16)(dap + 10u), 0u);
-    ww(seg[DS], (U16)(dap + 12u), vm->BootDiskSectorsPerTrack);
-    ww(seg[DS], (U16)(dap + 14u), 0u);
+    dos_disk_packet_write((U16)(dap + 2u), 0u);
+    dos_disk_packet_write((U16)(dap + 4u), vm->BootDiskCylinders);
+    dos_disk_packet_write((U16)(dap + 6u), 0u);
+    dos_disk_packet_write((U16)(dap + 8u), vm->BootDiskHeads);
+    dos_disk_packet_write((U16)(dap + 10u), 0u);
+    dos_disk_packet_write((U16)(dap + 12u), vm->BootDiskSectorsPerTrack);
+    dos_disk_packet_write((U16)(dap + 14u), 0u);
     for (U32 i = 0; i < 4u; i++)
-      ww(seg[DS], (U16)(dap + 0x10u + i * 2u),
+      dos_disk_packet_write((U16)(dap + 0x10u + i * 2u),
          i < 2u ? (U16)(vm->BootDiskSectors >> (i * 16u)) : 0u);
-    ww(seg[DS], (U16)(dap + 0x18u), 512u);
+    dos_disk_packet_write((U16)(dap + 0x18u), 512u);
     break;
   }
   default:
@@ -1671,7 +1863,470 @@ static void dos_bios_disk(void) {
     KeLog("[dosbox-boot-int13-error] AH=%02x DL=%02x status=%02x AX=%04x BX=%04x CX=%04x DX=%04x DS:SI=%04x:%04x ES=%04x\n",
           function, drive, status, input_ax, input_bx, input_cx, input_dx,
           input_ds, input_si, input_es);
+  vm->BootDiskLastStatus = status;
   dos_int13_result(status);
+}
+
+static U16 dos_bootdisk_u16(const U8 *p) {
+  return (U16)(p[0] | ((U16)p[1] << 8));
+}
+
+static U32 dos_bootdisk_u32(const U8 *p) {
+  return (U32)p[0] | ((U32)p[1] << 8) | ((U32)p[2] << 16) |
+         ((U32)p[3] << 24);
+}
+
+static BOOLEAN dos_bootdisk_name83(const char *name, U8 out[11]) {
+  memset(out, ' ', 11);
+  U32 base = 0, ext = 0;
+  BOOLEAN in_ext = FALSE;
+  for (U32 i = 0; name[i]; i++) {
+    U8 ch = (U8)name[i];
+    if (ch == '.') {
+      if (in_ext || !base) return FALSE;
+      in_ext = TRUE;
+      continue;
+    }
+    if (ch <= 0x20u || ch >= 0x7fu || ch == '/' || ch == '\\' ||
+        ch == ':' || ch == '*' || ch == '?') return FALSE;
+    if (ch >= 'a' && ch <= 'z') ch = (U8)(ch - ('a' - 'A'));
+    if (in_ext) {
+      if (++ext > 3u) return FALSE;
+      out[8u + ext - 1u] = ch;
+    } else {
+      if (++base > 8u) return FALSE;
+      out[base - 1u] = ch;
+    }
+  }
+  return base != 0 && (!in_ext || ext != 0);
+}
+
+/* Load a read-only 8.3 file directly from the raw FAT16 boot image. VMM
+ * Exec_Int file calls can arrive while DOS's own INT 21 callback is already
+ * active; using the host C: FAT there cannot see files inside the boot image. */
+static BOOLEAN dos_bootdisk_load_file(DOS_VM *vm, const char *path,
+                                      U8 **data_out, SIZE_T *size_out) {
+  if (!vm || !vm->BootDisk || !path || !data_out || !size_out ||
+      vm->BootDiskSize < 512u) return FALSE;
+  const U8 *disk = vm->BootDisk;
+  U32 part = 0;
+  if (disk[510] == 0x55u && disk[511] == 0xaau) {
+    for (U32 i = 0; i < 4u; i++) {
+      const U8 *entry = disk + 446u + i * 16u;
+      U8 type = entry[4];
+      U32 start = dos_bootdisk_u32(entry + 8u);
+      if ((type == 0x04u || type == 0x06u || type == 0x0eu ||
+           type == 0x0bu || type == 0x0cu) && start &&
+          start < vm->BootDiskSectors) {
+        part = start;
+        break;
+      }
+    }
+  }
+  if (part >= vm->BootDiskSectors ||
+      (U64)part * 512u + 512u > vm->BootDiskSize) return FALSE;
+  const U8 *bpb = disk + (U64)part * 512u;
+  U16 bytes_per_sector = dos_bootdisk_u16(bpb + 11u);
+  U8 sectors_per_cluster = bpb[13];
+  U16 reserved = dos_bootdisk_u16(bpb + 14u);
+  U8 fat_count = bpb[16];
+  U16 root_entries = dos_bootdisk_u16(bpb + 17u);
+  U32 fat_sectors = dos_bootdisk_u16(bpb + 22u);
+  if (!fat_sectors) fat_sectors = dos_bootdisk_u32(bpb + 36u);
+  if (bytes_per_sector != 512u || !sectors_per_cluster ||
+      (sectors_per_cluster & (sectors_per_cluster - 1u)) ||
+      !reserved || !fat_count || !fat_sectors || !root_entries)
+    return FALSE;
+  U32 root_sectors = ((U32)root_entries * 32u + 511u) / 512u;
+  U32 root_lba = part + reserved + (U32)fat_count * fat_sectors;
+  U32 data_lba = root_lba + root_sectors;
+  U32 fat_lba = part + reserved;
+  U32 max_lba = (U32)(vm->BootDiskSize / 512u);
+  if (data_lba >= max_lba || root_lba >= max_lba) return FALSE;
+
+  U32 directory_cluster = 0; /* FAT16 fixed root directory. */
+  U32 position = (path[0] && path[1] == ':') ? 2u : 0u;
+  while (path[position] == '\\' || path[position] == '/') position++;
+  U8 found_entry[32];
+  U32 directory_clusters_scanned = 0;
+  for (;;) {
+    U32 next_position = position;
+    char component[16];
+    U32 length = 0;
+    while (path[next_position] && path[next_position] != '\\' &&
+           path[next_position] != '/') {
+      if (length + 1u >= sizeof(component)) return FALSE;
+      component[length++] = path[next_position++];
+    }
+    component[length] = 0;
+    while (path[next_position] == '\\' || path[next_position] == '/')
+      next_position++;
+    U8 wanted[11];
+    if (!dos_bootdisk_name83(component, wanted)) return FALSE;
+
+    BOOLEAN found = FALSE;
+    U32 next_directory_cluster = 0;
+    U32 scan_lba = directory_cluster ?
+        data_lba + (directory_cluster - 2u) * sectors_per_cluster : root_lba;
+    U32 scan_sectors = directory_cluster ? sectors_per_cluster : root_sectors;
+    for (U32 sector = 0; sector < scan_sectors && !found; sector++) {
+      U32 lba = scan_lba + sector;
+      if (lba >= max_lba) return FALSE;
+      const U8 *bytes = disk + (U64)lba * 512u;
+      for (U32 offset = 0; offset < 512u; offset += 32u) {
+        const U8 *entry = bytes + offset;
+        if (entry[0] == 0u) return FALSE;
+        if (entry[0] == 0xe5u || entry[11] == 0x0fu ||
+            (entry[11] & 0x08u)) continue;
+        if (!memcmp(entry, wanted, 11u)) {
+          memcpy(found_entry, entry, sizeof(found_entry));
+          next_directory_cluster = dos_bootdisk_u16(entry + 26u);
+          found = TRUE;
+          break;
+        }
+      }
+    }
+    if (!found && directory_cluster) {
+      U32 fat_index = directory_cluster * 2u;
+      U32 fat_entry_lba = fat_lba + fat_index / 512u;
+      U32 fat_offset = fat_index % 512u;
+      if (fat_entry_lba >= max_lba) return FALSE;
+      U16 next_cluster = dos_bootdisk_u16(disk + (U64)fat_entry_lba * 512u + fat_offset);
+      if (next_cluster >= 2u && next_cluster < 0xfff8u) {
+        if (++directory_clusters_scanned >= (max_lba - data_lba) / sectors_per_cluster)
+          return FALSE;
+        directory_cluster = next_cluster;
+        continue;
+      }
+    }
+    if (!found) return FALSE;
+    position = next_position;
+    if (path[position]) {
+      if (!(found_entry[11] & 0x10u) || next_directory_cluster < 2u)
+        return FALSE;
+      directory_cluster = next_directory_cluster;
+      directory_clusters_scanned = 0;
+      continue;
+    }
+    if (found_entry[11] & 0x10u) return FALSE;
+    U32 file_size = dos_bootdisk_u32(found_entry + 28u);
+    U8 *data = ExAllocatePoolWithTag(NonPagedPool, file_size ? file_size : 1u,
+                                     'fsoD');
+    if (!data) return FALSE;
+    U32 cluster = next_directory_cluster;
+    U32 copied = 0;
+    U32 cluster_bytes = (U32)sectors_per_cluster * 512u;
+    U32 guard = (file_size + cluster_bytes - 1u) / cluster_bytes + 1u;
+    while (copied < file_size && guard--) {
+      if (cluster < 2u || cluster >= 0xfff8u) break;
+      U32 lba = data_lba + (cluster - 2u) * sectors_per_cluster;
+      if (lba >= max_lba || sectors_per_cluster > max_lba - lba) break;
+      U32 amount = file_size - copied;
+      if (amount > cluster_bytes) amount = cluster_bytes;
+      memcpy(data + copied, disk + (U64)lba * 512u, amount);
+      copied += amount;
+      U32 fat_index = cluster * 2u;
+      U32 fat_entry_lba = fat_lba + fat_index / 512u;
+      if (fat_entry_lba >= max_lba) break;
+      cluster = dos_bootdisk_u16(disk + (U64)fat_entry_lba * 512u +
+                                 fat_index % 512u);
+    }
+    if (copied != file_size) {
+      ExFreePool(data);
+      return FALSE;
+    }
+    *data_out = data;
+    *size_out = file_size;
+    return TRUE;
+  }
+}
+
+/* DOS console output defaults to CON, which is the VGA text screen for a
+ * raw-booted image.  Keep the host stdout path as well so serial logs still
+ * show what the guest printed. */
+static void dos_console_output(U8 ch) {
+  DOS_VM *vm = current();
+  if (vm && vm->BootDisk && (vm->VideoMode <= 3u || vm->VideoMode == 7u))
+    DosVideoTeletype(vm, ch);
+  output(1, &ch, 1);
+}
+
+BOOLEAN dos_bios_video_service(void) {
+  U8 ah = get8(4);
+  if (ah == 0x08) {
+    /* BIOS video read: return the character and attribute at the selected
+     * page's current cursor. DOS 7 can keep Mode X scanned out while its
+     * logical BIOS mode has returned to text mode, so use VideoMode for the
+     * BIOS contract and leave VideoDisplayMode untouched. */
+    DOS_VM *vm = current();
+    U8 page = (U8)((r[BX] >> 8) & 7u);
+    U16 cursor = rw(0, (U16)(0x450u + page * 2u));
+    U32 columns = vm->Memory[0x44au] ? vm->Memory[0x44au] : 80u;
+    U32 rows = (U32)vm->Memory[0x484u] + 1u;
+    U32 row = cursor >> 8;
+    U32 column = cursor & 0xffu;
+    U32 base = vm->VideoMode == 7u ? 0xb0000u : 0xb8000u;
+    U32 cell = (U32)page * 4096u + (row * columns + column) * 2u;
+    if (row < rows && column < columns && cell + 1u < 0x8000u) {
+      r[AX] = (U16)((U16)vm->Memory[base + cell + 1u] << 8 |
+                    vm->Memory[base + cell]);
+    } else {
+      r[AX] = 0;
+    }
+    return TRUE;
+  }
+  if (ah == 0x01 || ah == 0x02 || ah == 0x03) {
+    U16 page = (U16)(r[BX] >> 8) & 7u;
+    if (ah == 0x01) ww(0, 0x460, r[CX]);
+    else if (ah == 0x02) ww(0, (U16)(0x450u + page * 2u), r[DX]);
+    else {
+      r[DX] = rw(0, (U16)(0x450u + page * 2u));
+      r[CX] = rw(0, 0x460);
+    }
+    return TRUE;
+  }
+  if (ah == 0x09 || ah == 0x0a) {
+    U16 page = (U16)(r[BX] >> 8) & 7u;
+    U16 cursor = rw(0, (U16)(0x450u + page * 2u));
+    U32 cell = (U32)(cursor >> 8) * 80u + (cursor & 0xffu);
+    U32 base = 0xb8000u + (U32)page * 4096u;
+    for (U32 i = 0; i < r[CX] && cell + i < 2000u; i++) {
+      current()->Memory[base + (cell + i) * 2u] = (U8)r[AX];
+      if (ah == 0x09) current()->Memory[base + (cell + i) * 2u + 1u] = (U8)r[BX];
+    }
+    current()->VideoDirty = TRUE;
+    return TRUE;
+  }
+  if (ah == 0x0e) {
+    U8 ch = get8(0);
+    DosVideoTeletype(current(), ch);
+    output(1, &ch, 1);
+    return TRUE;
+  }
+  if (ah == 0x00) {
+    DosVideoSetMode(current(), get8(0));
+    return TRUE;
+  }
+  if (ah == 0x05) {
+    /* The BIOS data area tracks the selected display page.  Mode 13h has
+     * only one visible 64 KiB page; Windows still explicitly selects it. */
+    DOS_VM *vm = current();
+    U8 page = get8(0) & 7u;
+    vm->Memory[0x462u] = page;
+    ww(0, 0x44eu, (U16)(page * rw(0, 0x44cu)));
+    vm->VideoDirty = TRUE;
+    return TRUE;
+  }
+  if (ah == 0x06 || ah == 0x07) {
+    DOS_VM *vm = current();
+    U8 top = get8(5), left = get8(1);
+    U8 bottom = get8(6), right = get8(2);
+    U8 lines = get8(0), attribute = get8(7);
+    if (top > bottom || left > right) return TRUE;
+    if (vm->VideoMode == 0x13u && !lines && !top && !left &&
+        bottom >= 24u && right >= 39u) {
+      if (vm->VgaSequencer[4] & 8u)
+        memset(vm->Memory + 0xa0000u, attribute, 64000u);
+      else
+        for (U32 plane = 0; plane < 4u; ++plane)
+          memset(vm->VgaPlanes[plane], attribute, 0x10000u);
+      vm->VideoDirty = TRUE;
+      return TRUE;
+    }
+    if (vm->VideoMode <= 3u || vm->VideoMode == 7u) {
+      U32 columns = vm->Memory[0x44au] ? vm->Memory[0x44au] : 80u;
+      U32 rows = (U32)vm->Memory[0x484u] + 1u;
+      if (bottom >= rows) bottom = (U8)(rows - 1u);
+      if (right >= columns) right = (U8)(columns - 1u);
+      if (top > bottom || left > right) return TRUE;
+      U32 height = (U32)bottom - top + 1u;
+      if (!lines || lines > height) lines = (U8)height;
+      U32 base = 0xb8000u + (U32)vm->Memory[0x462u] * 4096u;
+      for (U32 i = 0; i < height; ++i) {
+        U32 row = ah == 0x06 ? i : height - i - 1u;
+        U32 destination = base + ((U32)top + row) * columns * 2u + left * 2u;
+        if ((ah == 0x06 && row + lines < height) ||
+            (ah == 0x07 && row >= lines)) {
+          U32 source_row = ah == 0x06 ? row + lines : row - lines;
+          U32 source = base + ((U32)top + source_row) * columns * 2u + left * 2u;
+          memmove(vm->Memory + destination, vm->Memory + source,
+                  ((U32)right - left + 1u) * 2u);
+        } else {
+          for (U32 column = left; column <= right; ++column) {
+            U32 cell = destination + (column - left) * 2u;
+            vm->Memory[cell] = ' ';
+            vm->Memory[cell + 1u] = attribute;
+          }
+        }
+      }
+      vm->VideoDirty = TRUE;
+    }
+    return TRUE;
+  }
+  if (ah == 0x0f) {
+    r[AX] = (U16)(0x5000u | current()->VideoMode);
+    r[BX] = (r[BX] & 0x00ffu) | ((U16)current()->Memory[0x462u] << 8);
+    return TRUE;
+  }
+  if (r[AX] == 0x6f00u) {
+    /* Video7/VEGA extension probe. No V7 signature means generic VGA. */
+    flags &= ~CF;
+    return TRUE;
+  }
+  if (r[AX] == 0x1130u) {
+    DosVideoInitializeFonts(current());
+    U8 which = get8(7);
+    U16 offset = which == 2 ? 0x1000 : (which == 3 || which == 4) ? 0x2000 : 0;
+    if (which == 4) offset += 128u * 8u;
+    seg[ES] = 0xc000; r[BP] = offset;
+    r[CX] = which == 2 ? 14 : (which == 3 || which == 4) ? 8 : 16;
+    set8(2, current()->Memory[0x484] ? current()->Memory[0x484] : 24);
+    return TRUE;
+  }
+  if (ah == 0x10) {
+    DOS_VM *vm = current();
+    U8 subfunction = get8(0);
+    U8 palette_index = get8(3); /* BL: palette register number */
+    U8 value = get8(7);         /* BH: palette value */
+    switch (subfunction) {
+    case 0x00: /* Set one EGA attribute/palette register. */
+      DosVideoSetPaletteRegister(vm, palette_index, value);
+      return TRUE;
+    case 0x01: /* Set overscan/border register. */
+      DosVideoSetPaletteRegister(vm, 0x11u, value);
+      return TRUE;
+    case 0x02: /* Set 16 palette registers and overscan from ES:DX. */
+      for (U8 i = 0; i < 16u; i++)
+        DosVideoSetPaletteRegister(vm, i, rb(seg[ES], (U16)(r[DX] + i)));
+      DosVideoSetPaletteRegister(vm, 0x11u,
+                                 rb(seg[ES], (U16)(r[DX] + 16u)));
+      return TRUE;
+    case 0x03: /* BL=0 intensity, BL=1 blinking. */
+      if (palette_index <= 1u) {
+        if (palette_index) vm->VgaAttribute[0x10] |= 0x08u;
+        else vm->VgaAttribute[0x10] &= (U8)~0x08u;
+        vm->VideoDirty = TRUE;
+      }
+      return TRUE;
+    case 0x07: /* Read one palette register into BH. */
+      set8(7, DosVideoGetPaletteRegister(vm, palette_index));
+      return TRUE;
+    case 0x08: /* Read overscan register into BH. */
+      set8(7, DosVideoGetPaletteRegister(vm, 0x11u));
+      return TRUE;
+    case 0x09: /* Copy 16 palette registers and overscan to ES:DX. */
+      for (U8 i = 0; i < 16u; i++)
+        wb(seg[ES], (U16)(r[DX] + i), DosVideoGetPaletteRegister(vm, i));
+      wb(seg[ES], (U16)(r[DX] + 16u),
+         DosVideoGetPaletteRegister(vm, 0x11u));
+      return TRUE;
+    case 0x10: { /* Set one VGA DAC register: DH=R, CH=G, CL=B. */
+      U32 index = r[BX] & 0xffu;
+      U32 at = index * 3u;
+      vm->VgaDac[at] = get8(6) & 0x3fu;
+      vm->VgaDac[at + 1u] = get8(1) & 0x3fu;
+      vm->VgaDac[at + 2u] = get8(5) & 0x3fu;
+      vm->VideoDirty = TRUE;
+      return TRUE;
+    }
+    case 0x12: { /* Set CX consecutive DAC registers from RGB triples. */
+      U32 index = r[BX] & 0xffu;
+      U32 count = r[CX];
+      if (count > 256u - index) count = 256u - index;
+      for (U32 i = 0; i < count; i++) {
+        U32 at = (index + i) * 3u;
+        U16 offset = (U16)(r[DX] + i * 3u);
+        vm->VgaDac[at] = rb(seg[ES], offset) & 0x3fu;
+        vm->VgaDac[at + 1u] = rb(seg[ES], (U16)(offset + 1u)) & 0x3fu;
+        vm->VgaDac[at + 2u] = rb(seg[ES], (U16)(offset + 2u)) & 0x3fu;
+      }
+      vm->VideoDirty = TRUE;
+      return TRUE;
+    }
+    case 0x15: { /* Read one VGA DAC register: DH=R, CH=G, CL=B. */
+      U32 at = (U32)palette_index * 3u;
+      set8(6, vm->VgaDac[at]);
+      set8(1, vm->VgaDac[at + 1u]);
+      set8(5, vm->VgaDac[at + 2u]);
+      return TRUE;
+    }
+    case 0x17: { /* Read a block of VGA DAC registers to ES:DX. */
+      U32 index = r[BX] & 0xffu;
+      U32 count = r[CX];
+      if (count > 256u - index) count = 256u - index;
+      for (U32 i = 0; i < count; i++) {
+        U32 at = (index + i) * 3u;
+        U16 offset = (U16)(r[DX] + i * 3u);
+        wb(seg[ES], offset, vm->VgaDac[at]);
+        wb(seg[ES], (U16)(offset + 1u), vm->VgaDac[at + 1u]);
+        wb(seg[ES], (U16)(offset + 2u), vm->VgaDac[at + 2u]);
+      }
+      return TRUE;
+    }
+    default:
+      /* Reserved palette calls are ignored like a tolerant VGA BIOS. */
+      return TRUE;
+    }
+  }
+  if (ah == 0x0b) {
+    DOS_VM *vm = current();
+    U8 operation = get8(7); /* BH selects the BIOS subfunction. */
+    U8 color = get8(3);     /* BL carries the color/palette. */
+    if (operation == 0x00u) {
+      /* In mode 6 this is the foreground; in modes 4/5 it is background. */
+      DosVideoSetPaletteRegister(vm, vm->VideoMode == 0x06u ? 1u : 0u,
+                                 dos_cga_palette_to_ega(color));
+    } else if (operation == 0x01u &&
+               (vm->VideoMode == 0x04u || vm->VideoMode == 0x05u)) {
+      U8 first = color ? 0x03u : 0x02u;
+      U8 second = color ? 0x05u : 0x04u;
+      U8 third = color ? 0x07u : 0x06u;
+      DosVideoSetPaletteRegister(vm, 1, dos_cga_palette_to_ega(first));
+      DosVideoSetPaletteRegister(vm, 2, dos_cga_palette_to_ega(second));
+      DosVideoSetPaletteRegister(vm, 3, dos_cga_palette_to_ega(third));
+    }
+    return TRUE;
+  }
+  if (ah == 0x0c) {
+    DosVideoWritePixel(current(), r[CX], r[DX], get8(0));
+    return TRUE;
+  }
+  if (ah == 0x0d) {
+    set8(0, DosVideoReadPixel(current(), r[CX], r[DX]));
+    return TRUE;
+  }
+  if (ah == 0x1a && get8(0) == 0x00) {
+    /* Report an EGA/VGA-compatible display combination. */
+    set8(0, 0x1au);
+    set8(3, 0x08u); /* EGA color display. */
+    set8(7, 0x00u); /* no alternate display adapter */
+    return TRUE;
+  }
+  if (ah == 0x12 && get8(3) == 0x10u) {
+    /* EGA configuration query: color adapter with 256 KiB video RAM. */
+    set8(7, 0x00u); /* BH: color mode / I/O base 3Dxh */
+    set8(3, 0x03u); /* BL: 256 KiB installed */
+    set8(1, 0x00u); /* CH: feature bits */
+    set8(5, 0x00u); /* CL: switch settings */
+    return TRUE;
+  }
+  if (ah == 0x12 && get8(3) == 0x30u) {
+    /* DOSBox records the requested VGA scanline count for the next mode set. */
+    U8 resolution = get8(0);
+    if (resolution > 2u) {
+      set8(0, 0);
+      return TRUE;
+    }
+    U8 mode_flags = rb(0x40u, 0x89u) & 0x6fu;
+    if (resolution == 0u) mode_flags |= 0x80u;
+    if (resolution == 2u) mode_flags |= 0x10u;
+    wb(0x40u, 0x89u, mode_flags);
+    U8 switches = rb(0x40u, 0x88u) & 0xf0u;
+    wb(0x40u, 0x88u, switches | (resolution ? 9u : 8u));
+    set8(0, 0x12u);
+    return TRUE;
+  }
+  return FALSE;
 }
 
 static void dos_int_dispatch(U8 n) {
@@ -1686,6 +2341,20 @@ static void dos_int_dispatch(U8 n) {
     KeLog("[dos-guest-message] at=%04x:%04x %s\n", seg[CS], ip, message);
   }
   U8 ah = (U8)(r[AX] >> 8);
+  /* The raw-disk DOS executes WIN.COM through its guest EXEC vector, so the
+   * host-side PSP tracker does not see the guest's process switch.  For a
+   * COM caller the DOS ABI guarantees CS == PSP; adopt that PSP before
+   * services such as AH=51/62 report it or memory APIs assign block owners. */
+  if (current()->BootDisk && n == 0x21u && !current()->ProtectedMode &&
+      rb(seg[CS], 0u) == 0xcdu && rb(seg[CS], 1u) == 0x20u) {
+    U16 caller_psp = seg[CS];
+    if (current()->CurrentPsp != caller_psp) {
+      KeLog("[dos-w95-psp-adopt] old=%04x new=%04x parent=%04x at=%04x:%04x\n",
+            current()->CurrentPsp, caller_psp, rw(caller_psp, 0x16u),
+            seg[CS], ip);
+      current()->CurrentPsp = caller_psp;
+    }
+  }
   U32 done = 0;
   U16 off = r[DX];
   if (current()->BootDisk && seg[CS] >= 0xff00u && n != 0x2fu) {
@@ -1753,18 +2422,12 @@ static void dos_int_dispatch(U8 n) {
    * application hooks on the multiplex interrupt used to implement it. */
   if (n == 0x2f && seg[CS] == 0xf000u && ip == 0x0607u) {
     U16 function = r[AX];
-    if (current()->BootDisk) {
-      /* A raw-disk boot does not install DOSBox's XMS provider. A stale or
-       * hard-coded far pointer must not accidentally expose its allocator. */
-      dos_xms_result(0x80u);
-      return;
-    }
-    dos_xms_call(current());
-    if (current()->BootDisk) {
-      static U32 logs;
-      if (logs++ < 96u)
-        KeLog("[dos-xms-result] fn=%04x AX=%04x BX=%04x CX=%04x DX=%04x used=%08x\n",function,r[AX],r[BX],r[CX],r[DX],current()->XmsUsed);
-    }
+    DosXmsCall(current());
+    static U32 logs;
+    if (logs++ < 96u)
+      KeLog("[dos-xms-result] fn=%04x AX=%04x BX=%04x CX=%04x DX=%04x used=%08x boot=%u\n",
+            function,r[AX],r[BX],r[CX],r[DX],current()->XmsUsed,
+            current()->BootDisk != NULL);
     return;
   }
   /* AX=160Eh is an undocumented DOS 7 service. Do not synthesize success
@@ -1970,6 +2633,43 @@ static void dos_int_dispatch(U8 n) {
   /* A non-null IVT entry is a guest-installed real-mode handler. */
   U16 vector_off = rw(0, (U16)(n * 4u));
   U16 vector_seg = rw(0, (U16)(n * 4u + 2u));
+  /* The boot-sector DOS installs its own INT 21h handler, but its FAT driver
+   * cannot see files staged on the Svindows C: volume.  Let the DOSBox-style
+   * host DOS file services handle paths that really exist on C:, then keep
+   * the returned host handles on the same path for read/seek/close.  Calls
+   * for files absent from C: still fall through to the guest DOS handler, so
+   * raw-image-only files retain the normal boot-disk behavior. */
+  BOOLEAN host_file_api = FALSE;
+  if (current()->BootDisk && n == 0x21u) {
+    if (ah == 0x3du) {
+      char path[260];
+      FAT_FIND_DATA info;
+      BOOLEAN path_valid = guest_path(seg[DS], r[DX], path);
+      NTSTATUS query_status = path_valid ? FatQueryPath(path, &info)
+                                         : STATUS_INVALID_PARAMETER;
+      host_file_api = path_valid && dos_host_root_file(path) &&
+                      NT_SUCCESS(query_status) &&
+                      !(info.Attributes & 0x10u);
+      static U32 w95_open_probes;
+      if (w95_open_probes++ < 96u)
+        KeLog("[dos-w95-open-probe] #%u path=%s valid=%u root=%u status=%08x attrs=%02x host=%u at=%04x:%04x\n",
+              w95_open_probes, path_valid ? path : "<invalid>", path_valid,
+              path_valid ? dos_host_root_file(path) : 0,
+              (U32)query_status,
+              NT_SUCCESS(query_status) ? info.Attributes : 0,
+              host_file_api, seg[CS], ip);
+      if (host_file_api)
+        KeLog("[dos-w95-file-bridge] open path=%s mode=%02x at=%04x:%04x\n",
+              path, get8(0), seg[CS], ip);
+    } else if (ah == 0x3eu || ah == 0x3fu || ah == 0x40u ||
+               ah == 0x42u || ah == 0x57u) {
+      host_file_api = r[BX] >= 5u && r[BX] < DOS_MAX_HANDLES &&
+                      files[r[BX]] != NULL;
+      if (host_file_api && ah == 0x3eu)
+        KeLog("[dos-w95-file-bridge] close handle=%u at=%04x:%04x\n",
+              r[BX], seg[CS], ip);
+    }
+  }
   /* Raw-disk DOS owns EXEC and its PSP/MCB/environment bookkeeping.
    * Dispatch VMM32 through the guest handler just like other executables. */
   if (current()->BootDisk && n == 0x21u && (r[AX] & 0xff00u) == 0x4b00u) {
@@ -1981,11 +2681,37 @@ static void dos_int_dispatch(U8 n) {
                 vector_off == DOS_BUILTIN_OFFSET(n),
             seg[CS], ip, r[SP]);
   }
-  if ((vector_off || vector_seg) &&
+  if (current()->BootDisk && n == 0x21u && r[AX] == 0x4b03u) {
+    char path[260];
+    FAT_FIND_DATA info;
+    if (guest_path(seg[DS], r[DX], path) && dos_host_root_file(path) &&
+        NT_SUCCESS(FatQueryPath(path, &info)) && !(info.Attributes & 0x10u)) {
+      U16 error = dos_exec_overlay(path, seg[ES], r[BX]);
+      if (error) {
+        r[AX] = error;
+        flags |= CF;
+      } else {
+        flags &= (U16)~CF;
+      }
+      return;
+    }
+  }
+  if ((vector_off || vector_seg) && !host_file_api &&
       !(vector_seg == DOS_BUILTIN_SEGMENT && vector_off == DOS_BUILTIN_OFFSET(n))) {
-    if (n == 6)
-      KeLog("[dos] INT 6h target=%04x:%04x from=%04x:%04x SS:SP=%04x:%04x\n",
-            vector_seg, vector_off, seg[CS], ip, seg[SS], r[SP]);
+    if (n == 6) {
+      static U32 invalid_opcode_trace;
+      if (invalid_opcode_trace++ < 64u) {
+        KeLog("[dos] INT 6h target=%04x:%04x from=%04x:%04x SS:SP=%04x:%04x AX=%04x BX=%04x CX=%04x DX=%04x flags=%04x source=",
+              vector_seg, vector_off, seg[CS], ip, seg[SS], r[SP],
+              r[AX], r[BX], r[CX], r[DX], flags);
+        for (unsigned i = 0; i < 8u; i++)
+          KeLog("%02x%s", rb(seg[CS], (U16)(ip + i)), i == 7u ? " handler=" : " ");
+        for (unsigned i = 0; i < 8u; i++)
+          KeLog("%02x%s", rb(vector_seg, (U16)(vector_off + i)), i == 7u ? " stack=" : " ");
+        for (unsigned i = 0; i < 6u; i++)
+          KeLog("%02x%s", rb(seg[SS], (U16)(r[SP] + i)), i == 5u ? "\n" : " ");
+      }
+    }
     r[SP] -= 2; ww(seg[SS], r[SP], flags | 2u);
     r[SP] -= 2; ww(seg[SS], r[SP], seg[CS]);
     r[SP] -= 2; ww(seg[SS], r[SP], ip);
@@ -2041,8 +2767,8 @@ static void dos_int_dispatch(U8 n) {
   if (n == 0x28) return; /* DOS idle notification; guest hooks run above. */
   if (n == 0x15) {
     /* Keep legacy and extended BIOS memory reports consistent with the
-     * 32 MiB DOS VM arena.  AH=88 only describes memory below 16 MiB; E801
-     * also reports the 64 KiB blocks above that boundary. */
+     * DOS VM's 128 MiB backing arena. AH=88 only describes memory below
+     * 16 MiB; E801 also reports the 64 KiB blocks above that boundary. */
     if (r[AX] == 0xe801u) {
       r[AX] = r[CX] = 15u * 1024u;
       r[BX] = r[DX] = (MEM_SIZE - 0x01000000u) / 0x10000u;
@@ -2095,22 +2821,17 @@ static void dos_int_dispatch(U8 n) {
       break;
     }
     if (r[AX] == 0x4300u) { /* XMS installation check. */
-      /* DOSBox BOOT_ProgramStart disables XMS/EMS/UMB before transferring
-       * control to a raw boot sector.  Windows 95's VMM must own extended
-       * memory itself in that mode; exposing our DOS XMS shim here makes the
-       * raw-boot environment differ from DOSBox. */
-      set8(0, current()->BootDisk ? 0u : 0x80u);
+      /* WIN.COM refuses to start without an XMS host, and the raw-boot
+       * Windows 95 image has no CONFIG.SYS to load HIMEM.SYS.  Expose the
+       * built-in bridge at F000:0600 exactly as the DOS image's own XMS
+       * driver would. */
+      set8(0, 0x80u);
       flags &= ~CF;
       return;
     }
     if (r[AX] == 0x4310u) { /* Return XMS entry point in ES:BX. */
-      if (current()->BootDisk) {
-        seg[ES] = 0;
-        r[BX] = 0;
-      } else {
-        seg[ES] = 0xf000u;
-        r[BX] = 0x0600u;
-      }
+      seg[ES] = 0xf000u;
+      r[BX] = 0x0600u;
       flags &= ~CF;
       return;
     }
@@ -2147,239 +2868,7 @@ static void dos_int_dispatch(U8 n) {
     dos_int33();
     return;
   }
-  if (n == 0x10 && (ah == 0x01 || ah == 0x02 || ah == 0x03)) {
-    U16 page = (U16)(r[BX] >> 8) & 7u;
-    if (ah == 0x01) ww(0, 0x460, r[CX]);
-    else if (ah == 0x02) ww(0, (U16)(0x450u + page * 2u), r[DX]);
-    else {
-      r[DX] = rw(0, (U16)(0x450u + page * 2u));
-      r[CX] = rw(0, 0x460);
-    }
-    return;
-  }
-  if (n == 0x10 && (ah == 0x09 || ah == 0x0a)) {
-    U16 page = (U16)(r[BX] >> 8) & 7u;
-    U16 cursor = rw(0, (U16)(0x450u + page * 2u));
-    U32 cell = (U32)(cursor >> 8) * 80u + (cursor & 0xffu);
-    U32 base = 0xb8000u + (U32)page * 4096u;
-    for (U32 i = 0; i < r[CX] && cell + i < 2000u; i++) {
-      current()->Memory[base + (cell + i) * 2u] = (U8)r[AX];
-      if (ah == 0x09) current()->Memory[base + (cell + i) * 2u + 1u] = (U8)r[BX];
-    }
-    return;
-  }
-  if (n == 0x10 && ah == 0x0e) {
-    U8 ch = get8(0);
-    output(1, &ch, 1);
-    return;
-  }
-  if (n == 0x10 && ah == 0x00) {
-    DosVideoSetMode(current(), get8(0));
-    return;
-  }
-  if (n == 0x10 && ah == 0x05) {
-    /* The BIOS data area tracks the selected display page.  Mode 13h has
-     * only one visible 64 KiB page; Windows still explicitly selects it. */
-    DOS_VM *vm = current();
-    U8 page = get8(0) & 7u;
-    vm->Memory[0x462u] = page;
-    ww(0, 0x44eu, (U16)(page * rw(0, 0x44cu)));
-    vm->VideoDirty = TRUE;
-    return;
-  }
-  if (n == 0x10 && (ah == 0x06 || ah == 0x07)) {
-    DOS_VM *vm = current();
-    U8 top = get8(5), left = get8(1);
-    U8 bottom = get8(6), right = get8(2);
-    U8 lines = get8(0), attribute = get8(7);
-    if (top > bottom || left > right) return;
-    if (vm->VideoMode == 0x13u && !lines && !top && !left &&
-        bottom >= 24u && right >= 39u) {
-      if (vm->VgaSequencer[4] & 8u)
-        memset(vm->Memory + 0xa0000u, attribute, 64000u);
-      else
-        for (U32 plane = 0; plane < 4u; ++plane)
-          memset(vm->VgaPlanes[plane], attribute, 0x10000u);
-      vm->VideoDirty = TRUE;
-      return;
-    }
-    if (vm->VideoMode <= 3u || vm->VideoMode == 7u) {
-      U32 columns = vm->Memory[0x44au] ? vm->Memory[0x44au] : 80u;
-      U32 rows = (U32)vm->Memory[0x484u] + 1u;
-      if (bottom >= rows) bottom = (U8)(rows - 1u);
-      if (right >= columns) right = (U8)(columns - 1u);
-      if (top > bottom || left > right) return;
-      U32 height = (U32)bottom - top + 1u;
-      if (!lines || lines > height) lines = (U8)height;
-      U32 base = 0xb8000u + (U32)vm->Memory[0x462u] * 4096u;
-      for (U32 i = 0; i < height; ++i) {
-        U32 row = ah == 0x06 ? i : height - i - 1u;
-        U32 destination = base + ((U32)top + row) * columns * 2u + left * 2u;
-        if ((ah == 0x06 && row + lines < height) ||
-            (ah == 0x07 && row >= lines)) {
-          U32 source_row = ah == 0x06 ? row + lines : row - lines;
-          U32 source = base + ((U32)top + source_row) * columns * 2u + left * 2u;
-          memmove(vm->Memory + destination, vm->Memory + source,
-                  ((U32)right - left + 1u) * 2u);
-        } else {
-          for (U32 column = left; column <= right; ++column) {
-            U32 cell = destination + (column - left) * 2u;
-            vm->Memory[cell] = ' ';
-            vm->Memory[cell + 1u] = attribute;
-          }
-        }
-      }
-      vm->VideoDirty = TRUE;
-    }
-    return;
-  }
-  if (n == 0x10 && ah == 0x0f) {
-    r[AX] = (U16)(0x5000u | current()->VideoMode);
-    r[BX] = (r[BX] & 0x00ffu) | ((U16)current()->Memory[0x462u] << 8);
-    return;
-  }
-  if (n == 0x10 && r[AX] == 0x6f00u) {
-    /* Video7/VEGA extension probe. No V7 signature means generic VGA. */
-    flags &= ~CF;
-    return;
-  }
-  if (n == 0x10 && r[AX] == 0x1130u) {
-    DosVideoInitializeFonts(current());
-    U8 which = get8(7);
-    U16 offset = which == 2 ? 0x1000 : (which == 3 || which == 4) ? 0x2000 : 0;
-    if (which == 4) offset += 128u * 8u;
-    seg[ES] = 0xc000; r[BP] = offset;
-    r[CX] = which == 2 ? 14 : (which == 3 || which == 4) ? 8 : 16;
-    set8(2, current()->Memory[0x484] ? current()->Memory[0x484] : 24);
-    return;
-  }
-  if (n == 0x10 && ah == 0x10) {
-    DOS_VM *vm = current();
-    U8 subfunction = get8(0);
-    U8 palette_index = get8(3); /* BL: palette register number */
-    U8 value = get8(7);         /* BH: palette value */
-    switch (subfunction) {
-    case 0x00: /* Set one EGA attribute/palette register. */
-      DosVideoSetPaletteRegister(vm, palette_index, value);
-      return;
-    case 0x01: /* Set overscan/border register. */
-      DosVideoSetPaletteRegister(vm, 0x11u, value);
-      return;
-    case 0x02: /* Set 16 palette registers and overscan from ES:DX. */
-      for (U8 i = 0; i < 16u; i++)
-        DosVideoSetPaletteRegister(vm, i, rb(seg[ES], (U16)(r[DX] + i)));
-      DosVideoSetPaletteRegister(vm, 0x11u,
-                                 rb(seg[ES], (U16)(r[DX] + 16u)));
-      return;
-    case 0x03: /* BL=0 intensity, BL=1 blinking. */
-      if (palette_index <= 1u) {
-        if (palette_index) vm->VgaAttribute[0x10] |= 0x08u;
-        else vm->VgaAttribute[0x10] &= (U8)~0x08u;
-        vm->VideoDirty = TRUE;
-      }
-      return;
-    case 0x07: /* Read one palette register into BH. */
-      set8(7, DosVideoGetPaletteRegister(vm, palette_index));
-      return;
-    case 0x08: /* Read overscan register into BH. */
-      set8(7, DosVideoGetPaletteRegister(vm, 0x11u));
-      return;
-    case 0x09: /* Copy 16 palette registers and overscan to ES:DX. */
-      for (U8 i = 0; i < 16u; i++)
-        wb(seg[ES], (U16)(r[DX] + i), DosVideoGetPaletteRegister(vm, i));
-      wb(seg[ES], (U16)(r[DX] + 16u),
-         DosVideoGetPaletteRegister(vm, 0x11u));
-      return;
-    case 0x10: { /* Set one VGA DAC register: DH=R, CH=G, CL=B. */
-      U32 index = r[BX] & 0xffu;
-      U32 at = index * 3u;
-      vm->VgaDac[at] = get8(6) & 0x3fu;
-      vm->VgaDac[at + 1u] = get8(1) & 0x3fu;
-      vm->VgaDac[at + 2u] = get8(5) & 0x3fu;
-      vm->VideoDirty = TRUE;
-      return;
-    }
-    case 0x12: { /* Set CX consecutive DAC registers from RGB triples. */
-      U32 index = r[BX] & 0xffu;
-      U32 count = r[CX];
-      if (count > 256u - index) count = 256u - index;
-      for (U32 i = 0; i < count; i++) {
-        U32 at = (index + i) * 3u;
-        U16 offset = (U16)(r[DX] + i * 3u);
-        vm->VgaDac[at] = rb(seg[ES], offset) & 0x3fu;
-        vm->VgaDac[at + 1u] = rb(seg[ES], (U16)(offset + 1u)) & 0x3fu;
-        vm->VgaDac[at + 2u] = rb(seg[ES], (U16)(offset + 2u)) & 0x3fu;
-      }
-      vm->VideoDirty = TRUE;
-      return;
-    }
-    case 0x15: { /* Read one VGA DAC register: DH=R, CH=G, CL=B. */
-      U32 at = (U32)palette_index * 3u;
-      set8(6, vm->VgaDac[at]);
-      set8(1, vm->VgaDac[at + 1u]);
-      set8(5, vm->VgaDac[at + 2u]);
-      return;
-    }
-    case 0x17: { /* Read a block of VGA DAC registers to ES:DX. */
-      U32 index = r[BX] & 0xffu;
-      U32 count = r[CX];
-      if (count > 256u - index) count = 256u - index;
-      for (U32 i = 0; i < count; i++) {
-        U32 at = (index + i) * 3u;
-        U16 offset = (U16)(r[DX] + i * 3u);
-        wb(seg[ES], offset, vm->VgaDac[at]);
-        wb(seg[ES], (U16)(offset + 1u), vm->VgaDac[at + 1u]);
-        wb(seg[ES], (U16)(offset + 2u), vm->VgaDac[at + 2u]);
-      }
-      return;
-    }
-    default:
-      /* Reserved palette calls are ignored like a tolerant VGA BIOS. */
-      return;
-    }
-  }
-  if (n == 0x10 && ah == 0x0b) {
-    DOS_VM *vm = current();
-    U8 operation = get8(7); /* BH selects the BIOS subfunction. */
-    U8 color = get8(3);     /* BL carries the color/palette. */
-    if (operation == 0x00u) {
-      /* In mode 6 this is the foreground; in modes 4/5 it is background. */
-      DosVideoSetPaletteRegister(vm, vm->VideoMode == 0x06u ? 1u : 0u,
-                                 dos_cga_palette_to_ega(color));
-    } else if (operation == 0x01u &&
-               (vm->VideoMode == 0x04u || vm->VideoMode == 0x05u)) {
-      U8 first = color ? 0x03u : 0x02u;
-      U8 second = color ? 0x05u : 0x04u;
-      U8 third = color ? 0x07u : 0x06u;
-      DosVideoSetPaletteRegister(vm, 1, dos_cga_palette_to_ega(first));
-      DosVideoSetPaletteRegister(vm, 2, dos_cga_palette_to_ega(second));
-      DosVideoSetPaletteRegister(vm, 3, dos_cga_palette_to_ega(third));
-    }
-    return;
-  }
-  if (n == 0x10 && ah == 0x0c) {
-    DosVideoWritePixel(current(), r[CX], r[DX], get8(0));
-    return;
-  }
-  if (n == 0x10 && ah == 0x0d) {
-    set8(0, DosVideoReadPixel(current(), r[CX], r[DX]));
-    return;
-  }
-  if (n == 0x10 && ah == 0x1a && get8(0) == 0x00) {
-    /* Report an EGA/VGA-compatible display combination. */
-    set8(0, 0x1au);
-    set8(3, 0x08u); /* EGA color display. */
-    set8(7, 0x00u); /* no alternate display adapter */
-    return;
-  }
-  if (n == 0x10 && ah == 0x12 && get8(3) == 0x10u) {
-    /* EGA configuration query: color adapter with 256 KiB video RAM. */
-    set8(7, 0x00u); /* BH: color mode / I/O base 3Dxh */
-    set8(3, 0x03u); /* BL: 256 KiB installed */
-    set8(1, 0x00u); /* CH: feature bits */
-    set8(5, 0x00u); /* CL: switch settings */
-    return;
-  }
+  if (n == 0x10 && dos_bios_video_service()) return;
   if (n == 0x11) {
     /* BIOS equipment word: one floppy, EGA/VGA display, no extra cards. */
     r[AX] = 0x0001u;
@@ -2406,32 +2895,7 @@ static void dos_int_dispatch(U8 n) {
     } else { set8(4, 0x86); flags |= CF; }
     return;
   }
-  if (n == 0x16 && r[AX] == 0x6f00u) {
-    /* HP Vectra EX-BIOS installation probe: no vendor BIOS installed. */
-    return;
-  }
-  if (n == 0x16 && (ah == 0x01 || ah == 0x11)) {
-    U16 head = rw(0x40u, 0x1au);
-    if (head == rw(0x40u, 0x1cu)) flags |= ZF;
-    else { r[AX] = rw(0x40u, head); flags &= ~ZF; }
-    return;
-  }
-  if (n == 0x16 && (ah == 0 || ah == 0x10)) {
-    U16 head = rw(0x40u, 0x1au);
-    if (head != rw(0x40u, 0x1cu)) {
-      r[AX] = rw(0x40u, head);
-      ww(0x40u, 0x1au, head + 2u < 0x3eu ? head + 2u : 0x1eu);
-      return;
-    }
-    U8 ch = 0;
-    transfer(0, &ch, 1, &done, FALSE);
-    r[AX] = ch;
-    return;
-  }
-  if (n == 0x16 && ah == 0x02) {
-    set8(0, rb(0x0040u, 0x0017u)); /* BIOS keyboard shift/lock flags */
-    return;
-  }
+  if (n == 0x16 && dos_bios_keyboard_service()) return;
   if (n == 0x15) {
     /* Conventional BIOS memory services used by real-mode boot loaders.
      * Report the DOS VM's own bounded address space rather than the host's
@@ -2494,19 +2958,22 @@ static void dos_int_dispatch(U8 n) {
       return;
     }
     if ((r32[AX] & 0xffffu) == 0xe820u) {
-      /* E820 returns successive entries from the virtual PC memory map. */
+      /* Match DOSBox-X's minimal E820 map: only advertise it when at least
+       * 24,000 KiB are configured, return 20-byte records, and leave the
+       * VGA aperture between 0xA0000 and 0xBFFFF out of the usable map. */
       if (r32[DX] == 0x534d4150u && r32[CX] >= 20u &&
+          MEM_SIZE / 1024u >= 24000u &&
           (U32)r[DI] + 20u <= 0x10000u) {
         U32 index = r32[BX];
         U64 base, length;
         U32 type;
         if (index == 0) {
           base = 0;
-          length = 0x0009fc00u;
+          length = 0x0009f000u;
           type = 1;
         } else if (index == 1) {
-          base = 0x0009fc00u;
-          length = 0x00060400u;
+          base = 0x000c0000u;
+          length = 0x00040000u;
           type = 2;
         } else if (index == 2 && MEM_SIZE > 0x100000u) {
           base = 0x00100000u;
@@ -2526,20 +2993,12 @@ static void dos_int_dispatch(U8 n) {
         }
         for (U32 i = 0; i < 4; ++i)
           wb(seg[ES], (U16)(offset + 16u + i), (U8)(type >> (i * 8u)));
-        U32 returned = r32[CX] >= 24u ? 24u : 20u;
-        if (returned == 24u) {
-          wb(seg[ES], (U16)(offset + 20u), 1u);
-          wb(seg[ES], (U16)(offset + 21u), 0u);
-          wb(seg[ES], (U16)(offset + 22u), 0u);
-          wb(seg[ES], (U16)(offset + 23u), 0u);
-        }
         r32[AX] = 0x534d4150u;
-        r32[BX] = index == 0 ? 1u :
-                  index == 1 && MEM_SIZE > 0x100000u ? 2u : 0u;
-        r32[CX] = returned;
+        r32[BX] = index == 2 ? 0u : index + 1u;
+        r32[CX] = 20u;
         flags &= (U16)~CF;
       } else {
-        r32[AX] = 0x534d4150u;
+        r32[AX] = 0x00008600u;
         flags |= CF;
       }
       return;
@@ -2600,6 +3059,15 @@ static void dos_int_dispatch(U8 n) {
      * high vectors in a PC BIOS return with registers preserved. */
     return;
   }
+  if (n == 0x24u) {
+    /* DOSBox's default critical-error path fails the current request when no
+     * application handler is installed. AL=3 is the INT 24h "fail" action;
+     * treating this standard DOS vector as an unsupported CPU interrupt
+     * unwinds nested VMM Exec_Int calls and aborts Windows startup. */
+    set8(0, 3u);
+    flags &= (U16)~CF;
+    return;
+  }
   if (n >= 0x40u &&
       ((rw(0, (U16)(n * 4u)) == DOS_BUILTIN_OFFSET(n) &&
         rw(0, (U16)(n * 4u + 2u)) == DOS_BUILTIN_SEGMENT) ||
@@ -2623,7 +3091,10 @@ static void dos_int_dispatch(U8 n) {
     break;
   case 0x00:
     KeLog("[dos] AH00 terminate psp=%04x from=%04x:%04x ss:sp=%04x:%04x ax=%04x\n",current()->CurrentPsp,seg[CS],ip,seg[SS],r[SP],r[AX]);
-    running = 0;
+    /* DOS 1.x terminate (INT 21h/AH=00) is also used by transient children.
+     * Returning from a child must restore its parent PSP and stack, just as
+     * AH=4Ch does; stopping the whole VM here aborts WIN.COM's startup. */
+    if (!dos_terminate_nested_psp(0)) running = 0;
     exit_code = 0;
     break;
   case 0x0c: {
@@ -2649,12 +3120,26 @@ static void dos_int_dispatch(U8 n) {
     transfer(0, &ch, 1, &done, FALSE);
     set8(0, ch);
     if (ah == 1)
-      output(1, &ch, 1);
+      dos_console_output(ch);
     break;
   }
   case 0x02: {
     U8 ch = (U8)r[DX];
-    output(1, &ch, 1);
+    if (current()->BootDisk && seg[CS] == 0x05a0u) {
+      static char w95_msg[256];
+      static U32 w95_msg_len;
+      if (ch == '\r' || ch == '\n') {
+        if (w95_msg_len) {
+          w95_msg[w95_msg_len] = 0;
+          KeLog("[dos-w95-msg] %s\n", w95_msg);
+          w95_msg_len = 0;
+        }
+      } else if (ch >= 32u && ch < 127u &&
+                 w95_msg_len < sizeof(w95_msg) - 1u) {
+        w95_msg[w95_msg_len++] = (char)ch;
+      }
+    }
+    dos_console_output(ch);
     set8(0, ch);
     break;
   }
@@ -2673,14 +3158,14 @@ static void dos_int_dispatch(U8 n) {
         set8(0, ch);
       }
     } else
-      output(1, &ch, 1);
+      dos_console_output(ch);
     break;
   }
   case 0x09: {
     U16 p = off;
     while (rb(seg[DS], p) != '$' && (U16)(p - off) < 65535) {
       U8 ch = rb(seg[DS], p++);
-      output(1, &ch, 1);
+      dos_console_output(ch);
     }
     break;
   }
@@ -2711,6 +3196,10 @@ static void dos_int_dispatch(U8 n) {
       set8(0, available ? 0xff : 0);
     break;
   }
+  case 0x0d: /* Reset disk system: flush DOS buffers, then return. */
+    /* Host-backed writes are committed by FatStoreFile; raw image writes
+     * remain in BootDisk and are persisted when this VM exits. */
+    break;
   case 0x0e:
     /* The mounted FAT volume is DOS drive C:. AL reports LASTDRIVE. */
     set8(0, 3);
@@ -3074,6 +3563,13 @@ static void dos_int_dispatch(U8 n) {
       flags |= CF;
       break;
     }
+    BOOLEAN trace_swp = FALSE;
+    for (const char *p = path; *p; p++)
+      if ((p[0] == 'S' || p[0] == 's') &&
+          (p[1] == 'W' || p[1] == 'w') &&
+          (p[2] == 'P' || p[2] == 'p')) trace_swp = TRUE;
+    if (trace_swp)
+      KeLog("[dos-w95-swp-create] AH=%02x path=%s mode=%u\n", ah, path, mode);
     BOOLEAN trace_bigmem = current()->BootDisk && dos_path_is_bigmem(path);
     if (trace_bigmem)
       KeLog("[dos-w95-bigmem-open] AH=%02x mode=%u path=%s\n", ah, mode,
@@ -3123,6 +3619,10 @@ static void dos_int_dispatch(U8 n) {
     }
     if (NT_SUCCESS(st))
       st = FatLoadFile(f->Path, &data, &size, NULL);
+    if (!NT_SUCCESS(st) && current()->BootDisk && ah == 0x3du &&
+        mode == 0u && dos_bootdisk_load_file(current(), f->Path,
+                                              (U8 **)&data, &size))
+      st = STATUS_SUCCESS;
     if (!NT_SUCCESS(st)) {
       if (trace_bigmem)
         KeLog("[dos-w95-bigmem-open-result] status=%08x error=%u\n",
@@ -3133,6 +3633,9 @@ static void dos_int_dispatch(U8 n) {
       flags |= CF;
       break;
     }
+    if (trace_swp)
+      KeLog("[dos-w95-swp-create-result] path=%s status=%08x size=%u\n",
+            f->Path, (U32)st, (U32)size);
     f->Data = data;
     f->Size = size;
     f->Position = 0;
@@ -3212,6 +3715,26 @@ static void dos_int_dispatch(U8 n) {
           wrapped_buffer[i] = rb(seg[DS], (U16)(off + i));
       buffer = wrapped_buffer;
     }
+    if (ah == 0x40u && h <= 2u && current()->BootDisk &&
+        (current()->VideoMode <= 3u || current()->VideoMode == 7u)) {
+      const U8 *console = (const U8 *)buffer;
+      for (U32 i = 0; i < count; i++)
+        DosVideoTeletype(current(), console[i]);
+    }
+    BOOLEAN trace_swp_io = FALSE;
+    if (current()->BootDisk && h < DOS_MAX_HANDLES && files[h]) {
+      const char *p = files[h]->Path;
+      for (; *p; p++)
+        if ((p[0] == 'S' || p[0] == 's') &&
+            (p[1] == 'W' || p[1] == 'w') &&
+            (p[2] == 'P' || p[2] == 'p')) trace_swp_io = TRUE;
+    }
+    if (trace_swp_io) {
+      static U32 swp_io_logs;
+      if (swp_io_logs++ < 256u)
+        KeLog("[dos-w95-swp-io] AH=%02x handle=%u pos=%08x len=%04x size=%08x\n",
+              ah, h, (U32)files[h]->Position, count, (U32)files[h]->Size);
+    }
     BOOLEAN ok = transfer(h, buffer, count, &done, ah == 0x40);
     if (trace_io)
       KeLog("[dos-w95-file-read-out] handle=%u ok=%u done=%08x newpos=%08x flags=%04x\n",
@@ -3226,6 +3749,10 @@ static void dos_int_dispatch(U8 n) {
         for (U32 i = 0; i < done; i++)
           wb(seg[DS], (U16)(off + i), wrapped_buffer[i]);
     }
+    if (trace_swp_io)
+      KeLog("[dos-w95-swp-io-result] handle=%u ok=%u done=%08x pos=%08x size=%08x\n",
+            h, ok, done, (U32)(files[h] ? files[h]->Position : 0u),
+            (U32)(files[h] ? files[h]->Size : 0u));
     if (wrapped_buffer) ExFreePool(wrapped_buffer);
     break;
   }
@@ -3236,11 +3763,25 @@ static void dos_int_dispatch(U8 n) {
       flags |= CF;
       break;
     }
+    BOOLEAN trace_swp_seek = FALSE;
+    {
+      const char *p = files[h]->Path;
+      for (; *p; p++)
+        if ((p[0] == 'S' || p[0] == 's') &&
+            (p[1] == 'W' || p[1] == 'w') &&
+            (p[2] == 'P' || p[2] == 'p')) trace_swp_seek = TRUE;
+    }
     INT32 distance = (INT32)((U32)r[CX] << 16 | r[DX]);
     INT64 pos = (get8(0) == 0   ? 0
                  : get8(0) == 1 ? (INT64)files[h]->Position
                                 : (INT64)files[h]->Size) +
                 distance;
+    if (trace_swp_seek) {
+      static U32 swp_seek_logs;
+      if (swp_seek_logs++ < 256u)
+        KeLog("[dos-w95-swp-seek] handle=%u whence=%u distance=%08x pos=%08x size=%08x\n",
+              h, get8(0), (U32)distance, (U32)pos, (U32)files[h]->Size);
+    }
     if (pos < 0 || pos > 0xffffffffLL) {
       r[AX] = 1;
       flags |= CF;
@@ -3418,6 +3959,7 @@ static void dos_int_dispatch(U8 n) {
     /* DOSBox updates this field before returning the List of Lists. The
      * image exposes two floppy slots and one fixed C: disk. */
     wb(DOS_SYSTEM_DATA_SEGMENT, (U16)(DOS_LISTS_OFFSET + 0x20u), 3u);
+    DosSyncLowDosDataAlias(current());
     seg[ES] = DOS_SYSTEM_DATA_SEGMENT;
     r[BX] = DOS_LISTS_OFFSET;
     flags &= (U16)~CF;
@@ -3440,6 +3982,12 @@ static void dos_int_dispatch(U8 n) {
     break;
   case 0x51:
   case 0x62:
+    if (current()->BootDisk) {
+      static U32 ah51_logs;
+      if (ah51_logs++ < 32u)
+        KeLog("[dos-w95-ah51] #%u fn=%02x psp=%04x bx-in=%04x at=%04x:%04x\n",
+              ah51_logs, ah, current()->CurrentPsp, r[BX], seg[CS], ip);
+    }
     r[BX] = current()->CurrentPsp;
     break;
   case 0x63: /* Get DBCS lead-byte table; this DOS locale is single-byte. */
@@ -3570,8 +4118,9 @@ void dos_int(U8 n) {
   }
 
   U32 in_dos = ((U32)DOS_SYSTEM_DATA_SEGMENT << 4) + DOS_SDA_OFFSET + 1u;
-  if (vm->InDosCount != 0xffu) vm->InDosCount++;
-  vm->Memory[in_dos] = vm->InDosCount;
+  /* The internal SDA address belongs to the guest after a raw disk boot. */
+  BOOLEAN update_in_dos = !vm->BootDisk && vm->InDosCount != 0xffu;
+  if (update_in_dos) vm->Memory[in_dos] = ++vm->InDosCount;
   U8 function = get8(4);
   U16 trace_ax = vm->Registers[AX], trace_bx = vm->Registers[BX];
   U16 trace_cx = vm->Registers[CX], trace_dx = vm->Registers[DX];
@@ -3601,7 +4150,6 @@ void dos_int(U8 n) {
             vm->Registers[DI], vm->Segments[DS], vm->Segments[ES], vm->Flags);
   }
   if (function != 0x59 && (vm->Flags & CF)) vm->LastDosError = vm->Registers[AX];
-  if (vm->InDosCount) vm->InDosCount--;
-  vm->Memory[in_dos] = vm->InDosCount;
+  if (update_in_dos) vm->Memory[in_dos] = --vm->InDosCount;
 }
 

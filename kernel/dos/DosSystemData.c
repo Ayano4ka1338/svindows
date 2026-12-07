@@ -113,10 +113,15 @@ void DosUpdateMemoryControlBlocks(DOS_VM *vm) {
   if (vm && vm->Memory) dos_update_mcb_chain(vm);
 }
 
+static void dos_write_static_lists(DOS_VM *vm);
+
 void DosSyncSystemData(DOS_VM *vm, const char *current_directory) {
   if (!vm || !vm->Memory) return;
   U8 *base = dos_system_base(vm);
   U16 sda = DOS_SDA_OFFSET;
+
+  /* Refresh the static fields alongside the built-in DOS's live state. */
+  dos_write_static_lists(vm);
 
   /* Keep the two DOS-visible DTA pointers identical:
    * SDA+0Ch == ListOfLists+202h. */
@@ -160,10 +165,8 @@ void DosSyncSystemData(DOS_VM *vm, const char *current_directory) {
   dos_update_mcb_chain(vm);
 }
 
-void DosInitializeSystemData(DOS_VM *vm, const char *current_directory) {
-  if (!vm || !vm->Memory) return;
+static void dos_write_static_lists(DOS_VM *vm) {
   U8 *base = dos_system_base(vm);
-  memset(base, 0, DOS_SYSTEM_DATA_BYTES);
 
   /* The DOS data segment identifies the INT 21h/5D06 area as DOS 3.x. */
   dos_put8(base, 0x0004u, 0x00u);
@@ -250,6 +253,12 @@ void DosInitializeSystemData(DOS_VM *vm, const char *current_directory) {
   dos_put16(base, (U16)(DOS_CDS_OFFSET + 3u * DOS_CDS_ENTRY_SIZE + 0x43u), 0);
   dos_put16(base, (U16)(DOS_CDS_OFFSET + 4u * DOS_CDS_ENTRY_SIZE + 0x43u), 0);
 
+}
+
+void DosInitializeSystemData(DOS_VM *vm, const char *current_directory) {
+  if (!vm || !vm->Memory) return;
+  memset(dos_system_base(vm), 0, DOS_SYSTEM_DATA_BYTES);
+  dos_write_static_lists(vm);
   dos_update_mcb_chain(vm);
   DosSyncSystemData(vm, current_directory);
 }
