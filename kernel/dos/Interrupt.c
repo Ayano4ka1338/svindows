@@ -2164,8 +2164,10 @@ BOOLEAN dos_bios_video_service(void) {
     return TRUE;
   }
   if (ah == 0x0f) {
-    r[AX] = (U16)(0x5000u | current()->VideoMode);
-    r[BX] = (r[BX] & 0x00ffu) | ((U16)current()->Memory[0x462u] << 8);
+    DOS_VM *vm = current();
+    r[AX] = ((U16)vm->Memory[0x44au] << 8) | vm->VideoMode |
+            (vm->Memory[0x487u] & 0x80u);
+    r[BX] = (r[BX] & 0x00ffu) | ((U16)vm->Memory[0x462u] << 8);
     return TRUE;
   }
   if (r[AX] == 0x6f00u) {
@@ -2298,16 +2300,17 @@ BOOLEAN dos_bios_video_service(void) {
   if (ah == 0x1a && get8(0) == 0x00) {
     /* Report an EGA/VGA-compatible display combination. */
     set8(0, 0x1au);
-    set8(3, 0x08u); /* EGA color display. */
+    set8(3, 0x08u); /* VGA color display. */
     set8(7, 0x00u); /* no alternate display adapter */
     return TRUE;
   }
   if (ah == 0x12 && get8(3) == 0x10u) {
     /* EGA configuration query: color adapter with 256 KiB video RAM. */
-    set8(7, 0x00u); /* BH: color mode / I/O base 3Dxh */
+    set8(7, current()->Memory[0x463u] == 0xb4u); /* BH: monochrome I/O base */
     set8(3, 0x03u); /* BL: 256 KiB installed */
-    set8(1, 0x00u); /* CH: feature bits */
-    set8(5, 0x00u); /* CL: switch settings */
+    U8 switches = current()->Memory[0x488u];
+    set8(1, switches >> 4); /* CH: feature bits */
+    set8(5, switches & 0x0fu); /* CL: switch settings */
     return TRUE;
   }
   if (ah == 0x12 && get8(3) == 0x30u) {
@@ -4152,4 +4155,3 @@ void dos_int(U8 n) {
   if (function != 0x59 && (vm->Flags & CF)) vm->LastDosError = vm->Registers[AX];
   if (update_in_dos) vm->Memory[in_dos] = --vm->InDosCount;
 }
-

@@ -15,6 +15,7 @@ typedef UINT64 U64;
 
 #define DOS_REAL_MEMORY_SIZE 0x100000u
 #define MEM_SIZE 0x08000000u /* 128 MiB */
+#define DOS_CR0_ET 0x10u /* x87 extension type is fixed on 486 and later. */
 #define DOS_DPMI_MAX_BLOCKS 128u
 #define DOS_XMS_BASE 0x00110000u /* Above the HMA reserved by XMS. */
 #define DOS_XMS_CAPACITY (MEM_SIZE - DOS_XMS_BASE)
@@ -43,6 +44,8 @@ typedef UINT64 U64;
 #define DOS_BUILTIN_OFFSET(vector) (0x1000u + (U16)(vector) * 4u)
 #define DOS_IDE_BIOS_IO_OFFSET 0x1c00u
 #define DOS_IDE_BIOS_TASK_FILE 0x1c80u
+#define DOS_VGA_BIOS_IO_OFFSET 0x1d00u
+#define DOS_VGA_BIOS_IO_DATA 0x1e00u
 #define DOS_ENV_SEGMENT 0x0f00u
 #define DOS_ENV_SIZE 0x1000u
 #define CF 1u
@@ -127,7 +130,7 @@ typedef struct _DOS_TABLE_REGISTER {
 
 typedef struct _DOS_PAGE_CACHE_ENTRY {
   U32 LinearPage, PhysicalPage, Pde, Pte;
-  U8 Valid, User, Writable;
+  U8 Valid, User, Writable, Dirty;
 } DOS_PAGE_CACHE_ENTRY;
 
 typedef struct _DOS_VM {
@@ -212,6 +215,7 @@ typedef struct _DOS_VM {
   U8 VgaLatches[4];
   U8 VgaDacWriteIndex, VgaDacReadIndex, VgaDacComponent;
   U8 VgaAttributeIndex, VgaSequencerIndex, VgaGraphicsIndex, VgaCrtcIndex;
+  BOOLEAN VgaAttributeDisplayEnabled, VgaDacReadMode;
   U8 VgaDacMask, VgaSpeakerControl, VgaMiscOutput;
   U8 VgaAttribute[0x15], VgaSequencer[5], VgaGraphics[9], VgaCrtc[0x19];
   U8 VgaAttributeDataPhase;
@@ -514,6 +518,7 @@ void DosIdeWrite(DOS_VM *vm, U16 port, U32 value, unsigned width);
 void DosIdeReset(DOS_VM *vm);
 void DosIdeBiosRead(DOS_VM *vm, U32 lba, BOOLEAN extended);
 void DosVideoSetMode(DOS_VM *vm, U8 mode);
+BOOLEAN DosVideoQueueBiosModeIo(DOS_VM *vm);
 void DosVideoTeletype(DOS_VM *vm, U8 ch);
 void DosVideoInherit(DOS_VM *destination, const DOS_VM *source);
 void DosVideoSetPaletteRegister(DOS_VM *vm, U8 index, U8 value);

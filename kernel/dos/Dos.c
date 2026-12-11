@@ -340,6 +340,7 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
   if (!vm)
     return STATUS_NO_MEMORY;
   memset(vm, 0, sizeof(*vm));
+  vm->Cr0 = DOS_CR0_ET;
   vm->Mpl = 3u;
   vm->SourceImage = image;
   BOOLEAN windows31 = dos_command_is_windows31(command) ||
@@ -491,10 +492,13 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
     vm->BootDrive = floppy_image ? 0x00u : 0x80u;
     if (!floppy_image) {
       extern const U8 DosIdeBiosIoStart[], DosIdeBiosIoEnd[];
+      extern const U8 DosVgaBiosIoStart[], DosVgaBiosIoEnd[];
       U32 rom = (U32)DOS_BUILTIN_SEGMENT << 4;
       DosIdeReset(vm);
       memcpy(vm->Memory + rom + DOS_IDE_BIOS_IO_OFFSET,
              DosIdeBiosIoStart, DosIdeBiosIoEnd - DosIdeBiosIoStart);
+      memcpy(vm->Memory + rom + DOS_VGA_BIOS_IO_OFFSET,
+             DosVgaBiosIoStart, DosVgaBiosIoEnd - DosVgaBiosIoStart);
     }
     if (floppy_image) {
       U16 bpb_sectors = (U16)(image[24] | ((U16)image[25] << 8));
@@ -680,3 +684,4 @@ void DosRun(PVOID context) {
   DosDestroyVm(vm);
   KeGetCurrentThread()->DosContext = NULL;
 }
+

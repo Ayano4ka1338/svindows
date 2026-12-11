@@ -355,6 +355,67 @@ void DosVideoWriteMemory(DOS_VM *vm, U32 linear, U8 value)
     } else vm->Memory[linear] = value;
 }
 
+/* Standard VGA BIOS mode timings, as in DOSBox-X's video parameter table.
+ * The VDD reads these through the indexed CRTC ports when it probes VGA. */
+static void dos_vga_program_mode(DOS_VM *vm, U8 mode)
+{
+    static const U8 text_crtc[] = {
+        0x5f, 0x4f, 0x50, 0x82, 0x55, 0x81, 0xbf, 0x1f,
+        0x00, 0x4f, 0x0d, 0x0e, 0x00, 0x00, 0x00, 0x00,
+        0x9c, 0x8e, 0x8f, 0x28, 0x1f, 0x96, 0xb9, 0xa3, 0xff
+    };
+    static const U8 text_40_columns[] = {0x2d, 0x27, 0x28, 0x90, 0x2b, 0xa0};
+    static const U8 ega_350_crtc[] = {
+        0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0xbf, 0x1f,
+        0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x83, 0x85, 0x5d, 0x28, 0x0f, 0x63, 0xba, 0xe3, 0xff
+    };
+    static const U8 vga_480_crtc[] = {
+        0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0x0b, 0x3e,
+        0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xea, 0x8c, 0xdf, 0x28, 0x00, 0xe7, 0x04, 0xe3, 0xff
+    };
+    static const U8 vga_256_crtc[] = {
+        0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0xbf, 0x1f,
+        0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x9c, 0x8e, 0x8f, 0x28, 0x40, 0x96, 0xb9, 0xa3, 0xff
+    };
+    const U8 *crtc;
+    if (mode <= 3u) {
+        static const U8 graphics[] = {0, 0, 0, 0, 0, 0x10, 0x0e, 0, 0xff};
+        vm->VgaMiscOutput = 0x67;
+        vm->VgaSequencer[0] = 3;
+        vm->VgaSequencer[1] = mode <= 1u ? 8u : 0u;
+        vm->VgaSequencer[2] = 3;
+        vm->VgaSequencer[3] = 0;
+        vm->VgaSequencer[4] = 2;
+        memcpy(vm->VgaGraphics, graphics, sizeof(graphics));
+        crtc = text_crtc;
+    } else if (mode == 0x0fu || mode == 0x10u) {
+        vm->VgaMiscOutput = mode == 0x0fu ? 0xa2u : 0xa3u;
+        crtc = ega_350_crtc;
+    } else if (mode == 0x11u || mode == 0x12u) {
+        vm->VgaMiscOutput = 0xe3;
+        crtc = vga_480_crtc;
+    } else if (mode == 0x13u) {
+        static const U8 graphics[] = {0, 0, 0, 0, 0, 0x40, 0x05, 0x0f, 0xff};
+        vm->VgaMiscOutput = 0x63;
+        memcpy(vm->VgaGraphics, graphics, sizeof(graphics));
+        crtc = vga_256_crtc;
+    } else {
+        return;
+    }
+    memcpy(vm->VgaCrtc, crtc, sizeof(text_crtc));
+    if (mode <= 1u) {
+        memcpy(vm->VgaCrtc, text_40_columns, sizeof(text_40_columns));
+        vm->VgaCrtc[0x13] = 0x14;
+    }
+    vm->VgaAttributeIndex = 0;
+    vm->VgaAttributeDataPhase = FALSE;
+    vm->VgaAttributeDisplayEnabled = TRUE;
+    vm->VgaDacReadMode = FALSE;
+}
+
 void DosVideoSetMode(DOS_VM *vm, U8 mode)
 {
     if (!vm) return;
@@ -371,7 +432,7 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
      * Later DOS 7 requests text mode with bit 7 set to restore the DOS view
      * while leaving that Mode X scanout visible. */
     BOOLEAN preserve_scanout = vm->BootDisk && preserve_display && requested_mode <= 3u &&
-                               previous_display_mode > 3u;
+                               previous_display_mode == 0x13u;
     vm->VideoDirty = TRUE;
     vm->VideoMode = requested_mode;
     vm->VideoDisplayMode = preserve_scanout ? previous_display_mode : requested_mode;
@@ -390,6 +451,7 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
     vm->Memory[0x463u] = 0xd4u; vm->Memory[0x464u] = 3;
     vm->Memory[0x484u] = 24; /* text rows minus one */
     vm->Memory[0x485u] = 16;
+    vm->Memory[0x487u] = (vm->Memory[0x487u] & 0x7fu) | (mode & 0x80u);
     if (vm->BootDisk) {
         static U32 mode_logs;
         if (mode_logs++ < 64u)
@@ -402,15 +464,13 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
     /* A mode-preserving BIOS call changes the DOS-visible mode but must leave
      * VGA scanout state intact. DOS 7 uses this to keep its logo visible while
      * switching its logical mode back to text mode. */
+    if (!preserve_scanout)
+        dos_vga_program_mode(vm, requested_mode);
     if (preserve_scanout) {
         /* Keep palette, sequencer, CRTC and framebuffer unchanged. */
     } else if (vm->VideoMode == 0x13u) {
         vm->VgaSequencer[2] = 0x0fu;
         vm->VgaSequencer[4] = 0x0eu;
-        vm->VgaCrtc[0x12] = 0x8fu;
-        vm->VgaCrtc[0x07] = 0x1fu;
-        vm->VgaCrtc[0x09] = 0x41u;
-        vm->VgaCrtc[0x0c] = vm->VgaCrtc[0x0d] = 0;
         if (!preserve_display) {
             memset(vm->VgaPlanes, 0, sizeof(vm->VgaPlanes));
             memset(vm->Memory + VGA_MEMORY_BASE, 0, VGA_MODE13_SIZE);
@@ -506,6 +566,54 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
     }
 }
 
+static void dos_vga_queue_port(U8 **stream, U16 port, U8 value)
+{
+    U8 *entry = *stream;
+    entry[0] = (U8)port;
+    entry[1] = (U8)(port >> 8);
+    entry[2] = value;
+    *stream += 3;
+}
+
+static void dos_vga_queue_indexed(U8 **stream, U16 port, const U8 *registers, U8 count)
+{
+    for (U8 index = 0; index < count; ++index) {
+        dos_vga_queue_port(stream, port, index);
+        dos_vga_queue_port(stream, port + 1u, registers[index]);
+    }
+}
+
+BOOLEAN DosVideoQueueBiosModeIo(DOS_VM *vm)
+{
+    U8 mode = vm->VideoMode;
+    if (mode != vm->VideoDisplayMode ||
+        (mode > 3u && (mode < 0x0fu || mode > 0x13u)))
+        return FALSE;
+
+    /* DOSBox-X runs BIOS port writes through the V86 I/O permission check.
+     * The guest's monitor can use the intercepted writes to track the same
+     * display configuration as the emulated hardware. */
+    U8 *stream = vm->Memory + ((U32)DOS_BUILTIN_SEGMENT << 4) + DOS_VGA_BIOS_IO_DATA;
+    U16 crtc = (vm->VgaMiscOutput & 1u) ? 0x3d4u : 0x3b4u;
+    U16 status = (vm->VgaMiscOutput & 1u) ? 0x3dau : 0x3bau;
+    dos_vga_queue_port(&stream, 0x3c2u, vm->VgaMiscOutput);
+    dos_vga_queue_indexed(&stream, 0x3c4u, vm->VgaSequencer, 5);
+    dos_vga_queue_port(&stream, crtc, 0x11u);
+    dos_vga_queue_port(&stream, crtc + 1u, vm->VgaCrtc[0x11u] & 0x7fu);
+    dos_vga_queue_indexed(&stream, crtc, vm->VgaCrtc, 0x19u);
+    dos_vga_queue_indexed(&stream, 0x3ceu, vm->VgaGraphics, 9);
+    dos_vga_queue_port(&stream, status | 0x8000u, 0);
+    for (U8 index = 0; index < 0x15u; ++index) {
+        dos_vga_queue_port(&stream, 0x3c0u, index);
+        dos_vga_queue_port(&stream, 0x3c0u, vm->VgaAttribute[index]);
+    }
+    dos_vga_queue_port(&stream, 0x3c0u, 0x20u);
+    dos_vga_queue_port(&stream, status | 0x8000u, 0);
+    dos_vga_queue_port(&stream, 0x3c6u, vm->VgaDacMask);
+    dos_vga_queue_port(&stream, 0, 0);
+    return TRUE;
+}
+
 void DosVideoInherit(DOS_VM *destination, const DOS_VM *source)
 {
     DosXInherit(destination, source);
@@ -516,11 +624,15 @@ void DosVideoInherit(DOS_VM *destination, const DOS_VM *source)
     memcpy(destination->VgaLatches, source->VgaLatches, sizeof(source->VgaLatches));
     memcpy(destination->VgaDac, source->VgaDac, sizeof(source->VgaDac));
     memcpy(destination->VgaAttribute, source->VgaAttribute, sizeof(source->VgaAttribute));
+    destination->VgaAttributeIndex = source->VgaAttributeIndex;
+    destination->VgaAttributeDataPhase = source->VgaAttributeDataPhase;
+    destination->VgaAttributeDisplayEnabled = source->VgaAttributeDisplayEnabled;
     memcpy(destination->VgaSequencer, source->VgaSequencer, sizeof(source->VgaSequencer));
     memcpy(destination->VgaGraphics, source->VgaGraphics, sizeof(source->VgaGraphics));
     memcpy(destination->VgaCrtc, source->VgaCrtc, sizeof(source->VgaCrtc));
     destination->VgaMiscOutput = source->VgaMiscOutput;
     destination->VgaDacMask = source->VgaDacMask;
+    destination->VgaDacReadMode = source->VgaDacReadMode;
     destination->VideoDirty = TRUE;
 }
 
@@ -1253,7 +1365,7 @@ U32 DosPortIn(DOS_VM *vm, U16 port, unsigned width)
     case 0x0021: byte = vm->PicMasterMask; break;
     case 0x00a1: byte = vm->PicSlaveMask; break;
     case 0x03c6: byte = vm->VgaDacMask; break;
-    case 0x03c7: byte = 0x03u; break;
+    case 0x03c7: byte = vm->VgaDacReadMode ? 0x03u : 0x00u; break;
     case 0x03c8: byte = vm->VgaDacWriteIndex; break;
     case 0x03c9:
         byte = vm->VgaDac[(UINT32)vm->VgaDacReadIndex * 3u +
@@ -1263,17 +1375,27 @@ U32 DosPortIn(DOS_VM *vm, U16 port, unsigned width)
             vm->VgaDacReadIndex++;
         }
         break;
+    case 0x03c2:
+        byte = 0x60u | ((0x06u & (1u << ((vm->VgaMiscOutput >> 2) & 3u))) ? 0x10u : 0);
+        break;
+    case 0x03ca: byte = 0; break; /* Feature control inputs are inactive. */
     case 0x03cc: byte = vm->VgaMiscOutput; break;
+    case 0x03c0:
+        byte = vm->VgaAttributeIndex | (vm->VgaAttributeDisplayEnabled ? 0x20u : 0u);
+        break;
     case 0x03c1:
         byte = vm->VgaAttribute[vm->VgaAttributeIndex % sizeof(vm->VgaAttribute)];
         break;
     case 0x03c5:
         byte = vm->VgaSequencer[vm->VgaSequencerIndex % sizeof(vm->VgaSequencer)];
         break;
+    case 0x03c4: byte = vm->VgaSequencerIndex; break;
+    case 0x03ce: byte = vm->VgaGraphicsIndex; break;
+    case 0x03b4: case 0x03d4: byte = vm->VgaCrtcIndex; break;
     case 0x03cf:
         byte = vm->VgaGraphics[vm->VgaGraphicsIndex % sizeof(vm->VgaGraphics)];
         break;
-    case 0x03d5:
+    case 0x03b5: case 0x03d5:
         byte = vm->VgaCrtc[vm->VgaCrtcIndex % sizeof(vm->VgaCrtc)];
         break;
     case 0x03da: case 0x03ba:
@@ -1496,6 +1618,7 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
     case 0x03c0:
         if (!vm->VgaAttributeDataPhase) {
             vm->VgaAttributeIndex = byte & 0x1fu;
+            vm->VgaAttributeDisplayEnabled = !!(byte & 0x20u);
             vm->VgaAttributeDataPhase = TRUE;
         } else {
             if (vm->VgaAttributeIndex < sizeof(vm->VgaAttribute)) {
@@ -1510,15 +1633,17 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
         break;
     case 0x03c4: vm->VgaSequencerIndex = byte; break;
     case 0x03ce: vm->VgaGraphicsIndex = byte; break;
-    case 0x03d4: vm->VgaCrtcIndex = byte; break;
+    case 0x03b4: case 0x03d4: vm->VgaCrtcIndex = byte; break;
     case 0x03c6: vm->VgaDacMask = byte; vm->VideoDirty = TRUE; break;
     case 0x03c7:
         vm->VgaDacReadIndex = byte;
         vm->VgaDacComponent = 0;
+        vm->VgaDacReadMode = TRUE;
         break;
     case 0x03c8:
         vm->VgaDacWriteIndex = byte;
         vm->VgaDacComponent = 0;
+        vm->VgaDacReadMode = FALSE;
         break;
     case 0x03c9:
       vm->VideoDirty = TRUE;
@@ -1543,7 +1668,7 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
     case 0x03cf:
         vm->VgaGraphics[vm->VgaGraphicsIndex % sizeof(vm->VgaGraphics)] = byte;
         break;
-    case 0x03d5:
+    case 0x03b5: case 0x03d5:
         vm->VideoDirty = TRUE;
         vm->VgaCrtc[vm->VgaCrtcIndex % sizeof(vm->VgaCrtc)] = byte;
         break;
@@ -1723,3 +1848,4 @@ U32 DosVideoRgbPixel(DOS_VM *vm, INT32 x, INT32 y)
     U8 red=vm->VgaDac[at],g=vm->VgaDac[at+1],b=vm->VgaDac[at+2];
     return ((U32)((red<<2)|(red>>4))<<16)|((U32)((g<<2)|(g>>4))<<8)|((b<<2)|(b>>4));
 }
+
