@@ -46,6 +46,9 @@ typedef UINT64 U64;
 #define DOS_IDE_BIOS_TASK_FILE 0x1c80u
 #define DOS_VGA_BIOS_IO_OFFSET 0x1d00u
 #define DOS_VGA_BIOS_IO_DATA 0x1e00u
+#define DOS_PS2_BIOS_IRQ_OFFSET 0x1f00u
+#define DOS_PS2_BIOS_ENABLE_OFFSET 0x1f80u
+#define DOS_PS2_BIOS_DATA 0x4acu
 #define DOS_ENV_SEGMENT 0x0f00u
 #define DOS_ENV_SIZE 0x1000u
 #define CF 1u
@@ -249,6 +252,12 @@ typedef struct _DOS_VM {
   U16 MouseVideoWidth, MouseVideoHeight;
   BOOLEAN MouseInitialized;
   BOOLEAN MouseWindowsVersionProbe;
+  U8 Ps2CommandByte, Ps2WriteCommand, Ps2MouseParameter;
+  U8 Ps2Queue[32], Ps2QueueAux[32], Ps2Head, Ps2Count;
+  U8 Ps2MouseEnabled, Ps2MouseButtons, Ps2MouseRate, Ps2MouseResolution;
+  U8 Ps2MouseRemote, Ps2MouseScaling, Ps2MouseLastByte;
+  U32 Ps2MouseSeq;
+  INT32 Ps2MouseX, Ps2MouseY;
   U8 PicMasterMask, PicSlaveMask;
   U8 PicMasterVectorBase, PicSlaveVectorBase;
   U8 PicMasterInitStep, PicSlaveInitStep;
@@ -500,6 +509,12 @@ BOOLEAN dos_bios_keyboard_service(void);
 BOOLEAN dos_bios_video_service(void);
 U32 dos_bios_buffer_address(DOS_VM *vm, U16 segment, U16 offset, BOOLEAN write);
 void DosMousePoll(DOS_VM *vm);
+void DosPs2Write(DOS_VM *vm, U16 port, U8 value);
+void DosPs2Bios(DOS_VM *vm);
+U8 DosPs2Read(DOS_VM *vm);
+U8 DosPs2Status(DOS_VM *vm);
+U8 DosPs2PendingIrq(DOS_VM *vm);
+
 void DosMouseSetDefaultCursor(DOS_VM *vm);
 void DosMouseInitialize(DOS_VM *vm);
 void DosSerialMousePoll(DOS_VM *vm);
@@ -520,6 +535,7 @@ void DosIdeBiosRead(DOS_VM *vm, U32 lba, BOOLEAN extended);
 void DosVideoSetMode(DOS_VM *vm, U8 mode);
 BOOLEAN DosVideoQueueBiosModeIo(DOS_VM *vm);
 void DosVideoTeletype(DOS_VM *vm, U8 ch);
+void DosVideoWriteGraphicsCharacter(DOS_VM *vm, U8 ch, U8 color, U16 column, U16 row);
 void DosVideoInherit(DOS_VM *destination, const DOS_VM *source);
 void DosVideoSetPaletteRegister(DOS_VM *vm, U8 index, U8 value);
 U8 DosVideoGetPaletteRegister(DOS_VM *vm, U8 index);

@@ -3046,7 +3046,7 @@ static void dos_pic_acknowledge_irq(DOS_VM *vm, U8 irq) {
     U8 bit = (U8)(1u << (irq - 8u));
     vm->PicIrr[1] &= (U8)~bit;
     if (!vm->PicAutoEoi[1]) vm->PicIsr[1] |= bit;
-    vm->PicIrr[0] &= (U8)~(1u << 2);
+    if (!vm->PicIrr[1]) vm->PicIrr[0] &= (U8)~(1u << 2);
     if (!vm->PicAutoEoi[0]) vm->PicIsr[0] |= (U8)(1u << 2);
   }
 }
@@ -3093,6 +3093,26 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
 
   U8 timer_vector = (U8)(vm->PicMasterVectorBase + 0u);
   U8 keyboard_vector = (U8)(vm->PicMasterVectorBase + 1u);
+  if (DosPs2PendingIrq(vm) == 12u) {
+    U8 vector = (U8)(vm->PicSlaveVectorBase + 4u);
+    unsigned irq_width = 16u;
+    U8 master_isr = vm->PicIsr[0], slave_isr = vm->PicIsr[1];
+    if (vm->PicSpecialMask[0]) master_isr &= (U8)~vm->PicMasterMask;
+    if (vm->PicSpecialMask[1]) slave_isr &= (U8)~vm->PicSlaveMask;
+    BOOLEAN unmasked = !(vm->PicMasterMask & 4u) &&
+        !(vm->PicSlaveMask & 0x10u) && !(master_isr & 7u) && !(slave_isr & 0x1fu);
+    if ((vm->PicIrr[0] & 1u) && !(vm->PicMasterMask & 1u)) unmasked = FALSE;
+    if (unmasked && vm->ProtectedMode && pm_irq_installed(vm, vector, &irq_width)) {
+      dos_pic_acknowledge_irq(vm, 12u);
+      return protected_interrupt(vector, 0, irq_width);
+    }
+    if (unmasked && !vm->ProtectedMode && (vm->Flags & 0x200u) &&
+        (rw(0, vector * 4u) || rw(0, vector * 4u + 2u))) {
+      dos_pic_acknowledge_irq(vm, 12u);
+      dos_deliver_real_irq(vector);
+      return 1;
+    }
+  }
   U8 serial2_vector = (U8)(vm->PicMasterVectorBase + 3u);
   U8 serial_vector = (U8)(vm->PicMasterVectorBase + 4u);
   if (vm->ProtectedMode) {
@@ -3112,7 +3132,7 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
       return protected_interrupt(timer_vector, 0, irq_width);
     }
     if (pm_irq_installed(vm, keyboard_vector, &irq_width) &&
-        !(vm->PicMasterMask & 0x02u) && !(in_service & 0x03u) && !vm->KeyboardDataReady) {
+        !(vm->PicMasterMask & 0x02u) && !(in_service & 0x03u) && !vm->KeyboardDataReady && !vm->Ps2Count) {
       UINT32 event;
       while (DosReadKey(vm, &event)) {
         if (event & KBD_INPUT_CHARACTER) continue;
@@ -3152,7 +3172,7 @@ static int dos_dispatch_hardware(DOS_VM *vm) {
       dos_deliver_real_irq(timer_vector);
       return 1;
     }
-    if (!(vm->PicMasterMask & 0x02u) &&
+    if (!(vm->PicMasterMask & 0x02u) && !vm->Ps2Count &&
         (rw(0, keyboard_vector * 4u) || rw(0, keyboard_vector * 4u + 2u))) {
       UINT32 event;
       while (DosReadKey(vm, &event)) {
@@ -3494,6 +3514,8 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
       vm->Segments[CS] == DOS_BUILTIN_SEGMENT &&
       (vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x10) ||
        vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x13) ||
+       (vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x15) &&
+        (vm->Registers[AX] >> 8) == 0xc2u) ||
        vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x16))) {
     U32 frame_flags = (U16)(pm_stack_pointer(vm) + 4u);
     U16 saved_flags = (U16)pm_read(vm, SS, frame_flags, 16u);
@@ -3512,6 +3534,13 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
                vm->IdeTaskFile + 2, 5u);
         bios_io_offset = DOS_IDE_BIOS_IO_OFFSET;
       }
+    } else if (vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x15)) {
+      BOOLEAN enabling = vm->Registers[AX] == 0xc200u &&
+                         (vm->Registers[BX] >> 8) == 1u;
+      DosPs2Bios(vm);
+      result_mask = CF;
+      if (enabling && !(vm->Flags & CF))
+        bios_io_offset = DOS_PS2_BIOS_ENABLE_OFFSET;
     } else if (vm->CurrentInstructionIp == DOS_BUILTIN_OFFSET(0x16)) {
       U8 function = (U8)(vm->Registers[AX] >> 8);
       dos_bios_keyboard_service();
@@ -4492,6 +4521,25 @@ static __attribute__((always_inline)) inline void step_protected(DOS_VM *vm) {
   }
   if (op == 0xdd) {
     PM_MOD m = pm_decode(vm, segment_override, address32);
+    if (!m.is_reg && m.reg == 0) { /* FLD m64fp */
+      U64 value = 0;
+      for (unsigned i = 0; i < sizeof(value); i++) {
+        U32 physical;
+        if (m.offset > 0xffffffffu - i ||
+            !protected_linear(vm, m.segment, m.offset + i, 1u, 0, 0,
+                              &physical)) {
+          if (!vm->PendingException)
+            queue_protected_fault(vm, m.segment == SS ? 12u : 13u, 0u);
+          return;
+        }
+        value |= (U64)vm->Memory[physical] << (i * 8u);
+      }
+      if (!vm->FpuInitialized) x87_initialize(vm);
+      x87_apply_control(vm);
+      __asm__ volatile("fldl %0" : : "m"(value) : "memory");
+      x87_capture_status(vm);
+      return;
+    }
     if (!m.is_reg && m.reg == 7) { /* FNSTSW m16 */
       pm_write_rm(vm, m, 16, vm->FpuStatus);
       return;
@@ -7968,6 +8016,25 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
   }
   case 0x0f: {
     U8 extension = fetch8();
+    if (extension == 0xb2u || extension == 0xb4u || extension == 0xb5u) {
+      MOD m = decode(override, address32);
+      if (m.mod == 3) {
+        if (dos_has_guest_interrupt_handler(6u)) {
+          ip = instruction_ip;
+          dos_int(6);
+        } else fail("DOS: invalid far pointer\r\n");
+        return;
+      }
+      U32 offset = operand32 ? read32(m.segment, m.off) : rw(m.segment, m.off);
+      U32 selector_offset = m.off + (operand32 ? 4u : 2u);
+      if (!address32) selector_offset = (U16)selector_offset;
+      U16 selector = rw(m.segment, selector_offset);
+      r[m.reg] = (U16)offset;
+      if (operand32) r32[m.reg] = offset;
+      seg[extension == 0xb2u ? SS : extension == 0xb4u ? FS : GS] = selector;
+      if (extension == 0xb2u) vm->InterruptShadow = 1;
+      return;
+    }
     if (extension == 0x06u) { /* CLTS */
       vm->Cr0 &= ~0x08u;
       return;
@@ -9057,7 +9124,8 @@ static __attribute__((always_inline)) inline void step_vm_body(DOS_VM *vm) {
     alu(4, get8(0), fetch8(), 8);
     return;
   case 0xa9:
-    alu(4, r[AX], fetch16(), 16);
+    if (operand32) alu32(4, r32[AX], fetch32());
+    else alu(4, r[AX], fetch16(), 16);
     return;
   case 0xc2: {
     U16 n = fetch16();

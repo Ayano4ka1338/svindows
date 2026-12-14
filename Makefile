@@ -670,7 +670,7 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	mcopy -i $(INITRD) user/d/win3x.bat ::DOS/WIN3X.BAT
 	mcopy -i $(INITRD) user/d/win7x.bat ::DOS/WIN7X.BAT
 	mcopy -i $(INITRD) user/d/win2.x.img ::
-	mcopy -i $(INITRD) ~/Downloads/dos/win95/128.img ::
+	#mcopy -i $(INITRD) ~/Downloads/dos/win95/128.img ::
 	mcopy -i $(INITRD) user/d/xwin/XWIN.EXE ::WINDOWS3/XWIN.EXE
 	mmd -i $(INITRD) ::TESTS
 	mcopy -i $(INITRD) $(BUILD)/dos-tests/COMSMOKE.COM ::TESTS/COMSMOKE.COM

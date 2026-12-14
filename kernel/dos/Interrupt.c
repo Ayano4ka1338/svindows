@@ -2088,6 +2088,13 @@ BOOLEAN dos_bios_video_service(void) {
   if (ah == 0x09 || ah == 0x0a) {
     U16 page = (U16)(r[BX] >> 8) & 7u;
     U16 cursor = rw(0, (U16)(0x450u + page * 2u));
+    if (current()->VideoMode == 0x13u) {
+      U32 cell = (U32)(cursor >> 8) * 40u + (cursor & 0xffu);
+      for (U32 i = 0; i < r[CX] && cell + i < 1000u; i++)
+        DosVideoWriteGraphicsCharacter(current(), (U8)r[AX], (U8)r[BX],
+                                      (U16)((cell + i) % 40u), (U16)((cell + i) / 40u));
+      return TRUE;
+    }
     U32 cell = (U32)(cursor >> 8) * 80u + (cursor & 0xffu);
     U32 base = 0xb8000u + (U32)page * 4096u;
     for (U32 i = 0; i < r[CX] && cell + i < 2000u; i++) {
@@ -2874,7 +2881,7 @@ static void dos_int_dispatch(U8 n) {
   if (n == 0x10 && dos_bios_video_service()) return;
   if (n == 0x11) {
     /* BIOS equipment word: one floppy, EGA/VGA display, no extra cards. */
-    r[AX] = 0x0001u;
+    r[AX] = current()->BootDisk ? rw(0, 0x410u) : 0x0001u;
     return;
   }
   if (n == 0x12) {
@@ -2905,6 +2912,10 @@ static void dos_int_dispatch(U8 n) {
      * physical RAM. */
     DOS_VM *vm = current();
     U8 ah = get8(4), al = get8(0);
+    if (ah == 0xc2u && vm->BootDisk && vm->BootDrive >= 0x80u) {
+      DosPs2Bios(vm);
+      return;
+    }
     if (ah == 0x88) {
       U32 extended_kib = MEM_SIZE > 0x100000u
                              ? (MEM_SIZE - 0x100000u) / 1024u : 0;

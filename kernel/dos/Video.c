@@ -12,17 +12,6 @@ static U16 dos_video_ymap[DOS_VIDEO_SCALE_MAX];
 static U32 dos_video_map_width, dos_video_map_height;
 static U32 dos_video_map_source_width, dos_video_map_source_height;
 
-static const U16 dos_video_cp437[128] = {
-  0x00c7,0x00fc,0x00e9,0x00e2,0x00e4,0x00e0,0x00e5,0x00e7,0x00ea,0x00eb,0x00e8,0x00ef,0x00ee,0x00ec,0x00c4,0x00c5,
-  0x00c9,0x00e6,0x00c6,0x00f4,0x00f6,0x00f2,0x00fb,0x00f9,0x00ff,0x00d6,0x00dc,0x00a2,0x00a3,0x00a5,0x20a7,0x0192,
-  0x00e1,0x00ed,0x00f3,0x00fa,0x00f1,0x00d1,0x00aa,0x00ba,0x00bf,0x2310,0x00ac,0x00bd,0x00bc,0x00a1,0x00ab,0x00bb,
-  0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,0x2555,0x2563,0x2551,0x2557,0x255d,0x255c,0x255b,0x2510,
-  0x2514,0x2534,0x252c,0x251c,0x2500,0x253c,0x255e,0x255f,0x255a,0x2554,0x2569,0x2566,0x2560,0x2550,0x256c,0x2567,
-  0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256b,0x256a,0x2518,0x250c,0x2588,0x2584,0x258c,0x2590,0x2580,
-  0x03b1,0x00df,0x0393,0x03c0,0x03a3,0x03c3,0x00b5,0x03c4,0x03a6,0x0398,0x03a9,0x03b4,0x221e,0x03c6,0x03b5,0x2229,
-  0x2261,0x00b1,0x2265,0x2264,0x2320,0x2321,0x00f7,0x2248,0x00b0,0x2219,0x00b7,0x221a,0x207f,0x00b2,0x25a0,0x00a0
-};
-
 typedef struct _DOS_TEXT_LAYOUT {
     DOS_VM *Vm;
     U32 Start, Columns, Rows, CellWidth, CellHeight;
@@ -104,33 +93,14 @@ static int dos_video_prepare_scale_map(U32 source_width, U32 source_height,
     return 1;
 }
 
-/* BIOS font tables stay available to DOS clients; the displayed text itself
- * is rasterized directly from Svindows' shared UI face below. */
+/* Fixed VGA ROM fonts are shared by BIOS clients and text scanout. */
+#include "BiosFonts.inc"
+
 void DosVideoInitializeFonts(DOS_VM *vm) {
     if (vm->BiosFontsReady) return;
-    static const unsigned heights[] = {16,14,8};
-    for (unsigned table = 0; table < 3; table++) {
-      unsigned height = heights[table];
-      for (unsigned ch = 0; ch < 256; ch++) {
-        U32 cp = ch < 128 ? ch : dos_video_cp437[ch - 128];
-        const GFX_FONT_GLYPH *g = GfxUiGlyphForFace(&SvUiFontUiFace, cp);
-        if (!g) g = GfxUiGlyphForFace(&SvUiFontUiFace, '?');
-        for (unsigned row = 0; row < height; row++) {
-          U8 bits = 0;
-          if (g && ch >= 32) {
-            int y = (int)(row * SvUiFontUiFace.LineHeight / height) -
-                    (SvUiFontUiFace.Ascent - g->BearingY);
-            for (unsigned x = 0; x < 8; x++) {
-              int sx = (int)(x * g->Advance / 8u) - g->BearingX;
-              if (sx >= 0 && sx < g->Width && y >= 0 && y < g->Height &&
-                  SvUiFontUiFace.Pixels[g->Offset + y * g->Width + sx] >= 128)
-                bits |= 0x80u >> x;
-            }
-          }
-          vm->Memory[0xc0000u + table * 0x1000u + ch * height + row] = bits;
-        }
-      }
-    }
+    memcpy(vm->Memory + 0xc0000u, dos_bios_font16, sizeof(dos_bios_font16));
+    memcpy(vm->Memory + 0xc1000u, dos_bios_font14, sizeof(dos_bios_font14));
+    memcpy(vm->Memory + 0xc2000u, dos_bios_font8, sizeof(dos_bios_font8));
     vm->Memory[0x1f * 4] = 0; vm->Memory[0x1f * 4 + 1] = 0x24;
     vm->Memory[0x1f * 4 + 2] = 0; vm->Memory[0x1f * 4 + 3] = 0xc0;
     vm->Memory[0x43 * 4] = vm->Memory[0x43 * 4 + 1] = 0;
@@ -425,17 +395,10 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
      * VGA memory. Keep the request separate from the mode stored in the BDA. */
     BOOLEAN preserve_display = !!(mode & 0x80u);
     U8 previous_mode = vm->VideoMode;
-    U8 previous_display_mode = vm->VideoDisplayMode;
     U8 requested_mode = mode & 0x7fu;
-    /* The Windows 95 logo first requests mode 13h with bit 7 set while DOS
-     * is in text mode: preserve VRAM, but still program graphics scanout.
-     * Later DOS 7 requests text mode with bit 7 set to restore the DOS view
-     * while leaving that Mode X scanout visible. */
-    BOOLEAN preserve_scanout = vm->BootDisk && preserve_display && requested_mode <= 3u &&
-                               previous_display_mode == 0x13u;
     vm->VideoDirty = TRUE;
     vm->VideoMode = requested_mode;
-    vm->VideoDisplayMode = preserve_scanout ? previous_display_mode : requested_mode;
+    vm->VideoDisplayMode = requested_mode;
     /* BIOS clients also inspect the data area directly. In particular the
      * Windows keyboard hook delegates to BIOS in text modes (BDA 0040:49). */
     vm->Memory[0x449u] = vm->VideoMode;
@@ -461,14 +424,9 @@ void DosVideoSetMode(DOS_VM *vm, U8 mode)
         KeLog("[dos-vga] video mode=%02x\n", vm->VideoMode);
     }
 
-    /* A mode-preserving BIOS call changes the DOS-visible mode but must leave
-     * VGA scanout state intact. DOS 7 uses this to keep its logo visible while
-     * switching its logical mode back to text mode. */
-    if (!preserve_scanout)
-        dos_vga_program_mode(vm, requested_mode);
-    if (preserve_scanout) {
-        /* Keep palette, sequencer, CRTC and framebuffer unchanged. */
-    } else if (vm->VideoMode == 0x13u) {
+    /* AL bit 7 preserves VRAM, not the previous mode's scanout registers. */
+    dos_vga_program_mode(vm, requested_mode);
+    if (vm->VideoMode == 0x13u) {
         vm->VgaSequencer[2] = 0x0fu;
         vm->VgaSequencer[4] = 0x0eu;
         if (!preserve_display) {
@@ -780,6 +738,21 @@ static void dos_video_draw_mouse_cursor(DOS_VM *vm, U32 left, U32 top,
     }
 }
 
+/* BIOS character output in the packed 256-color graphics mode. */
+void DosVideoWriteGraphicsCharacter(DOS_VM *vm, U8 ch, U8 color,
+                                    U16 column, U16 row) {
+    if (!vm || vm->VideoMode != 0x13u || column >= 40u || row >= 25u) return;
+    DosVideoInitializeFonts(vm);
+    for (U32 y = 0; y < 8u; y++) {
+        U8 bits = vm->Memory[0xc2000u + (U32)ch * 8u + y];
+        for (U32 x = 0; x < 8u; x++) {
+            U32 offset = ((U32)row * 8u + y) * 320u + (U32)column * 8u + x;
+            DosVideoWriteMemory(vm, VGA_MEMORY_BASE + offset,
+                                bits & (0x80u >> x) ? color : 0u);
+        }
+    }
+}
+
 /* BIOS INT 10h AH=0Eh / DOS console output. Windows 95's VMM protection
  * error stub switches to text mode 3 and prints its message through the
  * ordinary DOS console path; without this the text only reaches the host
@@ -787,6 +760,30 @@ static void dos_video_draw_mouse_cursor(DOS_VM *vm, U32 left, U32 top,
 void DosVideoTeletype(DOS_VM *vm, U8 ch)
 {
     if (!vm || !vm->Memory) return;
+    if (vm->VideoMode == 0x13u) {
+        U32 at = 0x450u;
+        U16 column = vm->Memory[at], row = vm->Memory[at + 1u];
+        if (column >= 40u) column = 0;
+        if (row >= 25u) row = 24u;
+        if (ch == '\r') column = 0;
+        else if (ch == '\n') row++;
+        else if (ch == '\b') { if (column) column--; }
+        else if (ch != '\a') {
+            DosVideoWriteGraphicsCharacter(vm, ch, 7u, column, row);
+            if (++column == 40u) { column = 0; row++; }
+        }
+        if (row >= 25u) {
+            for (U32 offset = 0; offset < 320u * 192u; offset++)
+                DosVideoWriteMemory(vm, VGA_MEMORY_BASE + offset,
+                    DosVideoReadMemory(vm, VGA_MEMORY_BASE + offset + 320u * 8u));
+            for (U32 offset = 320u * 192u; offset < 64000u; offset++)
+                DosVideoWriteMemory(vm, VGA_MEMORY_BASE + offset, 0);
+            row = 24u;
+        }
+        vm->Memory[at] = (U8)column; vm->Memory[at + 1u] = (U8)row;
+        vm->VideoDirty = TRUE;
+        return;
+    }
     if (vm->VideoMode > 3u && vm->VideoMode != 7u) return;
 
     U32 base = vm->VideoMode == 7u ? 0xb0000u : 0xb8000u;
@@ -1350,8 +1347,8 @@ U32 DosPortIn(DOS_VM *vm, U16 port, unsigned width)
     case 0x008c: case 0x008d: case 0x008e: case 0x008f:
         byte = vm->DmaPageRegisters[port - 0x80u];
         break;
-    case 0x0060: byte = dos_keyboard_read(vm); break;
-    case 0x0064: byte = (vm->KeyboardDataReady || DosKeyAvailable(vm)) ? 0x01u : 0x00u; break;
+    case 0x0060: byte = vm->BootDisk && vm->Ps2Count ? DosPs2Read(vm) : dos_keyboard_read(vm); break;
+    case 0x0064: byte = vm->BootDisk && vm->Ps2Count ? DosPs2Status(vm) : (vm->KeyboardDataReady || DosKeyAvailable(vm)) ? 0x01u : 0x00u; break;
     case 0x0061: byte = vm->VgaSpeakerControl; break;
     case 0x0040: byte = dos_pit_read(vm); break;
     case 0x0041: byte = dos_pit1_read(vm); break;
@@ -1567,8 +1564,9 @@ void DosPortOut(DOS_VM *vm, U16 port, U32 value, unsigned width)
     case 0x008c: case 0x008d: case 0x008e: case 0x008f:
         vm->DmaPageRegisters[port - 0x80u] = byte;
         break;
-    case 0x0060: /* 8042 command/data port: acknowledge, do not control host */
+    case 0x0060: /* Commands affect only the guest controller. */
     case 0x0064:
+        if (vm->BootDisk) DosPs2Write(vm, port, byte);
         break;
     case 0x0061: vm->VgaSpeakerControl = byte; break;
     case 0x0020: case 0x00a0: {

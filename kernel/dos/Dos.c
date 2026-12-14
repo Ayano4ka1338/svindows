@@ -493,12 +493,22 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
     if (!floppy_image) {
       extern const U8 DosIdeBiosIoStart[], DosIdeBiosIoEnd[];
       extern const U8 DosVgaBiosIoStart[], DosVgaBiosIoEnd[];
+      extern const U8 DosPs2BiosIrqStart[], DosPs2BiosIrqEnd[];
+      extern const U8 DosPs2BiosEnableStart[], DosPs2BiosEnableEnd[];
       U32 rom = (U32)DOS_BUILTIN_SEGMENT << 4;
       DosIdeReset(vm);
       memcpy(vm->Memory + rom + DOS_IDE_BIOS_IO_OFFSET,
              DosIdeBiosIoStart, DosIdeBiosIoEnd - DosIdeBiosIoStart);
       memcpy(vm->Memory + rom + DOS_VGA_BIOS_IO_OFFSET,
              DosVgaBiosIoStart, DosVgaBiosIoEnd - DosVgaBiosIoStart);
+      memcpy(vm->Memory + rom + DOS_PS2_BIOS_IRQ_OFFSET,
+             DosPs2BiosIrqStart, DosPs2BiosIrqEnd - DosPs2BiosIrqStart);
+      memcpy(vm->Memory + rom + DOS_PS2_BIOS_ENABLE_OFFSET,
+             DosPs2BiosEnableStart, DosPs2BiosEnableEnd - DosPs2BiosEnableStart);
+      ww(0, 0x74u * 4u, DOS_PS2_BIOS_IRQ_OFFSET);
+      ww(0, 0x74u * 4u + 2u, DOS_BUILTIN_SEGMENT);
+      vm->Memory[rom + DOS_BUILTIN_OFFSET(0x15)] = 0x90u;
+      vm->Memory[rom + DOS_BUILTIN_OFFSET(0x15) + 1u] = 0xcfu;
     }
     if (floppy_image) {
       U16 bpb_sectors = (U16)(image[24] | ((U16)image[25] << 8));
@@ -557,7 +567,8 @@ NTSTATUS DosCreateVm(UINT8 *image, SIZE_T size, const char *command,
      * two even when only one image is attached. Windows 95 IOS consults the
      * BDA separately from INT 13h/AH=08 while enumerating storage devices. */
     vm->Memory[0x475u] = floppy_image ? 0u : 2u;
-    if (floppy_image) vm->Memory[0x410u] |= 0x01u; /* floppy installed */
+    vm->Memory[0x410u] |= 0x01u; /* BIOS equipment word: one floppy */
+    if (!floppy_image) vm->Memory[0x410u] |= 0x04u; /* PS/2 pointing device */
     ok = TRUE;
     KeLog("[dos] DOSBox-compatible raw boot: %u sectors, CHS %u/%u/%u, DL=%02x SS:SP=%04x:%04x CX=%04x\n",
           vm->BootDiskSectors, vm->BootDiskCylinders,
