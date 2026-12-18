@@ -141,14 +141,29 @@ static BYTE *res_mui_base(BYTE *module)
 
     char path[260];
     DWORD n = GetModuleFileNameA((HANDLE)module, path, sizeof(path));
-    if (!n || n >= sizeof(path) - 5)
+    if (!n || n >= sizeof(path) - 12)
         return 0;
 
-    /* Keep the executable's directory: localized resource files sit beside
-     * the image, including when the app lives outside the volume root. */
+    /* A module's MUI resources live in the active language directory. Keep the
+     * executable's directory too, so C:\windows7\mspaint.exe can find either
+     * C:\windows7\en-US\mspaint.exe.mui or its legacy adjacent copy. */
     char name[260];
     DWORD j = 0;
-    for (DWORD i = 0; i < n && j < sizeof(name) - 5; i++)
+    DWORD slash = n;
+    while (slash && path[slash - 1] != '\\' && path[slash - 1] != '/')
+        --slash;
+    BOOL already_mui = n >= 4 && path[n - 4] == '.' &&
+                       (path[n - 3] == 'm' || path[n - 3] == 'M') &&
+                       (path[n - 2] == 'u' || path[n - 2] == 'U') &&
+                       (path[n - 1] == 'i' || path[n - 1] == 'I');
+    if (already_mui)
+        return 0;
+    for (DWORD i = 0; i < slash; ++i)
+        name[j++] = path[i];
+    static const char language_dir[] = "en-US\\";
+    for (DWORD i = 0; i < sizeof(language_dir) - 1; ++i)
+        name[j++] = language_dir[i];
+    for (DWORD i = slash; i < n; ++i)
         name[j++] = path[i];
     name[j++] = '.'; name[j++] = 'm'; name[j++] = 'u'; name[j++] = 'i';
     name[j] = 0;
@@ -158,6 +173,16 @@ static BYTE *res_mui_base(BYTE *module)
      * which is what LOAD_LIBRARY_AS_DATAFILE means on Windows. */
     cached_module = module;
     cached_mui = (BYTE *)NtLoadLibrary(name);
+    if (!cached_mui) {
+        /* Preserve the adjacent MUI convention for user files and older
+         * application bundles that don't use per-language directories. */
+        DWORD j = 0;
+        for (DWORD i = 0; i < n; ++i)
+            name[j++] = path[i];
+        name[j++] = '.'; name[j++] = 'm'; name[j++] = 'u'; name[j++] = 'i';
+        name[j] = 0;
+        cached_mui = (BYTE *)NtLoadLibrary(name);
+    }
     tried = 1;
     return cached_mui;
 }
@@ -169,7 +194,7 @@ static void res_trace_find(const void *module, const void *own,
 {
     extern long NtDisplayString(const char *text);
     static int traced;
-    if (traced >= 4)
+    if (traced >= 128)
         return;
     traced++;
     static const char hex[] = "0123456789abcdef";
@@ -212,6 +237,40 @@ __declspec(dllexport) HANDLE FindResourceW(HANDLE module, const WCHAR *name,
                                            const WCHAR *type)
 {
     return FindResourceExW(module, type, name, 0);
+}
+
+__declspec(dllexport) HANDLE FindResourceA(HANDLE module, const char *name,
+                                          const char *type)
+{
+    const char *keys[] = {name, type};
+    const WCHAR *wide[2] = {0};
+    WCHAR *allocated[2] = {0};
+    HANDLE heap = GetProcessHeap();
+    HANDLE resource = 0;
+    DWORD error = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if ((ULONGLONG)keys[i] <= 0xffffu) {
+            wide[i] = (const WCHAR *)keys[i];
+            continue;
+        }
+        int count = MultiByteToWideChar(0, 0, keys[i], -1, 0, 0);
+        if (count <= 0) { error = GetLastError(); break; }
+        allocated[i] = HeapAlloc(heap, 0, (SIZE_T)count * sizeof(WCHAR));
+        if (!allocated[i]) { error = 8; break; }
+        if (!MultiByteToWideChar(0, 0, keys[i], -1, allocated[i], count)) {
+            error = GetLastError();
+            break;
+        }
+        wide[i] = allocated[i];
+    }
+    if (!error) {
+        resource = FindResourceW(module, wide[0], wide[1]);
+        if (!resource) error = GetLastError();
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        if (allocated[i]) HeapFree(heap, 0, allocated[i]);
+    if (error) SetLastError(error);
+    return resource;
 }
 
 /* LoadResource turns the directory entry FindResource returned into the
@@ -353,6 +412,14 @@ __declspec(dllexport) BOOL GlobalUnlock(void *h)
     (void)h;
     return 1;
 }
+
+__declspec(dllexport) void *GlobalHandle(const void *p)
+{
+    if(!p||HeapSize(GetProcessHeap(),0,p)==(SIZE_T)-1){SetLastError(6);return 0;}
+    return (void *)p;
+}
+__declspec(dllexport) UINT GlobalFlags(const void *p)
+{ return p&&HeapSize(GetProcessHeap(),0,p)!=(SIZE_T)-1?0:0x8000u; }
 
 /* ------------------------------------------------------------------ */
 /* String comparison and misc helpers                                  */

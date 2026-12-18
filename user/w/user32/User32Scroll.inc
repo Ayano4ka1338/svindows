@@ -33,6 +33,44 @@ USER32_API int SetScrollPos(HWND hwnd, int bar, int pos, BOOL redraw)
     return previous;
 }
 
+USER32_API int GetScrollPos(HWND hwnd,int bar)
+{
+    if(bar==2)return (int)SendMessageW(hwnd,0x00e1 /* SBM_GETPOS */,0,0);
+    SV_SCROLL_STATE *scroll=window_scroll(hwnd,bar);
+    return scroll?scroll->Position:0;
+}
+
+USER32_API BOOL SetScrollRange(HWND hwnd,int bar,int minimum,int maximum,BOOL redraw)
+{
+    if(bar==2){SendMessageW(hwnd,0x00e2 /* SBM_SETRANGE */,minimum,maximum);return TRUE;}
+    SV_SCROLL_STATE *scroll=window_scroll(hwnd,bar);if(!scroll)return FALSE;
+    scroll->Min=minimum;scroll->Max=maximum>=minimum?maximum:minimum;
+    set_scroll_position(scroll,scroll->Position);
+    if(redraw)InvalidateRect(hwnd,0,FALSE);
+    return TRUE;
+}
+
+USER32_API BOOL GetScrollRange(HWND hwnd,int bar,int *minimum,int *maximum)
+{
+    if(bar==2){if(minimum)*minimum=(int)SendMessageW(hwnd,0x00e3 /* SBM_GETRANGE */,0,(LPARAM)maximum);return TRUE;}
+    SV_SCROLL_STATE *scroll=window_scroll(hwnd,bar);if(!scroll)return FALSE;
+    if(minimum)*minimum=scroll->Min;if(maximum)*maximum=scroll->Max;return TRUE;
+}
+
+USER32_API BOOL ShowScrollBar(HWND hwnd,int bar,BOOL show)
+{
+    (void)show;
+    if(bar==2)return TRUE;
+    if(!window_scroll(hwnd,bar))return FALSE;
+    InvalidateRect(hwnd,0,FALSE);return TRUE;
+}
+
+USER32_API BOOL ScrollWindow(HWND hwnd,int dx,int dy,const RECT *scroll,const RECT *clip)
+{
+    (void)dx;(void)dy;(void)scroll;(void)clip;
+    return InvalidateRect(hwnd,0,FALSE);
+}
+
 USER32_API int SetScrollInfo(HWND hwnd, int bar, const SV_SCROLLINFO *info, BOOL redraw)
 {
     if (!info || info->Size != sizeof(*info)) return 0;
@@ -68,5 +106,15 @@ USER32_API BOOL GetScrollInfo(HWND hwnd, int bar, SV_SCROLLINFO *info)
     if (mask & 2) info->Page = scroll->Page;
     if (mask & 4) info->Position = scroll->Position;
     if (mask & 0x10) info->TrackPosition = scroll->Position;
+    return TRUE;
+}
+
+USER32_API BOOL EnableScrollBar(HWND hwnd, UINT bar, UINT arrows)
+{
+    if (bar > 1 || arrows > 3) { SetLastError(87); return FALSE; }
+    SV_SCROLL_STATE *scroll=window_scroll(hwnd,(int)bar);
+    if (!scroll) { SetLastError(1400); return FALSE; }
+    scroll->Enabled=arrows==0;
+    InvalidateRect(hwnd,0,FALSE);
     return TRUE;
 }

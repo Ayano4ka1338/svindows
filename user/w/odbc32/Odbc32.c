@@ -1,0 +1,10 @@
+/* MFC links against a small ODBC surface even when the application does not
+ * use database connectivity. Unsupported SQL calls report SQL_ERROR. */
+#define ODBC_STUB(n) __declspec(dllexport) int OdbcStub##n(void) { return -1; }
+ODBC_STUB(1) ODBC_STUB(2) ODBC_STUB(3) ODBC_STUB(4) ODBC_STUB(5)
+ODBC_STUB(8) ODBC_STUB(9) ODBC_STUB(10) ODBC_STUB(11) ODBC_STUB(12)
+ODBC_STUB(13) ODBC_STUB(14) ODBC_STUB(15) ODBC_STUB(16) ODBC_STUB(17)
+ODBC_STUB(18) ODBC_STUB(19) ODBC_STUB(20) ODBC_STUB(23) ODBC_STUB(41)
+ODBC_STUB(43) ODBC_STUB(44) ODBC_STUB(45) ODBC_STUB(46) ODBC_STUB(48)
+ODBC_STUB(49) ODBC_STUB(50) ODBC_STUB(51) ODBC_STUB(59) ODBC_STUB(61)
+ODBC_STUB(68) ODBC_STUB(72)

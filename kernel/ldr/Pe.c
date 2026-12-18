@@ -24,6 +24,7 @@
  * and breaks import cycles. */
 typedef struct _LDR_LOADED {
     char    Name[32];
+    char    Path[260];
     UINT64  Base;
     UINT64  Dependencies; /* bit i: this module imports g_loaded[i] */
     BOOLEAN Valid;

@@ -7,6 +7,17 @@ __declspec(dllimport) DWORD SizeofResource(HINSTANCE,HANDLE);
 typedef struct { WORD Flags, Key, Command, Reserved; } SV_RESOURCE_ACCEL;
 typedef struct { HINSTANCE Instance; HANDLE Resource; const SV_RESOURCE_ACCEL *Entries; UINT Count; } SV_ACCEL_TABLE;
 static SV_ACCEL_TABLE g_sv_accels[32];
+typedef struct { BYTE Flags; WORD Key,Command; } SV_PUBLIC_ACCEL;
+
+USER32_API int CopyAcceleratorTableW(HACCEL accel,SV_PUBLIC_ACCEL *out,int capacity)
+{
+    SV_ACCEL_TABLE *table=0;
+    for(UINT i=0;i<32;i++)if(accel==(HACCEL)&g_sv_accels[i]&&g_sv_accels[i].Resource){table=&g_sv_accels[i];break;}
+    if(!table||capacity<0||(!out&&capacity))return 0;
+    int count=(int)table->Count;if(out&&capacity<count)count=capacity;
+    for(int i=0;i<count;i++){out[i].Flags=(BYTE)table->Entries[i].Flags;out[i].Key=table->Entries[i].Key;out[i].Command=table->Entries[i].Command;}
+    return (int)table->Count;
+}
 
 USER32_API HACCEL LoadAcceleratorsW(HINSTANCE instance, const WCHAR *name)
 {

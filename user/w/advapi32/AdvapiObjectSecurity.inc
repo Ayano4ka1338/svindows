@@ -1,6 +1,18 @@
 /* The object manager does not store or enforce per-object ACLs yet.
  * Report the unavailable operation instead of returning an invented ACL. */
 #define SECURITY_NOT_SUPPORTED 50u
+__declspec(dllexport) int SetFileSecurityW(const WCHAR *name,
+    DWORD information, void *descriptor)
+{
+    (void)name;(void)information;(void)descriptor;
+    SetLastError(SECURITY_NOT_SUPPORTED);return 0;
+}
+__declspec(dllexport) DWORD GetFileSecurityW(const WCHAR *name,
+    DWORD information, void *descriptor, DWORD length, DWORD *needed)
+{
+    (void)name;(void)information;(void)descriptor;(void)length;
+    if(needed)*needed=0;SetLastError(SECURITY_NOT_SUPPORTED);return 0;
+}
 
 __declspec(dllexport) DWORD GetSecurityInfo(HANDLE object, DWORD object_type,
     DWORD information, void **owner, void **group, void **dacl, void **sacl,

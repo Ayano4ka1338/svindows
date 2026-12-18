@@ -33,6 +33,8 @@ UINT64 NtGdiCreateSolidBrush(UINT64 *a)
         return 0;
     object->u.Brush.Color = (UINT32)a[0];
     object->u.Brush.Hollow = FALSE;
+    /* Svindows' stock DC_BRUSH reads the color from the selected DC. */
+    object->u.Brush.UseDcColor = a[1] == 0xffffffffu;
     return handle;
 }
 
@@ -121,6 +123,9 @@ UINT64 NtGdiDeleteObjectApp(UINT64 *a)
         W32K_DC *dc = &g_gdi_objects[i].u.Dc;
         if (dc->SelectedBitmap == a[0] || dc->SelectedBrush == a[0] ||
             dc->SelectedPen == a[0] || dc->SelectedFont == a[0]) return 0;
+        for (const W32K_SAVED_DC *state = dc->Saved; state; state = state->Next)
+            if (state->Bitmap == a[0] || state->Brush == a[0] ||
+                state->Pen == a[0] || state->Font == a[0]) return 0;
     }
     gdi_free(a[0]);
     return 1;
@@ -128,6 +133,68 @@ UINT64 NtGdiDeleteObjectApp(UINT64 *a)
 
 UINT64 NtGdiFlush(UINT64 *a)
 {
+    return 1;
+}
+
+UINT64 SvNtGdiSaveDC(UINT64 *a)
+{
+    W32K_DC *dc = dc_from_handle(a[0]);
+    UINT64 attr = dc_attr(a[0]);
+    if (!dc || !attr || (dc->Saved && dc->Saved->Level >= 256)) return 0;
+    W32K_SAVED_DC *state = ExAllocatePoolWithTag(NonPagedPool, sizeof(*state),
+                                                 'sDcG');
+    if (!state) return 0;
+    *state = (W32K_SAVED_DC){
+        .Next = dc->Saved, .Level = dc->Saved ? dc->Saved->Level + 1 : 1,
+        .ViewX = dc->ViewX, .ViewY = dc->ViewY, .CurX = dc->CurX, .CurY = dc->CurY,
+        .AppClip = dc->AppClip, .HasAppClip = dc->HasAppClip,
+        .Brush = dc->SelectedBrush, .Pen = dc->SelectedPen,
+        .Font = dc->SelectedFont, .Bitmap = dc->SelectedBitmap,
+    };
+    memcpy(state->Attr, (const void *)(attr + DCATTR_CRBACKGND), sizeof(state->Attr));
+    dc->Saved = state;
+    return state->Level;
+}
+
+UINT64 SvNtGdiRestoreDC(UINT64 *a)
+{
+    W32K_DC *dc = dc_from_handle(a[0]);
+    UINT64 attr = dc_attr(a[0]);
+    if (!dc || !attr || !dc->Saved ||
+        !MmProbeForWrite(a[3], sizeof(W32K_CLIP_RECT) + sizeof(UINT32)))
+        return 0;
+    INT64 level = (INT32)a[1];
+    if (level < 0) level += dc->Saved->Level + 1;
+    if (level <= 0 || level > dc->Saved->Level) return 0;
+    const W32K_SAVED_DC *state = dc->Saved;
+    while (state->Level > level) state = state->Next;
+    if (state->HasAppClip && !(UINT32)a[2]) return 0;
+    W32K_OBJECT *bitmap = state->Bitmap ? gdi_object(state->Bitmap, GDI_TYPE_BITMAP) : NULL;
+    if (state->Bitmap && !bitmap) return 0;
+    if (dc->SelectedBitmap != state->Bitmap) {
+        dc->SelectedBitmap = state->Bitmap;
+        dc->Surface = bitmap ? &bitmap->u.Bitmap.Surface : NULL;
+        dc->OrgX = dc->OrgY = dc->ClipX = dc->ClipY = 0;
+        dc->ClipW = bitmap ? (INT32)dc->Surface->Width : 0;
+        dc->ClipH = bitmap ? (INT32)dc->Surface->Height : 0;
+    }
+    dc->ViewX = state->ViewX;
+    dc->ViewY = state->ViewY;
+    dc->CurX = state->CurX;
+    dc->CurY = state->CurY;
+    dc->AppClip = state->AppClip;
+    dc->HasAppClip = state->HasAppClip;
+    dc->SelectedBrush = state->Brush;
+    dc->SelectedPen = state->Pen;
+    dc->SelectedFont = state->Font;
+    memcpy((void *)(attr + DCATTR_CRBACKGND), state->Attr, sizeof(state->Attr));
+    memcpy((void *)a[3], &dc->AppClip, sizeof(dc->AppClip));
+    *(UINT32 *)(a[3] + sizeof(dc->AppClip)) = dc->HasAppClip;
+    while (dc->Saved && dc->Saved->Level >= level) {
+        W32K_SAVED_DC *discard = dc->Saved;
+        dc->Saved = discard->Next;
+        ExFreePool(discard);
+    }
     return 1;
 }
 
@@ -214,7 +281,7 @@ UINT64 NtGdiSelectBitmap(UINT64 *a)
 UINT64 NtGdiSelectBrush(UINT64 *a)
 {
     W32K_DC *dc = dc_from_handle(a[0]);
-    if (!dc || !gdi_object(a[1], GDI_TYPE_BRUSH))
+    if (!dc || (a[1] && !gdi_object(a[1], GDI_TYPE_BRUSH)))
         return 0;
     UINT64 previous = dc->SelectedBrush;
     dc->SelectedBrush = a[1];
@@ -271,7 +338,7 @@ static void dc_fill_brush(UINT64 hdc, W32K_DC *dc,
     const W32K_SURFACE *pattern = brush ? &brush->u.Brush.Pattern : NULL;
     if (!pattern || !pattern->Bits) {
         UINT64 attr = dc_attr(hdc);
-        UINT32 color = brush ? brush->u.Brush.Color :
+        UINT32 color = brush && !brush->u.Brush.UseDcColor ? brush->u.Brush.Color :
             attr ? *(volatile UINT32 *)(attr + DCATTR_CRBRUSH) : 0x00FFFFFF;
         dc_fill(dc, x, y, w, h, color);
         return;
@@ -281,8 +348,11 @@ static void dc_fill_brush(UINT64 hdc, W32K_DC *dc,
     BOOLEAN clipped = dc->Surface->IsScreen && dc->Hwnd &&
         !W32kScreenRectUnobscured(dc->Hwnd, x, y, w, h);
     INT32 pw = (INT32)pattern->Width, ph = (INT32)pattern->Height;
-    INT32 px = (INT32)(((INT64)x - dc->OrgX) % pw);
-    INT32 py = (INT32)(((INT64)y - dc->OrgY) % ph);
+    UINT64 attr = dc_attr(hdc);
+    INT32 brush_x = attr ? *(volatile INT32 *)(attr + DCATTR_BRUSH_ORG_X) : 0;
+    INT32 brush_y = attr ? *(volatile INT32 *)(attr + DCATTR_BRUSH_ORG_Y) : 0;
+    INT32 px = (INT32)(((INT64)x - dc->OrgX - brush_x) % pw);
+    INT32 py = (INT32)(((INT64)y - dc->OrgY - brush_y) % ph);
     if (px < 0) px += pw;
     if (py < 0) py += ph;
     for (INT32 row = 0; row < h; ++row) {
@@ -336,7 +406,6 @@ UINT64 NtGdiBitBlt(UINT64 *a)
     INT32 x = (INT32)a[1], y = (INT32)a[2];
     INT32 w = (INT32)a[3], h = (INT32)a[4];
     UINT32 rop = (UINT32)a[8];
-
     /* A blit with no source is a pattern fill; that is how a lot of client code
      * clears a rectangle. */
     if (!src || !src->Surface) {
@@ -364,6 +433,8 @@ UINT64 NtGdiBitBlt(UINT64 *a)
             INT32 dx = x + col, dy = y + row, dw = 1, dh = 1;
             if (!dc_clip(dst, &dx, &dy, &dw, &dh))
                 continue;
+            if (!dst->SelectedBitmap && src->SelectedBitmap)
+                pixel &= ~gdi_inverse_alpha_mask();
             dc_pixel(dst, dx, dy, pixel);
         }
     }
@@ -371,11 +442,66 @@ UINT64 NtGdiBitBlt(UINT64 *a)
     return 1;
 }
 
-/* BOOL NtGdiStretchBlt(HDC dst, int x, int y, int w, int h, HDC src,
- *                      int sx, int sy, int sw, int sh, DWORD rop)
- * COLORONCOLOR is the default stretch mode: sample the corresponding source
- * pixel for each destination pixel and apply normal DC clipping/composition. */
-UINT64 NtGdiStretchBlt(UINT64 *a)
+static UINT32 stretch_sample(const W32K_SURFACE *surface, UINT32 mode,
+                             INT64 left, INT64 top, INT64 right, INT64 bottom)
+{
+    if (right > surface->Width) right = surface->Width;
+    if (bottom > surface->Height) bottom = surface->Height;
+    if (mode == 3 || (right - left == 1 && bottom - top == 1))
+        return surface->Bits[(SIZE_T)top * surface->Stride + left];
+
+    UINT32 value = mode == 1 ? 0xffffffffu : 0;
+    UINT64 red = 0, green = 0, blue = 0;
+    for (INT64 y = top; y < bottom; ++y) {
+        const UINT32 *row = surface->Bits + (SIZE_T)y * surface->Stride;
+        for (INT64 x = left; x < right; ++x) {
+            UINT32 pixel = row[x];
+            if (mode == 1) value &= pixel;
+            else if (mode == 2) value |= pixel;
+            else {
+                red += (pixel >> GfxFramebuffer.RedShift) & 255;
+                green += (pixel >> GfxFramebuffer.GreenShift) & 255;
+                blue += (pixel >> GfxFramebuffer.BlueShift) & 255;
+            }
+        }
+    }
+    if (mode != 4) return value;
+    UINT64 count = (right - left) * (bottom - top);
+    return (UINT32)(red / count) << GfxFramebuffer.RedShift |
+           (UINT32)(green / count) << GfxFramebuffer.GreenShift |
+           (UINT32)(blue / count) << GfxFramebuffer.BlueShift;
+}
+
+typedef enum { BlitCopy, BlitColorKey, BlitAlpha } W32K_BLIT_MODE;
+
+static UINT32 alpha_blit_pixel(UINT32 source, UINT32 dest, UINT32 opacity,
+                              BOOLEAN per_pixel, BOOLEAN inverse_dest)
+{
+    UINT32 alpha_mask = gdi_inverse_alpha_mask();
+    UINT32 alpha_shift = alpha_mask ? __builtin_ctz(alpha_mask) : 24;
+    UINT32 source_alpha = per_pixel ? (source & alpha_mask) >> alpha_shift : 255;
+    UINT32 alpha = (source_alpha * opacity + 127) / 255;
+    if (!alpha) return dest;
+    UINT32 rest = 255 - alpha;
+    const UINT8 shifts[] = {
+        GfxFramebuffer.RedShift, GfxFramebuffer.GreenShift, GfxFramebuffer.BlueShift
+    };
+    UINT32 dest_alpha = (dest & alpha_mask) >> alpha_shift;
+    if (inverse_dest) dest_alpha = 255 - dest_alpha;
+    UINT32 result_alpha = alpha + (dest_alpha * rest + 127) / 255;
+    if (inverse_dest) result_alpha = 255 - result_alpha;
+    UINT32 result = (result_alpha << alpha_shift) & alpha_mask;
+    for (UINT32 i = 0; i < sizeof(shifts); ++i) {
+        UINT32 shift = shifts[i];
+        UINT32 component = ((((source >> shift) & 255) * opacity) +
+                            (((dest >> shift) & 255) * rest) + 127) / 255;
+        result |= (component > 255 ? 255 : component) << shift;
+    }
+    return result;
+}
+
+/* Destination clipping preserves the original scale and source origin. */
+static UINT64 stretch_blt(UINT64 *a, W32K_BLIT_MODE operation)
 {
     W32K_DC *dst = dc_from_handle(a[0]);
     W32K_DC *src = dc_from_handle(a[5]);
@@ -386,9 +512,12 @@ UINT64 NtGdiStretchBlt(UINT64 *a)
     if (!dst || !dst->Surface || !src || !src->Surface ||
         width <= 0 || height <= 0 || source_width <= 0 || source_height <= 0 ||
         width > 8192 || height > 8192 || source_width > 8192 ||
-        source_height > 8192 || (UINT32)a[10] != 0x00CC0020)
+        source_height > 8192 || (operation == BlitCopy && (UINT32)a[10] != 0x00CC0020))
         return 0;
 
+    UINT32 blend = (UINT32)a[10];
+    if (operation == BlitAlpha && (blend & 0xfe00ffffu))
+        return 0;
     INT32 clipped_x = x, clipped_y = y, clipped_width = width,
           clipped_height = height;
     if (!dc_clip(dst, &clipped_x, &clipped_y, &clipped_width,
@@ -396,30 +525,75 @@ UINT64 NtGdiStretchBlt(UINT64 *a)
         return 1;
     INT64 origin_x = (INT64)dst->OrgX + dst->ViewX + x;
     INT64 origin_y = (INT64)dst->OrgY + dst->ViewY + y;
+    INT64 source_origin_x = (INT64)src->OrgX + src->ViewX + sx;
+    INT64 source_origin_y = (INT64)src->OrgY + src->ViewY + sy;
+    if (operation != BlitCopy && src->Surface->Bits == dst->Surface->Bits &&
+        origin_x < source_origin_x + source_width &&
+        source_origin_x < origin_x + width &&
+        origin_y < source_origin_y + source_height &&
+        source_origin_y < origin_y + height)
+        return 0;
+    UINT32 key = gdi_pixel((UINT32)a[10]);
+    UINT32 rgb_mask = GfxColor(255, 255, 255);
+    UINT64 attr = dc_attr(a[0]);
+    UINT32 mode = attr ? *(volatile UINT32 *)(attr + DCATTR_STRETCH_MODE) : 0;
+    if (operation != BlitCopy || mode < 1 || mode > 4) mode = 3;
+    /* HALFTONE includes every source pixel touched by the destination pixel. */
+    INT32 round_x = mode == 4 ? width - 1 : 0;
+    INT32 round_y = mode == 4 ? height - 1 : 0;
     for (INT32 row = 0; row < clipped_height; ++row) {
         INT32 dest_y = clipped_y + row;
         INT64 original_y = dest_y - origin_y;
-        INT64 source_y = (INT64)src->OrgY + src->ViewY + sy +
-            original_y * source_height / height;
-        if (source_y < 0 || source_y >= (INT32)src->Surface->Height) continue;
+        INT64 source_y = source_origin_y + original_y * source_height / height;
+        INT64 source_bottom = source_origin_y +
+            ((original_y + 1) * source_height + round_y) / height;
+        if (source_bottom <= source_y) source_bottom = source_y + 1;
+        if (source_y < 0 || source_y >= src->Surface->Height) continue;
         for (INT32 col = 0; col < clipped_width; ++col) {
             INT32 dest_x = clipped_x + col;
             INT64 original_x = dest_x - origin_x;
-            INT64 source_x = (INT64)src->OrgX + src->ViewX + sx +
-                original_x * source_width / width;
-            if (source_x < 0 || source_x >= (INT32)src->Surface->Width ||
+            INT64 source_x = source_origin_x + original_x * source_width / width;
+            if (source_x < 0 || source_x >= src->Surface->Width ||
                 (dst->Surface->IsScreen && dst->Hwnd &&
                  !W32kScreenPixelVisible(dst->Hwnd, dest_x, dest_y)))
                 continue;
-            UINT32 pixel = src->Surface->Bits[(UINT32)source_y *
-                                               src->Surface->Stride +
-                                               (UINT32)source_x];
+            INT64 source_right = source_origin_x +
+                ((original_x + 1) * source_width + round_x) / width;
+            if (source_right <= source_x) source_right = source_x + 1;
+            UINT32 pixel = stretch_sample(src->Surface, mode, source_x,
+                                          source_y, source_right, source_bottom);
+            if (operation == BlitColorKey && (pixel & rgb_mask) == key)
+                continue;
+            if (operation == BlitAlpha) {
+                UINT32 previous = dst->Surface->Bits[(UINT64)dest_y *
+                    dst->Surface->Stride + dest_x];
+                pixel = alpha_blit_pixel(pixel, previous, (blend >> 16) & 255,
+                                         (blend >> 24) != 0,
+                                         !dst->SelectedBitmap);
+            } else if (!dst->SelectedBitmap && src->SelectedBitmap) {
+                pixel &= rgb_mask;
+            }
             surface_pixel(dst->Surface, dest_x, dest_y, pixel);
         }
     }
     dc_damage(dst, clipped_x, clipped_y, clipped_width, clipped_height);
     dc_present(dst);
     return 1;
+}
+
+UINT64 NtGdiStretchBlt(UINT64 *a)
+{
+    return stretch_blt(a, BlitCopy);
+}
+
+UINT64 SvNtGdiTransparentBlt(UINT64 *a)
+{
+    return stretch_blt(a, BlitColorKey);
+}
+
+UINT64 SvNtGdiAlphaBlend(UINT64 *a)
+{
+    return stretch_blt(a, BlitAlpha);
 }
 
 /* Copy an RGB software surface into a DC's client rectangle. The service is
@@ -432,9 +606,13 @@ UINT64 NtGdiReadUserBuffer(UINT64 *a)
     if(!dc||!dc->Surface||dc->Surface->IsScreen||!out||!w||!h||
        w>dc->Surface->Width||h>dc->Surface->Height||
        !MmProbeForWrite(a[1],(UINT64)w*h*4))return 0;
+    UINT32 alpha_mask = gdi_inverse_alpha_mask();
+    UINT32 alpha_shift = alpha_mask ? __builtin_ctz(alpha_mask) : 24;
     for(UINT32 y=0;y<h;y++)for(UINT32 x=0;x<w;x++){
         UINT32 v=dc->Surface->Bits[(UINT64)y*dc->Surface->Stride+x];
-        out[(UINT64)y*w+x]=0xff000000u|(((v>>GfxFramebuffer.RedShift)&255)<<16)|
+        UINT32 alpha = (v & alpha_mask) >> alpha_shift;
+        if (!dc->SelectedBitmap) alpha = 255 - alpha;
+        out[(UINT64)y*w+x]=(alpha<<24)|(((v>>GfxFramebuffer.RedShift)&255)<<16)|
             (((v>>GfxFramebuffer.GreenShift)&255)<<8)|((v>>GfxFramebuffer.BlueShift)&255);
     }
     return 1;
@@ -460,6 +638,8 @@ UINT64 NtGdiBlitUserBuffer(UINT64 *a)
     dc_damage(dc, x, y, w, h);
     BOOLEAN unobscured = !dc->Surface->IsScreen || !dc->Hwnd ||
         W32kScreenRectUnobscured(dc->Hwnd, x, y, w, h);
+    UINT32 alpha_mask = gdi_inverse_alpha_mask();
+    UINT32 alpha_shift = alpha_mask ? __builtin_ctz(alpha_mask) : 24;
     for (INT32 row = 0; row < h; ++row) {
         const UINT32 *src = source +
             (UINT64)(source_y + y + row - dc->OrgY) * width +
@@ -471,7 +651,9 @@ UINT64 NtGdiBlitUserBuffer(UINT64 *a)
                 !W32kScreenPixelVisible(dc->Hwnd, x + col, y + row))
                 continue;
             UINT32 rgb = src[col];
-            dst[col] = ((rgb >> 16) & 0xffu) << GfxFramebuffer.RedShift |
+            UINT32 alpha = dc->SelectedBitmap ? (rgb >> 24) << alpha_shift : 0;
+            dst[col] = (alpha & alpha_mask) |
+                       ((rgb >> 16) & 0xffu) << GfxFramebuffer.RedShift |
                        ((rgb >> 8) & 0xffu) << GfxFramebuffer.GreenShift |
                        (rgb & 0xffu) << GfxFramebuffer.BlueShift;
         }
@@ -490,6 +672,98 @@ UINT64 NtGdiSetPixel(UINT64 *a)
         dc_pixel(dc, x, y, gdi_pixel((UINT32)a[3]));
     dc_present(dc);
     return a[3];
+}
+
+UINT64 SvNtGdiGetPixel(UINT64 *a)
+{
+    W32K_DC *dc = dc_from_handle(a[0]);
+    INT32 x = (INT32)a[1], y = (INT32)a[2], w = 1, h = 1;
+    if (!dc || !dc->Surface || !dc_clip(dc, &x, &y, &w, &h) ||
+        (dc->Surface->IsScreen && dc->Hwnd &&
+         !W32kScreenPixelVisible(dc->Hwnd, x, y)))
+        return 0xffffffffu;
+    UINT32 pixel = dc->Surface->Bits[(SIZE_T)y * dc->Surface->Stride + x];
+    return ((pixel >> GfxFramebuffer.RedShift) & 255) |
+           (((pixel >> GfxFramebuffer.GreenShift) & 255) << 8) |
+           (((pixel >> GfxFramebuffer.BlueShift) & 255) << 16);
+}
+
+static BOOLEAN flood_fill_matches(W32K_DC *dc, INT32 x, INT32 y,
+                                   UINT32 color, BOOLEAN surface)
+{
+    if (dc->Surface->IsScreen && dc->Hwnd &&
+        !W32kScreenPixelVisible(dc->Hwnd, x, y))
+        return FALSE;
+    UINT32 pixel = dc->Surface->Bits[(SIZE_T)y * dc->Surface->Stride + x];
+    BOOLEAN equal = (pixel & ~gdi_inverse_alpha_mask()) == color;
+    return surface ? equal : !equal;
+}
+
+UINT64 SvNtGdiFloodFill(UINT64 *a)
+{
+    W32K_DC *dc = dc_from_handle(a[0]);
+    INT32 seed_x = (INT32)a[1], seed_y = (INT32)a[2], one = 1, also_one = 1;
+    UINT32 mode = (UINT32)a[4];
+    if (!dc || !dc->Surface || mode > 1 ||
+        !dc_clip(dc, &seed_x, &seed_y, &one, &also_one))
+        return 0;
+    UINT32 color = gdi_pixel((UINT32)a[3]) & ~gdi_inverse_alpha_mask();
+    BOOLEAN surface = mode != 0;
+    if (!flood_fill_matches(dc, seed_x, seed_y, color, surface))
+        return 0;
+
+    INT64 origin_x = (INT64)dc->OrgX + dc->ViewX;
+    INT64 origin_y = (INT64)dc->OrgY + dc->ViewY;
+    INT32 left = dc->ClipX - origin_x, top = dc->ClipY - origin_y;
+    INT32 width = dc->ClipW, height = dc->ClipH;
+    if (!dc_clip(dc, &left, &top, &width, &height)) return 0;
+    SIZE_T cells = (SIZE_T)width * height;
+    if (cells > 0xffffffffu) return 0;
+    SIZE_T visited_bytes = (cells + 7) / 8;
+    UINT32 *queue = ExAllocatePoolWithTag(NonPagedPool,
+        cells * sizeof(*queue) + visited_bytes, 'dFlF');
+    if (!queue) return 0;
+    UINT8 *visited = (UINT8 *)(queue + cells);
+    memset(visited, 0, visited_bytes);
+    UINT32 seed = (UINT32)(seed_y - top) * width + (seed_x - left);
+    queue[0] = seed;
+    visited[seed / 8] |= 1u << (seed % 8);
+
+    static const INT32 dx[] = {-1, 1, 0, 0};
+    static const INT32 dy[] = {0, 0, -1, 1};
+    SIZE_T tail = 1;
+    for (SIZE_T head = 0; head < tail; ++head) {
+        INT32 x = queue[head] % width, y = queue[head] / width;
+        for (UINT32 direction = 0; direction < 4; ++direction) {
+            INT32 nx = x + dx[direction], ny = y + dy[direction];
+            if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+            UINT32 i = (UINT32)ny * width + nx;
+            UINT8 bit = 1u << (i % 8);
+            if (!(visited[i / 8] & bit) &&
+                flood_fill_matches(dc, left + nx, top + ny, color, surface)) {
+                visited[i / 8] |= bit;
+                queue[tail++] = i;
+            }
+        }
+    }
+
+    for (INT32 y = 0; y < height; ++y) {
+        for (INT32 x = 0; x < width;) {
+            UINT32 i = (UINT32)y * width + x;
+            if (!(visited[i / 8] & (1u << (i % 8)))) {
+                ++x;
+                continue;
+            }
+            INT32 start = x;
+            do { ++i; ++x; }
+            while (x < width && (visited[i / 8] & (1u << (i % 8))));
+            dc_fill_brush(a[0], dc, left + start - origin_x,
+                          top + y - origin_y, x - start, 1);
+        }
+    }
+    ExFreePool(queue);
+    dc_present(dc);
+    return 1;
 }
 
 UINT64 NtGdiMoveTo(UINT64 *a)

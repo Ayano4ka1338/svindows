@@ -4,13 +4,13 @@
 /* Process heap: a first-fit free list over NtAllocateVirtualMemory   */
 /* ------------------------------------------------------------------ */
 
-/* Every allocation is preceded by one of these headers; blocks form a single
- * address-ordered list spanning the heap region, which makes coalescing easy. */
-typedef struct _BLOCK {
+/* Blocks are linked in segment order. Neighbors in the list can belong to
+ * different virtual allocations. */
+typedef struct __attribute__((aligned(16))) _BLOCK {
     ULONGLONG      size; /* payload bytes */
-    struct _BLOCK *next; /* next block by address (NULL at the end)  */
+    struct _BLOCK *next;
+    SIZE_T         used; /* requested payload size of a live block */
     int            free;
-    int            pad;
 } BLOCK;
 
 typedef struct _HEAP {
@@ -18,17 +18,50 @@ typedef struct _HEAP {
     struct _HEAP_SEGMENT *segments;
 } HEAP;
 
-typedef struct _HEAP_SEGMENT {
+typedef struct __attribute__((aligned(16))) _HEAP_SEGMENT {
     struct _HEAP_SEGMENT *next;
 } HEAP_SEGMENT;
 
-static HEAP *g_process_heap;
+static BLOCK *heap_find_block(HEAP *heap, const void *ptr);
 
-static ULONGLONG align_up8(ULONGLONG n) { return (n + 7) & ~7ULL; }
+static HEAP *g_process_heap;
+static HEAP *g_known_heaps[64];
+
+static BOOL heap_is_known(HEAP *heap)
+{
+    if (!heap) return 0;
+    for (unsigned long i = 0; i < 64; ++i)
+        if (g_known_heaps[i] == heap) return 1;
+    return 0;
+}
+
+static BOOL heap_register(HEAP *heap)
+{
+    for (unsigned long i = 0; i < 64; ++i) {
+        if (!g_known_heaps[i]) {
+            g_known_heaps[i] = heap;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Win64 heap clients such as SLIST use the low four address bits. Keep
+ * segment headers, block headers, and payload sizes on the same boundary. */
+_Static_assert(sizeof(HEAP) % 16 == 0, "heap header alignment");
+_Static_assert(sizeof(HEAP_SEGMENT) % 16 == 0, "heap segment alignment");
+_Static_assert(sizeof(BLOCK) % 16 == 0, "heap block alignment");
+static ULONGLONG align_heap_size(ULONGLONG n) { return (n + 15) & ~15ULL; }
+
+static BOOL heap_adjacent(const BLOCK *first, const BLOCK *second)
+{
+    return second && (const char *)(first + 1) + first->size ==
+                         (const char *)second;
+}
 
 static BLOCK *heap_grow(HEAP *heap, ULONGLONG wanted)
 {
-    ULONGLONG payload = wanted < 0x10000 ? 0x10000 : align_up8(wanted);
+    ULONGLONG payload = wanted < 0x10000 ? 0x10000 : align_heap_size(wanted);
     HEAP_SEGMENT *segment = (HEAP_SEGMENT *)nt_alloc(sizeof(*segment) +
                                                       sizeof(BLOCK) + payload);
     if (!segment)
@@ -39,7 +72,7 @@ static BLOCK *heap_grow(HEAP *heap, ULONGLONG wanted)
     block->size = payload;
     block->next = 0;
     block->free = 1;
-    block->pad = 0;
+    block->used = 0;
 
     BLOCK *last = heap->first;
     while (last->next)
@@ -51,7 +84,7 @@ static BLOCK *heap_grow(HEAP *heap, ULONGLONG wanted)
 __declspec(dllexport) HANDLE HeapCreate(DWORD flags, SIZE_T initial, SIZE_T max)
 {
     (void)flags; (void)max;
-    ULONGLONG region = initial ? align_up8(initial) : 0x10000; /* >=64 KiB */
+    ULONGLONG region = initial ? align_heap_size(initial) : 0x10000; /* >=64 KiB */
     region += sizeof(HEAP) + sizeof(HEAP_SEGMENT) + sizeof(BLOCK);
 
     void *mem = nt_alloc(region);
@@ -67,13 +100,20 @@ __declspec(dllexport) HANDLE HeapCreate(DWORD flags, SIZE_T initial, SIZE_T max)
     b->next = 0;
     b->free = 1;
     h->first = b;
+    if (!heap_register(h)) {
+        void *base = h;
+        ULONGLONG size = 0;
+        NtFreeVirtualMemory(NT_INVALID_HANDLE, &base, &size, 0x8000);
+        SetLastError(8); /* ERROR_NOT_ENOUGH_MEMORY */
+        return 0;
+    }
     return (HANDLE)h;
 }
 
 __declspec(dllexport) BOOL HeapDestroy(HANDLE heap)
 {
     HEAP *h = (HEAP *)heap;
-    if (!h || h == g_process_heap) {
+    if (!heap_is_known(h) || h == g_process_heap) {
         SetLastError(87); /* ERROR_INVALID_PARAMETER */
         return 0;
     }
@@ -93,6 +133,8 @@ __declspec(dllexport) BOOL HeapDestroy(HANDLE heap)
         SetLastError(ntstatus_to_win32(status));
         return 0;
     }
+    for (unsigned long i = 0; i < 64; ++i)
+        if (g_known_heaps[i] == h) { g_known_heaps[i] = 0; break; }
     return 1;
 }
 
@@ -110,7 +152,9 @@ __declspec(dllexport) LPVOID HeapAlloc(HANDLE heap, DWORD flags, SIZE_T bytes)
     HEAP *h = (HEAP *)heap;
     if (!h)
         return 0;
-    ULONGLONG size = align_up8(bytes ? bytes : 1);
+    if (bytes > (SIZE_T)-1 - 15 - sizeof(HEAP_SEGMENT) - sizeof(BLOCK))
+        return 0;
+    ULONGLONG size = align_heap_size(bytes ? bytes : 1);
 
     for (BLOCK *b = h->first; b; b = b->next) {
         if (!b->free || b->size < size)
@@ -126,6 +170,7 @@ __declspec(dllexport) LPVOID HeapAlloc(HANDLE heap, DWORD flags, SIZE_T bytes)
             b->size = size;
         }
         b->free = 0;
+        b->used = bytes;
 
         void *p = (void *)(b + 1);
         if (flags & HEAP_ZERO_MEMORY)
@@ -142,11 +187,11 @@ __declspec(dllexport) LPVOID HeapAlloc(HANDLE heap, DWORD flags, SIZE_T bytes)
         tail->size = b->size - size - sizeof(BLOCK);
         tail->next = b->next;
         tail->free = 1;
-        tail->pad = 0;
         b->next = tail;
         b->size = size;
     }
     b->free = 0;
+    b->used = bytes;
     if (flags & HEAP_ZERO_MEMORY)
         memset(b + 1, 0, size);
     return b + 1;
@@ -156,22 +201,18 @@ __declspec(dllexport) BOOL HeapFree(HANDLE heap, DWORD flags, LPVOID ptr)
 {
     (void)flags;
     HEAP *h = (HEAP *)heap;
-    if (!h || !ptr)
-        return 1;
-
-    BLOCK *b = (BLOCK *)ptr - 1;
-    b->free = 1;
-
-    /* Coalesce adjacent free blocks in one forward pass. */
-    for (BLOCK *c = h->first; c && c->next; ) {
-        BOOL adjacent = (char *)(c + 1) + c->size == (char *)c->next;
-        if (c->free && c->next->free && adjacent) {
-            c->size += sizeof(BLOCK) + c->next->size;
-            c->next = c->next->next;
-        } else {
-            c = c->next;
-        }
+    if (!h || !ptr) return 1;
+    if (!heap_is_known(h)) {
+        SetLastError(6); /* ERROR_INVALID_HANDLE */
+        return 0;
     }
+
+    BLOCK *b = heap_find_block(h, ptr);
+    if (!b || b->free) {
+        SetLastError(6); /* ERROR_INVALID_HANDLE */
+        return 0;
+    }
+    b->free = 1;
     return 1;
 }
 
@@ -194,7 +235,7 @@ __declspec(dllexport) SIZE_T HeapSize(HANDLE heap, DWORD flags,
         SetLastError(6); /* ERROR_INVALID_HANDLE / invalid heap block */
         return (SIZE_T)-1;
     }
-    return (SIZE_T)b->size;
+    return b->used;
 }
 
 __declspec(dllexport) BOOL HeapValidate(HANDLE heap, DWORD flags,
@@ -212,46 +253,41 @@ __declspec(dllexport) BOOL HeapValidate(HANDLE heap, DWORD flags,
 __declspec(dllexport) LPVOID HeapReAlloc(HANDLE heap, DWORD flags,
                                          LPVOID ptr, SIZE_T bytes)
 {
-    if (!ptr)
-        return HeapAlloc(heap, flags, bytes);
-    if (!bytes) {
-        HeapFree(heap, 0, ptr);
-        return 0;
-    }
-
     HEAP *h = (HEAP *)heap;
     BLOCK *b = heap_find_block(h, ptr);
     if (!b || b->free) {
         SetLastError(6);
         return 0;
     }
-    ULONGLONG wanted = align_up8(bytes);
-    ULONGLONG old_size = b->size;
-    if (wanted <= old_size) {
-        if (old_size >= wanted + sizeof(BLOCK) + 16) {
+    if (bytes > (SIZE_T)-1 - 15 - sizeof(HEAP_SEGMENT) - sizeof(BLOCK))
+        return 0;
+    ULONGLONG wanted = align_heap_size(bytes ? bytes : 1);
+    SIZE_T old_used = b->used;
+    if (wanted > b->size && heap_adjacent(b, b->next) && b->next->free &&
+        b->size + sizeof(BLOCK) + b->next->size >= wanted) {
+        b->size += sizeof(BLOCK) + b->next->size;
+        b->next = b->next->next;
+    }
+
+    if (wanted <= b->size) {
+        if (b->size - wanted >= sizeof(BLOCK) + 16) {
             BLOCK *tail = (BLOCK *)((char *)(b + 1) + wanted);
-            tail->size = old_size - wanted - sizeof(BLOCK);
-            tail->next = b->next;
-            tail->free = 1;
+            *tail = (BLOCK){.size = b->size - wanted - sizeof(BLOCK),
+                            .next = b->next, .free = 1};
             b->next = tail;
             b->size = wanted;
         }
+        if ((flags & HEAP_ZERO_MEMORY) && bytes > old_used)
+            memset((char *)ptr + old_used, 0, bytes - old_used);
+        b->used = bytes;
         return ptr;
     }
 
-    if (b->next && b->next->free &&
-        old_size + sizeof(BLOCK) + b->next->size >= wanted) {
-        b->size += sizeof(BLOCK) + b->next->size;
-        b->next = b->next->next;
-        if (flags & HEAP_ZERO_MEMORY)
-            memset((char *)ptr + old_size, 0, wanted - old_size);
-        return ptr;
-    }
-
+    if (flags & 0x10) return 0; /* HEAP_REALLOC_IN_PLACE_ONLY */
     LPVOID replacement = HeapAlloc(heap, flags, bytes);
     if (!replacement)
         return 0;
-    memcpy(replacement, ptr, old_size < bytes ? old_size : bytes);
+    memcpy(replacement, ptr, old_used);
     HeapFree(heap, 0, ptr);
     return replacement;
 }

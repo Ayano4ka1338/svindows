@@ -8,7 +8,8 @@
  * is therefore only the Win32-shaped spelling of those services.
  */
 
-__declspec(dllimport) UINT64 NtUserGetMessage(MSG *message);
+__declspec(dllimport) UINT64 NtUserGetMessage(MSG *message, HWND hwnd,
+                                              UINT first, UINT last);
 __declspec(dllimport) UINT64 NtUserPeekMessage(MSG *message, HWND hwnd, UINT first,
                                                UINT last, UINT remove);
 __declspec(dllimport) UINT64 NtUserTranslateMessage(const MSG *message);
@@ -19,22 +20,26 @@ __declspec(dllimport) UINT64 NtUserMessageCall(HWND hwnd, UINT message,
                                                WPARAM wparam, LPARAM lparam,
                                                void *result_info, ULONG type,
                                                ULONG ansi);
+__declspec(dllimport) DWORD GetCurrentThreadId(void);
+typedef struct { DWORD Thread; UINT Depth; } SV_SEND_STATE;
+static SV_SEND_STATE g_sv_send_state[64];
+static SV_SEND_STATE *sv_send_state(BOOL create)
+{
+    DWORD tid=GetCurrentThreadId();SV_SEND_STATE *empty=0;
+    for(UINT i=0;i<64;i++){if(g_sv_send_state[i].Thread==tid)return &g_sv_send_state[i];if(!g_sv_send_state[i].Thread&&!empty)empty=&g_sv_send_state[i];}
+    if(create&&empty){empty->Thread=tid;return empty;}return 0;
+}
 
 USER32_API BOOL GetMessageW(MSG *message, HWND hwnd, UINT first, UINT last)
 {
     if (!message)
         return (BOOL)-1;
-    /* The window and message-range filters are accepted and not applied: the
-     * kernel hands out the first message for the calling thread's queue
-     * (NtUserGetMessage ignores its remaining arguments). A message loop that
-     * relies on filtering therefore sees every message -- a superset, which a
-     * loop that dispatches what it asked for handles correctly. */
-    (void)hwnd;
-    (void)first;
-    (void)last;
     /* 1 = a message was stored, 0 = WM_QUIT, -1 = the caller's MSG was not
      * writable (the kernel's only failure). */
-    return (BOOL)(INT64)NtUserGetMessage(message);
+    BOOL result = (BOOL)(INT64)NtUserGetMessage(message, hwnd, first, last);
+    SV_CBT_PROC hook = sv_thread_hook(SV_WH_GETMESSAGE);
+    if (result >= 0 && hook) hook(0, 1 /* PM_REMOVE */, (LPARAM)message);
+    return result;
 }
 
 USER32_API BOOL PeekMessageW(MSG *message, HWND hwnd, UINT first, UINT last,
@@ -42,11 +47,12 @@ USER32_API BOOL PeekMessageW(MSG *message, HWND hwnd, UINT first, UINT last,
 {
     if (!message)
         return FALSE;
-    /* PM_REMOVE is honoured by the kernel (bit 0 of the flags word). Note that
-     * a PM_NOREMOVE peek on an empty queue still consumes one of the window's
-     * bounded WM_PAINT redeliveries, because the kernel synthesizes the message
-     * before it decides not to remove it. */
-    return NtUserPeekMessage(message, hwnd, first, last, remove) != 0;
+    /* The kernel applies the HWND/message filters and only removes a matching
+     * queued message when PM_REMOVE is set. */
+    BOOL result = NtUserPeekMessage(message, hwnd, first, last, remove) != 0;
+    SV_CBT_PROC hook = sv_thread_hook(SV_WH_GETMESSAGE);
+    if (result && hook) hook(0, remove & 1u, (LPARAM)message);
+    return result;
 }
 
 USER32_API BOOL TranslateMessage(const MSG *message)
@@ -74,10 +80,24 @@ USER32_API LRESULT SendMessageW(HWND hwnd, UINT message, WPARAM wparam, LPARAM l
 {
     if (!hwnd)
         return 0;
+    SV_CBT_PROC hook = sv_thread_hook(SV_WH_CALLWNDPROC);
+    if (hook && NtUserQueryWindow(hwnd, 0) == GetCurrentThreadId()) {
+        struct { LPARAM lparam; WPARAM wparam; UINT message; HWND hwnd; } call =
+            {lparam, wparam, message, hwnd};
+        hook(0, 1, (LPARAM)&call);
+    }
     /* NtUserMessageCall runs the target window procedure through the same
      * callback path and returns its result to this caller. Nested calls use an independent callback frame up to the kernel nesting limit. */
-    return (LRESULT)NtUserMessageCall(hwnd, message, wparam, lparam, NULL, 0, 0);
+    SV_SEND_STATE *send_state=sv_send_state(TRUE);if(send_state)send_state->Depth++;
+    LRESULT result=(LRESULT)NtUserMessageCall(hwnd,message,wparam,lparam,NULL,0,0);
+    if(send_state&&send_state->Depth)send_state->Depth--;
+    return result;
 }
+
+USER32_API BOOL InSendMessage(void)
+{ SV_SEND_STATE *s=sv_send_state(FALSE);return s&&s->Depth!=0; }
+USER32_API DWORD InSendMessageEx(void *reserved)
+{ (void)reserved;SV_SEND_STATE *s=sv_send_state(FALSE);return s&&s->Depth?1u:0u; }
 
 USER32_API void PostQuitMessage(int exit_code)
 {
@@ -163,4 +183,21 @@ USER32_API int MessageBoxW(HWND hwnd, const WCHAR *text, const WCHAR *caption,
     (void)caption;
     (void)type;
     return 0;
+}
+
+USER32_API int MessageBoxA(HWND hwnd, const char *text, const char *caption,
+                           UINT type)
+{
+    WCHAR wt[512], wc[256];
+    unsigned i=0;
+    if(text){for(;i<511&&text[i];++i)wt[i]=(unsigned char)text[i];}wt[i]=0;
+    i=0;
+    if(caption){for(;i<255&&caption[i];++i)wc[i]=(unsigned char)caption[i];}wc[i]=0;
+    return MessageBoxW(hwnd,text?wt:0,caption?wc:0,type);
+}
+
+__declspec(dllimport) UINT64 NtUserWaitMessage(void);
+USER32_API BOOL WaitMessage(void)
+{
+    return NtUserWaitMessage()!=0;
 }

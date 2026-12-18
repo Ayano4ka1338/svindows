@@ -178,3 +178,62 @@ __declspec(dllexport) void ReleaseActCtx(HANDLE handle)
     if (handle && handle != NT_INVALID_HANDLE)
         actctx_release((ACTCTX_K *)handle);
 }
+
+typedef struct {
+    HANDLE Context;
+    DWORD Flags;
+} ACTCTX_BASIC_INFORMATION_K;
+
+__declspec(dllexport) BOOL QueryActCtxW(DWORD flags, HANDLE handle,
+                                      const void *sub_instance, DWORD info_class,
+                                      void *buffer, SIZE_T capacity, SIZE_T *required)
+{
+    const DWORD use_active = 4, is_address = 0x10, no_addref = 0x80000000u;
+    if (required) *required = 0;
+    if (handle == NT_INVALID_HANDLE || (handle && (flags & use_active))) {
+        SetLastError(87);
+        return 0;
+    }
+    if ((flags & ~(use_active | is_address | no_addref)) || info_class != 1 ||
+        sub_instance || ((flags & is_address) && (flags & use_active))) {
+        SetLastError(50);
+        return 0;
+    }
+    if (required) *required = sizeof(ACTCTX_BASIC_INFORMATION_K);
+    if (!buffer || capacity < sizeof(ACTCTX_BASIC_INFORMATION_K)) {
+        SetLastError(122);
+        return 0;
+    }
+    ACTCTX_K *context = handle;
+    if (flags & is_address) {
+        HANDLE module;
+        if (!handle || !GetModuleHandleExW(6, (const WCHAR *)handle, &module)) {
+            SetLastError(126);
+            return 0;
+        }
+        /* Module manifests can be activated explicitly via CreateActCtxW. */
+        context = 0;
+    }
+    if ((flags & use_active) && actctx_tls_state == 2) {
+        ACTCTX_FRAME_K *frame = TlsGetValue(actctx_tls_index);
+        if (frame) context = frame->Context;
+    }
+    if (context && !(flags & no_addref))
+        __sync_add_and_fetch(&context->References, 1);
+    *(ACTCTX_BASIC_INFORMATION_K *)buffer = (ACTCTX_BASIC_INFORMATION_K){context, 0};
+    return 1;
+}
+
+__declspec(dllexport) BOOL FindActCtxSectionStringW(DWORD flags, const void *extension,
+                                                  DWORD section, const WCHAR *name,
+                                                  void *data)
+{
+    if ((flags & ~1u) || extension || !section || !name || !data) {
+        SetLastError(87);
+        return 0;
+    }
+    /* The manifest store currently creates the activation stack without
+       building string-keyed redirection tables. */
+    SetLastError(14000); /* ERROR_SXS_SECTION_NOT_FOUND */
+    return 0;
+}

@@ -135,7 +135,14 @@ int main(void)
     *(UINT32 *)(dep + 700) = 1024;
     *(UINT32 *)(dep + 704) = 720;
     strcpy((char *)dep + 720, "Present");
-    assert(remember_module("fixture.dll", (UINT64)dep));
+    assert(remember_module("fixture.dll", "C:\\Windows\\System32\\fixture.dll",
+                           (UINT64)dep));
+    assert(lookup_module("Fixture.DLL") == (UINT64)dep);
+    assert(lookup_module("c:/windows/system32/FIXTURE.DLL") == (UINT64)dep);
+    assert(!lookup_module("C:\\Other\\fixture.dll"));
+    unsigned path_reads = file_reads;
+    assert(LdrpLoadModule("C:\\Windows\\System32\\fixture.dll") == (UINT64)dep);
+    assert(file_reads == path_reads);
 
     import_image(image, FALSE, "fixture.dll");
     assert(resolve(image, FALSE) == STATUS_SUCCESS);

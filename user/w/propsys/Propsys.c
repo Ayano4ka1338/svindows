@@ -1,0 +1,231 @@
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint16_t USHORT;
+typedef uint32_t ULONG;
+typedef int32_t LONG;
+typedef int32_t HRESULT;
+typedef int BOOL;
+typedef const uint16_t *PCWSTR;
+typedef uint16_t *PWSTR;
+
+typedef struct {
+    USHORT vt, r1, r2, r3;
+    union { int64_t i64; uint64_t u64; void *ptr; struct { ULONG count; void *data; } vec; } value;
+} PROPVARIANT;
+
+extern void *GetProcessHeap(void);
+extern void *HeapAlloc(void *, ULONG, size_t);
+extern BOOL HeapFree(void *, ULONG, void *);
+extern HRESULT PropVariantCopy(PROPVARIANT *, const PROPVARIANT *);
+
+#define VT_EMPTY 0
+#define VT_I2 2
+#define VT_I4 3
+#define VT_UI1 17
+#define VT_UI2 18
+#define VT_UI4 19
+#define VT_I8 20
+#define VT_UI8 21
+#define VT_BOOL 11
+#define VT_LPWSTR 31
+#define VT_VECTOR 0x1000
+#define VT_ARRAY 0x2000
+#define S_OK ((HRESULT)0)
+#define E_INVALIDARG ((HRESULT)0x80070057u)
+#define DISP_E_TYPEMISMATCH ((HRESULT)0x80020005u)
+
+static void pv_init(PROPVARIANT *pv, USHORT vt)
+{
+    if (!pv) return;
+    for (size_t i = 0; i < sizeof(*pv); ++i) ((uint8_t *)pv)[i] = 0;
+    pv->vt = vt;
+}
+
+static int pv_i64(const PROPVARIANT *pv, int64_t *out)
+{
+    if (!pv || !out) return 0;
+    switch (pv->vt) {
+    case VT_I2: *out = (int16_t)pv->value.i64; return 1;
+    case VT_I4: *out = (int32_t)pv->value.i64; return 1;
+    case VT_UI1: *out = (uint8_t)pv->value.u64; return 1;
+    case VT_UI2: *out = (uint16_t)pv->value.u64; return 1;
+    case VT_UI4: *out = (uint32_t)pv->value.u64; return 1;
+    case VT_I8: *out = pv->value.i64; return 1;
+    case VT_UI8: *out = (int64_t)pv->value.u64; return 1;
+    case VT_BOOL: *out = pv->value.i64 ? -1 : 0; return 1;
+    default: return 0;
+    }
+}
+
+__declspec(dllexport) HRESULT PropVariantToInt32(const PROPVARIANT *pv, LONG *out)
+{
+    int64_t value;
+    if (!out) return E_INVALIDARG;
+    if (!pv_i64(pv, &value) || value < INT32_MIN || value > INT32_MAX)
+        return DISP_E_TYPEMISMATCH;
+    *out = (LONG)value;
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT PropVariantToUInt32(const PROPVARIANT *pv, ULONG *out)
+{
+    int64_t value;
+    if (!out) return E_INVALIDARG;
+    if (!pv_i64(pv, &value) || value < 0 || (uint64_t)value > UINT32_MAX)
+        return DISP_E_TYPEMISMATCH;
+    *out = (ULONG)value;
+    return S_OK;
+}
+
+__declspec(dllexport) ULONG PropVariantToUInt32WithDefault(const PROPVARIANT *pv,
+                                                           ULONG fallback)
+{
+    ULONG value;
+    return PropVariantToUInt32(pv, &value) == S_OK ? value : fallback;
+}
+
+__declspec(dllexport) LONG PropVariantToInt32WithDefault(const PROPVARIANT *pv,
+                                                          LONG fallback)
+{
+    LONG value;
+    return PropVariantToInt32(pv, &value) == S_OK ? value : fallback;
+}
+
+__declspec(dllexport) HRESULT PropVariantToBoolean(const PROPVARIANT *pv, BOOL *out)
+{
+    int64_t value;
+    if (!out) return E_INVALIDARG;
+    if (!pv_i64(pv, &value)) return DISP_E_TYPEMISMATCH;
+    *out = value != 0;
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT PropVariantToString(const PROPVARIANT *pv,
+                                                  PWSTR buffer, ULONG capacity)
+{
+    if (!pv || !buffer || !capacity) return E_INVALIDARG;
+    if (pv->vt != VT_LPWSTR || !pv->value.ptr) { buffer[0] = 0; return DISP_E_TYPEMISMATCH; }
+    PCWSTR source = (PCWSTR)pv->value.ptr;
+    ULONG i = 0;
+    while (i + 1 < capacity && source[i]) { buffer[i] = source[i]; ++i; }
+    buffer[i] = 0;
+    return source[i] ? (HRESULT)0x8007007au : S_OK;
+}
+
+__declspec(dllexport) PCWSTR PropVariantToStringWithDefault(const PROPVARIANT *pv,
+                                                            PCWSTR fallback)
+{
+    return pv && pv->vt == VT_LPWSTR && pv->value.ptr ? (PCWSTR)pv->value.ptr : fallback;
+}
+
+typedef struct {
+    USHORT dimensions, features;
+    ULONG element_size, locks;
+    void *data;
+    struct { ULONG count; LONG lower_bound; } bounds[];
+} PV_SAFE_ARRAY;
+
+__declspec(dllexport) ULONG PropVariantGetElementCount(const PROPVARIANT *pv)
+{
+    if (!pv || pv->vt == VT_EMPTY) return 0;
+    if (pv->vt & VT_VECTOR) return pv->value.vec.count;
+    if (!(pv->vt & VT_ARRAY)) return 1;
+    const PV_SAFE_ARRAY *array = pv->value.ptr;
+    if (!array || !array->dimensions) return 0;
+    ULONG count = 1;
+    for (USHORT i = 0; i < array->dimensions; ++i) {
+        ULONG length = array->bounds[i].count;
+        if (!length || count > UINT32_MAX / length) return 0;
+        count *= length;
+    }
+    return count;
+}
+
+__declspec(dllexport) HRESULT PropVariantGetUInt32Elem(const PROPVARIANT *pv,
+                                                       ULONG index, ULONG *out)
+{
+    if (!pv || !out) return E_INVALIDARG;
+    if (pv->vt == (VT_VECTOR | VT_UI4)) {
+        if (index >= pv->value.vec.count || !pv->value.vec.data) return E_INVALIDARG;
+        *out = ((ULONG *)pv->value.vec.data)[index];
+        return S_OK;
+    }
+    if (index) return E_INVALIDARG;
+    return PropVariantToUInt32(pv, out);
+}
+
+static PWSTR pv_dup_string(PCWSTR source)
+{
+    if (!source) return 0;
+    size_t n = 0;
+    while (source[n]) ++n;
+    PWSTR copy = HeapAlloc(GetProcessHeap(), 0, (n + 1) * sizeof(uint16_t));
+    if (!copy) return 0;
+    for (size_t i = 0; i <= n; ++i) copy[i] = source[i];
+    return copy;
+}
+
+__declspec(dllexport) HRESULT InitPropVariantFromUInt32Vector(const ULONG *values,
+                                                              ULONG count,
+                                                              PROPVARIANT *out)
+{
+    if (!out) return E_INVALIDARG;
+    pv_init(out, VT_VECTOR | VT_UI4);
+    out->value.vec.count = count;
+    if (!count) return S_OK;
+    ULONG *copy = HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof(ULONG));
+    if (!copy) { pv_init(out, VT_EMPTY); return (HRESULT)0x8007000eu; }
+    if (values) for (ULONG i = 0; i < count; ++i) copy[i] = values[i];
+    else for (ULONG i = 0; i < count; ++i) copy[i] = 0;
+    out->value.vec.data = copy;
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT InitPropVariantFromStringVector(PCWSTR *values,
+                                                              ULONG count,
+                                                              PROPVARIANT *out)
+{
+    if (!out) return E_INVALIDARG;
+    pv_init(out, VT_VECTOR | VT_LPWSTR);
+    out->value.vec.count = count;
+    if (!count) return S_OK;
+    PWSTR *copy = HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof(PWSTR));
+    if (!copy) { pv_init(out, VT_EMPTY); return (HRESULT)0x8007000eu; }
+    for (ULONG i = 0; i < count; ++i) copy[i] = 0;
+    for (ULONG i = 0; i < count; ++i) {
+        copy[i] = pv_dup_string(values ? values[i] : 0);
+        if (values && values[i] && !copy[i]) {
+            for (ULONG j = 0; j < i; ++j) HeapFree(GetProcessHeap(), 0, copy[j]);
+            HeapFree(GetProcessHeap(), 0, copy);
+            pv_init(out, VT_EMPTY);
+            return (HRESULT)0x8007000eu;
+        }
+    }
+    out->value.vec.data = copy;
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT InitPropVariantFromPropVariantVectorElem(
+    const PROPVARIANT *source, ULONG index, PROPVARIANT *out)
+{
+    if (!source || !out) return E_INVALIDARG;
+    if (!(source->vt & VT_VECTOR)) {
+        if (index) return E_INVALIDARG;
+        return PropVariantCopy(out, source);
+    }
+    USHORT base = source->vt & ~VT_VECTOR;
+    if (index >= source->value.vec.count) return E_INVALIDARG;
+    if (base == VT_UI4) {
+        pv_init(out, VT_UI4);
+        out->value.u64 = ((ULONG *)source->value.vec.data)[index];
+        return S_OK;
+    }
+    if (base == VT_LPWSTR) {
+        PWSTR *items = source->value.vec.data;
+        pv_init(out, VT_LPWSTR);
+        out->value.ptr = pv_dup_string(items[index]);
+        return items[index] && !out->value.ptr ? (HRESULT)0x8007000eu : S_OK;
+    }
+    return DISP_E_TYPEMISMATCH;
+}

@@ -322,7 +322,9 @@ static UINT64 NtUserBeginPaint(UINT64 *a)
     *(INT32 *)(ps + 24) = h;
 
     UINT64 hdc = W32kAcquireWindowDc(a[0], x, y, w, h);
-    if (!hdc || !W32kBeginWindowPaint(hdc, a[0])) return 0;
+    if (!hdc || !W32kBeginWindowPaint(hdc, a[0])) {
+        return 0;
+    }
     KiUserValidateWindow(slot);
     *(UINT64 *)(ps + 0) = hdc;
     KeTrace("[user] BeginPaint(HWND %p) client %ld,%ld %ldx%ld -> hdc %p\n",
@@ -335,7 +337,8 @@ static UINT64 NtUserEndPaint(UINT64 *a)
     if (!KiUserWindowValid(a[0], TRUE) || !a[1] ||
         !MmProbeForRead(a[1], PAINTSTRUCT_SIZE)) return 0;
     UINT64 hdc = *(const UINT64 *)a[1];
-    return W32kEndWindowPaint(hdc, a[0]);
+    UINT64 result = W32kEndWindowPaint(hdc, a[0]);
+    return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -368,6 +371,28 @@ _Static_assert(KI_OFFSETOF(KTHREAD, RedirectPending) == 0xB29, "KTH_REDIRECT");
 #define CALLBACK_STACK_SLOT_SIZE (CALLBACK_MAX_DEPTH * CALLBACK_STACK_SLICE + PAGE_SIZE)
 #define CALLBACK_THUNK_OFFSET (CALLBACK_STACK_SLOT_SIZE - PAGE_SIZE)
 #define CALLBACK_THUNK_STRIDE 128
+
+/* Native stack probes read NtTib.StackLimit through GS even when the
+ * window procedure is using a separate callback stack. */
+static void KiPublishCallbackStack(PKTHREAD thread, BOOLEAN first)
+{
+    UINT64 tib = thread->UserGsBase;
+    if (!tib || !MmProbeForWrite(tib + 8, 2 * sizeof(UINT64))) return;
+    volatile UINT64 *bounds = (volatile UINT64 *)(tib + 8);
+    if (first) {
+        thread->CallbackOriginalStackBase = bounds[0];
+        thread->CallbackOriginalStackLimit = bounds[1];
+    }
+    if (thread->UserCallbackDepth) {
+        UINT64 top = thread->UserCallbackBase + CALLBACK_THUNK_OFFSET -
+                      (thread->UserCallbackDepth - 1) * CALLBACK_STACK_SLICE;
+        bounds[0] = top;
+        bounds[1] = top - CALLBACK_STACK_PAGES * PAGE_SIZE;
+    } else {
+        bounds[0] = thread->CallbackOriginalStackBase;
+        bounds[1] = thread->CallbackOriginalStackLimit;
+    }
+}
 
 static void KiReleaseCallbackResources(PKTHREAD thread)
 {
@@ -531,6 +556,7 @@ static BOOLEAN KiStartUserCallback(UINT64 target, UINT64 a1, UINT64 a2,
     t->CallbackWindow = window;
     t->CallbackMsg = msg;
     t->CallbackLParam = lparam;
+    KiPublishCallbackStack(t, depth == 1);
     t->RedirectPending = 1;
     KeTrace("[user]   callback -> proc %p msg 0x%lx hwnd %p (thunk %p rsp %p, "
           "caller %p)\n", (void *)target, (unsigned long)a2, (void *)a1,
@@ -588,6 +614,7 @@ static void KiFinishCallbackToCaller(PKTHREAD t, UINT64 result)
     t->CallbackContinue = 0;
     t->CallbackActive = 0;
     if (t->UserCallbackDepth) --t->UserCallbackDepth;
+    KiPublishCallbackStack(t, FALSE);
     if (t->UserCallbackDepth) {
         __typeof__(t->UserCallbackFrames[0]) *saved =
             &t->UserCallbackFrames[t->UserCallbackDepth - 1];
@@ -634,6 +661,23 @@ static UINT64 KiContinueDestroy(PKTHREAD thread, UINT16 slot, UINT64 root)
 
 /* NtCallbackReturn: the trampoline re-entered the kernel with the WndProc
  * result in R10. Drive the kernel-side continuation state machine. */
+static BOOLEAN KiSendWindowPosition(const USER_WINDOW_POS *position, BOOLEAN resized)
+{
+    PKTHREAD thread = KeGetCurrentThread();
+    UINT64 hwnd = position->Window;
+    if (!thread || g_window_owner[(UINT16)hwnd] != thread->ThreadId ||
+        thread->UserCallbackDepth >= CALLBACK_MAX_DEPTH || thread->RedirectPending)
+        return FALSE;
+    UINT64 proc = KiWindowProcOf(hwnd);
+    UINT64 top = proc ? KiClaimCallbackStack() : 0;
+    if (!top) return FALSE;
+    UINT64 address = top - thread->UserCallbackDepth * CALLBACK_STACK_SLICE - 0x80;
+    if (!MmProbeForWrite(address, sizeof(*position))) return FALSE;
+    memcpy((void *)address, position, sizeof(*position));
+    return KiStartUserCallback(proc, hwnd, 0x0047, 0, address,
+        resized ? CB_CONT_WINDOWPOS_SIZE : CB_CONT_RESIZE, hwnd, 0x0047, address);
+}
+
 static UINT64 NtCallbackReturn(UINT64 *a)
 {
     PKTHREAD t = KeGetCurrentThread();
@@ -691,6 +735,8 @@ static UINT64 NtCallbackReturn(UINT64 *a)
     if (t->CallbackContinue == CB_CONT_CREATE_WMCREATE) {
         UINT16 slot = (UINT16)(t->CallbackWindow & 0xFFFF);
         if ((INT64)result == -1) {
+            KeLog("[user] WM_CREATE refused window %p\n",
+                    (void *)t->CallbackWindow);
             /* A failed parent creation still tears down its controls through
              * their window procedures; CreateWindowEx must finally return NULL. */
             UINT64 hwnd = t->CallbackWindow, proc = KiWindowProcOf(hwnd);
@@ -705,6 +751,19 @@ static UINT64 NtCallbackReturn(UINT64 *a)
         return created;
     }
 
+    if (t->CallbackContinue == CB_CONT_WINDOWPOS_SIZE) {
+        UINT64 hwnd = t->CallbackWindow;
+        UINT64 proc = KiWindowProcOf(hwnd);
+        if (proc) {
+            UINT64 size = (UINT64)KiWindowSizeParam((UINT16)hwnd);
+            if (KiChainUserCallback(proc, hwnd, 0x0005, 0, size,
+                                    CB_CONT_RESIZE, hwnd, 0x0005, size))
+                return 0;
+        }
+        result = 1;
+    }
+    if (t->CallbackContinue == CB_CONT_RESIZE)
+        result = 1;
     KiFinishCallbackToCaller(t, result);
     return result;
 }
@@ -772,11 +831,18 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
 
     PKTHREAD creator = KeGetCurrentThread();
     if (!creator || !creator->Process || creator->Process->Exiting) return 0;
+    const UINT64 message_parent = (UINT64)-3; /* HWND_MESSAGE */
+    BOOLEAN message_only = a[9] == message_parent;
     if ((a[4] & 0x40000000u) && !a[9]) {
         KeLog("[user]   rejected child window with NULL parent\n");
         return 0;
     }
-    if (a[9] && !KiUserWindowValid(a[9], TRUE)) return 0;
+    if (a[9] && !message_only) {
+        if (!KiUserWindowValid(a[9], TRUE)) return 0;
+        message_only = W32kMessageOnly((UINT16)a[9]);
+    }
+    UINT32 style = (UINT32)a[4];
+    if (message_only) style &= ~WS_VISIBLE_;
     USER_CLASS_LOCAL *cls = KiClassForCreate(a[1]);
     if(!cls){
         if(creator->UserGsBase&&MmProbeForWrite(creator->UserGsBase+0x68,4))
@@ -814,7 +880,7 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
     g_window_process[index] = creator->Process;
 
     g_window_classes[index] = cls;
-    KiPublishWindowState((UINT64)window, (UINT32)a[4], (UINT32)a[0],
+    KiPublishWindowState((UINT64)window, style, (UINT32)a[0],
                          a[9], cls);
     {
         char ascii[33];
@@ -845,21 +911,23 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
             }
         }
         title[length] = 0;
-        UINT8 kind = W32kClassifyWindow(cls ? cls->Name : NULL, (UINT32)a[4]);
-        W32kScreenWindowCreated(index, title, (UINT32)a[4], (INT32)a[5],
+        UINT8 kind = message_only ? W32K_KIND_MESSAGE : W32kClassifyWindow(cls->Name, style);
+        W32kScreenWindowCreated(index, title, style, (INT32)a[5],
                                 (INT32)a[6], (UINT32)a[7], (UINT32)a[8], kind);
         static const WCHAR static_class[]={'S','T','A','T','I','C',0};
         W32kScreenSetStatic(index,KiWideEqual(cls->Name,static_class));
-        if (a[9]) W32kScreenSetParent(index, (UINT16)a[9]);
+        if (a[9] && a[9] != message_parent) W32kScreenSetParent(index, (UINT16)a[9]);
     }
-    g_window_menus[index] = ((UINT32)a[4] & 0x40000000u) ? 0 : a[10];
+    g_window_menus[index] = (message_only || (style & 0x40000000u)) ? 0 : a[10];
     if(g_window_menus[index])W32kSetMenuBar(index,NULL,0,TRUE);
     /* A window that is created visible owes its first WM_PAINT immediately. */
-    if ((UINT32)a[4] & WS_VISIBLE_)
+    if (style & WS_VISIBLE_)
         KiUserInvalidateWindow(index);
     if (cls && cls->WndProc) {
         UINT64 cs = KiBuildCreateStruct(a, hwnd);
-        if (cs && KiStartUserCallback(cls->WndProc, hwnd, 0x0081 /* WM_NCCREATE */,
+        UINT64 target = a[13] ? a[13] : cls->WndProc;
+        UINT64 second = a[13] ? cls->WndProc : 0x0081; /* WM_NCCREATE */
+        if (cs && KiStartUserCallback(target, hwnd, second,
                                 0, cs, CB_CONT_CREATE_NCCREATE, hwnd,
                                 0x0081, cs))
             return 0; /* value unused; the callback path returns the HWND */
@@ -968,6 +1036,17 @@ static UINT64 NtUserDestroyWindow(UINT64 *a)
 {
     if (!KiUserWindowValid(a[0], TRUE)) return 0;
     UINT16 slot = (UINT16)a[0];
+    KeLog("[user] NtUserDestroyWindow hwnd=%p tid=%u process=%s\n",
+          (void *)(ULONG_PTR)a[0], g_window_owner[slot],
+          KeGetCurrentThread() && KeGetCurrentThread()->Process
+              ? KeGetCurrentThread()->Process->ImagePath : "?");
+    UINT32 stack_words = a[0] == 0x10001 ? 64 : 12;
+    for (UINT32 i = 0; i < stack_words; ++i) {
+        UINT64 address = g_service_user_rsp + (UINT64)i * sizeof(UINT64);
+        if (MmProbeForRead(address, sizeof(UINT64)))
+            KeLog("[user]   destroy stack[%u]=%p\n", i,
+                  (void *)(ULONG_PTR)*(volatile UINT64 *)address);
+    }
     if (g_window_destroying[slot]) return 0;
     UINT64 proc = KiWindowProcOf(a[0]);
     if (proc) {
@@ -1093,11 +1172,30 @@ static UINT64 NtUserGetMessage(UINT64 *a)
     USER_MSG_LOCAL msg;
     PKTHREAD caller = KeGetCurrentThread();
     UINT32 tid = caller ? caller->ThreadId : 0;
-    while (!KiUserTakeMessage(&msg, TRUE))
-        if (!KiUserWaitForInput()) return (UINT64)-1;
+    while (!KiUserTakeMessage(&msg, TRUE, a[1], (UINT32)a[2], (UINT32)a[3])) {
+        PKTHREAD thread = KeGetCurrentThread();
+        USER_MSG_QUEUE *queue = KiUserQueueForThread(thread ? thread->ThreadId : 0);
+        if (!queue || (!queue->InputEvent && !KiUserGetInputEvent()))
+            return (UINT64)-1;
+        /* Filtered GetMessage must sleep through unrelated queued messages.
+         * Reset and recheck before waiting so a matching enqueue cannot be
+         * lost between checking the queue and blocking. */
+        UINT64 flags = KiIrqSave();
+        if (queue->InputEvent) KeResetEvent(queue->InputEvent);
+        KiIrqRestore(flags);
+        if (KiUserTakeMessage(&msg, TRUE, a[1], (UINT32)a[2], (UINT32)a[3]))
+            break;
+        NTSTATUS wait_status = KeWaitForSingleObject(&queue->InputEvent->Header);
+        if (!NT_SUCCESS(wait_status)) return (UINT64)-1;
+    }
     if (!MmProbeForWrite((UINT64)user_msg, sizeof(*user_msg)))
         return (UINT64)-1;
     *user_msg = msg;
+    if (msg.Message == 0x0012)
+        KeLog("[user] dequeue WM_QUIT tid=%u hwnd=%p wp=%p lp=%p\n",
+              tid, (void *)(ULONG_PTR)msg.Hwnd,
+              (void *)(ULONG_PTR)msg.WParam,
+              (void *)(ULONG_PTR)msg.LParam);
     KeTrace("[user] GetMessage -> msg 0x%x hwnd %p (tid %lu)\n",
           (unsigned)msg.Message, (void *)msg.Hwnd, (unsigned long)tid);
     return msg.Message == 0x0012 /* WM_QUIT */ ? 0 : 1;

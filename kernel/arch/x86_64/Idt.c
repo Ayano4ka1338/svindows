@@ -57,7 +57,8 @@ void KeInitializeIdt(void)
         if (v == 2 || v == 8 || v == 18)
             ist = 1;
 
-        idt_set_gate(v, isr_stub_table[v], ist, 0x8E);
+        /* INT3 is a user-callable architectural breakpoint. */
+        idt_set_gate(v, isr_stub_table[v], ist, v == 3 ? 0xEE : 0x8E);
     }
 
     KeLoadIdt();

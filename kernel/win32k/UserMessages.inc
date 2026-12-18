@@ -165,6 +165,9 @@ static UINT32 KiUserWindowOwner(UINT64 hwnd)
 #define WM_PAINT_ 0x000F
 
 static UINT8 g_window_update[USER_PAINT_SLOTS];
+/* Keep a busy framework from starving every window's first paint with a
+ * continuous stream of private messages. */
+static UINT8 g_user_posted_burst[USER_MAX_THREAD_QUEUES];
 
 /* First window owned by `tid` that still owes a WM_PAINT, in creation order
  * (parents before children, which is the order win32k paints in). */
@@ -174,6 +177,16 @@ static UINT16 KiUserNextUpdateWindow(UINT32 tid)
         return 0;
     for (UINT16 slot = 1; slot < USER_PAINT_SLOTS; slot++)
         if (g_window_update[slot] && g_window_owner[slot] == tid)
+            return slot;
+    return 0;
+}
+
+static UINT16 KiUserNextFilteredUpdateWindow(UINT32 tid, UINT64 hwnd)
+{
+    if (!hwnd) return KiUserNextUpdateWindow(tid);
+    for (UINT16 slot = 1; slot < USER_PAINT_SLOTS; ++slot)
+        if (g_window_update[slot] && g_window_owner[slot] == tid &&
+            KiUserWindowHandle(slot) == hwnd)
             return slot;
     return 0;
 }
@@ -214,6 +227,10 @@ static BOOLEAN KiUserEnqueueMessagePrivate(UINT64 hwnd, UINT32 message,
     msg->Private = private;
     if (front) queue->Tail = index;
     else queue->Head = next;
+    if (message == 0x0012)
+        KeLog("[user] enqueue WM_QUIT tid=%u hwnd=%p head=%u tail=%u wp=%p\n",
+              tid, (void *)(ULONG_PTR)hwnd, queue->Head, queue->Tail,
+              (void *)(ULONG_PTR)wparam);
     KiUserSyncInputEvent(queue);
     KiIrqRestore(flags);
     return TRUE;
@@ -246,6 +263,10 @@ static BOOLEAN KiUserEnqueueThreadMessage(UINT32 target_tid, UINT32 message,
     msg->LParam = lparam;
     msg->Time = (UINT32)(KeGetTickCount() * 10);
     queue->Head = next;
+    if (message == 0x0012)
+        KeLog("[user] enqueue thread WM_QUIT tid=%u head=%u tail=%u wp=%p\n",
+              target_tid, queue->Head, queue->Tail,
+              (void *)(ULONG_PTR)wparam);
     KiUserSyncInputEvent(queue);
     KiIrqRestore(flags);
     return TRUE;
@@ -311,7 +332,17 @@ static void KiUserValidateWindow(UINT16 slot)
     KiIrqRestore(flags);
 }
 
-static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove)
+static BOOLEAN KiUserMessageMatches(const USER_MSG_LOCAL *msg, UINT64 hwnd,
+                                    UINT32 first, UINT32 last)
+{
+    if (hwnd && msg->Hwnd != hwnd) return FALSE;
+    if (!first && !last) return TRUE;
+    if (first > last) return FALSE;
+    return msg->Message >= first && msg->Message <= last;
+}
+
+static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove,
+                                 UINT64 hwnd, UINT32 first, UINT32 last)
 {
     PKTHREAD thread = KeGetCurrentThread();
     USER_MSG_QUEUE *queue =
@@ -319,13 +350,27 @@ static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove)
     if (!queue)
         return FALSE;
     UINT64 flags = KiIrqSave();
-    if (queue->Tail == queue->Head) {
+    UINT32 queue_index = (UINT32)(queue - g_user_thread_queues);
+    UINT32 match = queue->Tail;
+    while (match != queue->Head &&
+           !KiUserMessageMatches(&queue->Msgs[match], hwnd, first, last))
+        match = (match + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+    BOOLEAN have_posted = match != queue->Head;
+    BOOLEAN queue_empty = queue->Tail == queue->Head;
+    BOOLEAN paint_filter = (!first && !last) ||
+        (first <= WM_PAINT_ && last >= WM_PAINT_);
+    BOOLEAN paint_turn = !queue_empty && queue_index < USER_MAX_THREAD_QUEUES &&
+        g_user_posted_burst[queue_index] >= 12 && paint_filter &&
+        KiUserNextFilteredUpdateWindow(thread ? thread->ThreadId : 0, hwnd) != 0;
+    if ((!have_posted && queue_empty) || paint_turn) {
         /* Nothing posted. An invalid window becomes WM_PAINT right here, which
          * is where win32k generates it: paint messages live in the window's
          * update region, never in the queue, so they are always produced last
          * and always after everything that was actually posted. */
-        UINT16 slot = KiUserNextUpdateWindow(thread ? thread->ThreadId : 0);
-        if (!slot) {
+        UINT16 slot = paint_filter
+            ? KiUserNextFilteredUpdateWindow(thread ? thread->ThreadId : 0, hwnd)
+            : 0;
+        if (!slot && queue_empty) {
             UINT64 now = KeGetTickCount();
             USER_WINDOW_TIMER *timer = KiUserDueTimer(queue, now);
             if (timer) {
@@ -340,6 +385,9 @@ static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove)
             KiIrqRestore(flags);
             return timer != NULL;
         }
+        if (!slot) {
+            /* No paint is pending: continue with the posted queue below. */
+        } else {
         memset(out, 0, sizeof(*out));
         out->Hwnd = KiUserWindowHandle(slot);
         out->Message = WM_PAINT_;
@@ -348,23 +396,44 @@ static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove)
          * Count every delivery, not just the removing ones, so a client that
          * neither paints nor validates cannot livelock its own message loop
          * on a window we hand it forever. */
-        if (g_window_update[slot] && !--g_window_update[slot]) {
+        if (remove && g_window_update[slot] && !--g_window_update[slot]) {
             KeLog("[user] WM_PAINT for HWND %p went unpainted; validating the "
                   "window to keep the message loop live\n", (void *)out->Hwnd);
             KiUserSyncInputEvent(queue);
         }
+        if (remove && queue_index < USER_MAX_THREAD_QUEUES)
+            g_user_posted_burst[queue_index] = 0;
         KiIrqRestore(flags);
         return TRUE;
+        }
     }
-    *out = queue->Msgs[queue->Tail];
+    if (!have_posted) {
+        KiIrqRestore(flags);
+        return FALSE;
+    }
+    *out = queue->Msgs[match];
     if (remove) {
         queue->LastMessageX = out->PtX;
         queue->LastMessageY = out->PtY;
-        queue->Tail = (queue->Tail + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+        UINT32 move = match;
+        UINT32 next = (move + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+        while (next != queue->Head) {
+            queue->Msgs[move] = queue->Msgs[next];
+            move = next;
+            next = (next + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+        }
+        queue->Head = (queue->Head + USER_MESSAGE_QUEUE_CAPACITY - 1) %
+                      USER_MESSAGE_QUEUE_CAPACITY;
+        if (queue_index < USER_MAX_THREAD_QUEUES &&
+            g_user_posted_burst[queue_index] < 12)
+            g_user_posted_burst[queue_index]++;
         if ((out->Message == 0x0100 || out->Message == 0x0101 ||
              out->Message == 0x0104 || out->Message == 0x0105) && out->WParam < 256)
             queue->KeyState[out->WParam] = out->Message == 0x0100 || out->Message == 0x0104;
         if (out->Message >= 0x0200 && out->Message <= 0x020A) {
+            queue->KeyState[0x01] = !!(out->WParam & 1);  /* VK_LBUTTON */
+            queue->KeyState[0x02] = !!(out->WParam & 2);  /* VK_RBUTTON */
+            queue->KeyState[0x04] = !!(out->WParam & 16); /* VK_MBUTTON */
             queue->KeyState[0x10] = !!(out->WParam & 4);
             queue->KeyState[0x11] = !!(out->WParam & 8);
         }
@@ -584,7 +653,7 @@ static UINT64 NtUserPeekMessage(UINT64 *a)
     BOOLEAN remove = ((UINT32)a[4] & 1) != 0; /* PM_REMOVE */
     if (!user_msg || !MmProbeForWrite((UINT64)user_msg, sizeof(*user_msg)))
         return 0;
-    if (!KiUserTakeMessage(&msg, remove))
+    if (!KiUserTakeMessage(&msg, remove, a[1], (UINT32)a[2], (UINT32)a[3]))
         return 0;
     *user_msg = msg;
     return 1;
@@ -674,7 +743,12 @@ static BOOLEAN KiUserWaitForInput(void)
     USER_MSG_QUEUE *queue = KiUserQueueForThread(thread ? thread->ThreadId : 0);
     if (!queue || (!queue->InputEvent && !KiUserGetInputEvent())) return FALSE;
     KiUserSyncInputEvent(queue);
-    return NT_SUCCESS(KeWaitForSingleObject(&queue->InputEvent->Header));
+    NTSTATUS status = KeWaitForSingleObject(&queue->InputEvent->Header);
+    if (!NT_SUCCESS(status))
+        KeLog("[user] input wait failed tid=%lu status=%08x event=%p\n",
+              (unsigned long)(thread ? thread->ThreadId : 0), status,
+              (void *)queue->InputEvent);
+    return NT_SUCCESS(status);
 }
 
 /* NtUserCallNoParam(routine): the routine index is the only argument, so it

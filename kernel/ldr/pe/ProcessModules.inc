@@ -25,7 +25,7 @@ static void ldr_link_module(LDR_LOADED *m)
 {
     if (!g_peb_ldr || m->Linked)
         return;
-    if (g_ldr_cursor + sizeof(LDR_DATA_TABLE_ENTRY) + 128 > g_ldr_end)
+    if (g_ldr_cursor + sizeof(LDR_DATA_TABLE_ENTRY) + 800 > g_ldr_end)
         return; /* out of room */
 
     PLDR_DATA_TABLE_ENTRY e = (PLDR_DATA_TABLE_ENTRY)g_ldr_cursor;
@@ -38,11 +38,16 @@ static void ldr_link_module(LDR_LOADED *m)
                        : NULL;
     e->SizeOfImage = nt ? nt->OptionalHeader.SizeOfImage : 0;
 
-    /* Widen the ASCII module name into a UTF-16 buffer for BaseDllName. */
+    /* Keep the base name for loader lookups and the resolved path for APIs
+     * such as GetModuleFileName, which resource lookup uses to find .mui. */
+    const char *base_name = m->Name;
+    for (const char *p = m->Name; *p; p++)
+        if (*p == '/' || *p == '\\')
+            base_name = p + 1;
     UINT16 *wname = (UINT16 *)g_ldr_cursor;
     int n = 0;
-    for (; m->Name[n] && n < 63; n++)
-        wname[n] = (UINT16)(UCHAR)m->Name[n];
+    for (; base_name[n] && n < 63; n++)
+        wname[n] = (UINT16)(UCHAR)base_name[n];
     wname[n] = 0;
     g_ldr_cursor += (n + 1) * sizeof(UINT16);
     g_ldr_cursor = (UINT8 *)(((UINT64)g_ldr_cursor + 7) & ~7ULL); /* realign */
@@ -50,7 +55,16 @@ static void ldr_link_module(LDR_LOADED *m)
     e->BaseDllName.Length = (USHORT)(n * 2);
     e->BaseDllName.MaximumLength = (USHORT)((n + 1) * 2);
     e->BaseDllName.Buffer = wname;
-    e->FullDllName = e->BaseDllName;
+    UINT16 *wpath = (UINT16 *)g_ldr_cursor;
+    int path_length = 0;
+    for (; m->Path[path_length] && path_length < 259; path_length++)
+        wpath[path_length] = (UINT16)(UCHAR)m->Path[path_length];
+    wpath[path_length] = 0;
+    g_ldr_cursor += (path_length + 1) * sizeof(UINT16);
+    g_ldr_cursor = (UINT8 *)(((UINT64)g_ldr_cursor + 7) & ~7ULL);
+    e->FullDllName.Length = (USHORT)(path_length * sizeof(UINT16));
+    e->FullDllName.MaximumLength = (USHORT)((path_length + 1) * sizeof(UINT16));
+    e->FullDllName.Buffer = wpath;
 
     InsertTailList(&g_peb_ldr->InLoadOrderModuleList, &e->InLoadOrderLinks);
     InsertTailList(&g_peb_ldr->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
@@ -465,7 +479,7 @@ NTSTATUS LdrLoadExecutable(const char *filename, UINT64 *entry_out,
 
     /* Register the exe itself as the first module (load-order head), before its
      * dependencies get pulled in by import resolution. */
-    if (!remember_module(filename, base)) {
+    if (!remember_module(filename, filename, base)) {
         LdrpReleaseImagePages(base, PAGE_ALIGN_UP(nt->OptionalHeader.SizeOfImage));
         return STATUS_INSUFFICIENT_RESOURCES;
     }

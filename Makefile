@@ -136,6 +136,9 @@ AUTHZ      := $(BUILD)/authz.dll
 SHLWAPI    := $(BUILD)/shlwapi.dll
 GDIPLUS    := $(BUILD)/gdiplus.dll
 OLEAUT32   := $(BUILD)/oleaut32.dll
+ODBC32     := $(BUILD)/odbc32.dll
+PROPSYS    := $(BUILD)/propsys.dll
+MSFTEDIT   := $(BUILD)/msftedit.dll
 RPCRT4     := $(BUILD)/rpcrt4.dll
 WINMM      := $(BUILD)/winmm.dll
 WINDOWSCODECS := $(BUILD)/windowscodecs.dll
@@ -180,7 +183,12 @@ WINDOWS1_NAMES := $(notdir $(WINDOWS1_FILES))
 WINDOWS3_FILES := $(shell find user/d/windows3 -type f -print | sort)
 WINDOWS3_DIRS := $(shell find user/d/windows3 -mindepth 1 -type d -print | sort)
 WINDOWS3_NAMES := $(notdir $(WINDOWS3_FILES))
-WINDOWS7_FILES := $(sort $(wildcard user/w/windows7/*))
+WINDOWS7_FILES := $(sort $(wildcard user/w/windows7/*.exe user/w/windows7/*.dll user/w/windows7/*.mui))
+WINDOWS7_MUI_FILES := $(wildcard user/w/windows7/en-US/*)
+WINDOWS_RIBBON_DLL ?= $(wildcard user/w/windows-system32/UIRibbon.dll)
+WINDOWS_RIBBON_RES_DLL ?= $(wildcard user/w/windows-system32/UIRibbonRes.dll)
+WINDOWS_RIBBON_MUI_FILES := $(wildcard user/w/windows-system32/en-US/*.mui)
+WINDOWS_UIA_DLLS := $(wildcard user/w/windows-system32/UIAutomationCore.dll user/w/windows-system32/oleacc.dll user/w/windows-system32/psapi.dll)
 WINDOWS_FILES := $(sort $(wildcard user/w/windows/*))
 WINDOWS_NAMES := $(sort $(WINDOWS1_NAMES) $(WINDOWS3_NAMES))
 # Filter the Windows names as well, so stale copies cannot leak under C:\DOOM.
@@ -290,7 +298,7 @@ $(DOS_IMAGE_CONFIG): .FORCE
 	@printf '%s\n' '$(abspath $(DOS_BOOT_IMAGE))|$(PROGRAM)|$(INITRD_SIZE_MB)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 
-$(OBJ) $(NTDLL) $(KERNEL32) $(ADVAPI32) $(MSVCRT) $(CRT0) $(CMD) $(CMDUTIL) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(CONTROL_OBJ) $(NOTEPAD) $(CALC): $(BUILD_CONFIG)
+$(OBJ) $(NTDLL) $(KERNEL32) $(ADVAPI32) $(MSVCRT) $(CRT0) $(CMD) $(CMDUTIL) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(CONTROL_OBJ) $(NOTEPAD) $(CALC): $(BUILD_CONFIG)
 
 $(BUILD)/%.c.o: %.c
 	@mkdir -p $(dir $@)
@@ -405,8 +413,8 @@ $(MSVCRT): user/w/msvcrt/Msvcrt.c $(MSVCRT_PARTS) $(KERNEL32)
 	           "/export:??1type_info@@UEAA@XZ=msvcrt_type_info_dtor" \
 	           "/export:??2@YAPEAX_K@Z=msvcrt_operator_new" \
 	           "/export:??3@YAXPEAX@Z=msvcrt_operator_delete" \
-	           /export:_CxxThrowException=__CxxThrowException \
-	           $(BUILD)/msvcrt.obj $(KERNEL32LIB)
+	           /export:_CxxThrowException=ntdll._CxxThrowException \
+	           $(BUILD)/msvcrt.obj $(NTDLLLIB) $(KERNEL32LIB)
 	@echo "  DLL   $(MSVCRT)"
 
 # crt0.obj: the C runtime startup (mainCRTStartup). Linked into every program
@@ -453,7 +461,8 @@ $(UXTHEME): user/w/uxtheme/Uxtheme.c user/w/uxtheme/Uxtheme.h $(GDI32) $(KERNEL3
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -DSV_UXTHEME_BUILD $(NOTEPAD_INC) -c user/w/uxtheme/Uxtheme.c -o $(BUILD)/uxtheme.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x240000000 \
-	           /out:$@ /implib:$(UXTHEMELIB) $(BUILD)/uxtheme.obj $(GDI32LIB) $(KERNEL32LIB)
+	           /out:$@ /implib:$(UXTHEMELIB) /export:DrawThemeBackgroundEx,@47 \
+	           $(BUILD)/uxtheme.obj $(GDI32LIB) $(KERNEL32LIB)
 	@echo "  DLL   $@"
 
 # Shared common controls are a separate Win32 library layered on USER32/GDI32.
@@ -528,6 +537,27 @@ $(OLEAUT32): user/w/oleaut32/Oleaut32.c user/w/oleaut32/Oleaut32.def $(KERNEL32)
 	           $(BUILD)/oleaut32.obj $(KERNEL32LIB)
 	@echo "  DLL   $@"
 
+$(ODBC32): user/w/odbc32/Odbc32.c user/w/odbc32/Odbc32.def
+	@mkdir -p $(BUILD)
+	$(CLANGWIN) -c user/w/odbc32/Odbc32.c -o $(BUILD)/odbc32.obj
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2B0000000 \
+	           /def:user/w/odbc32/Odbc32.def /out:$@ $(BUILD)/odbc32.obj
+	@echo "  DLL   $@"
+
+$(PROPSYS): user/w/propsys/Propsys.c user/w/propsys/Propsys.def $(KERNEL32)
+	@mkdir -p $(BUILD)
+	$(CLANGWIN) -c user/w/propsys/Propsys.c -o $(BUILD)/propsys.obj
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2C0000000 \
+	           /def:user/w/propsys/Propsys.def /out:$@ $(BUILD)/propsys.obj $(KERNEL32LIB)
+	@echo "  DLL   $@"
+
+$(MSFTEDIT): user/w/msftedit/Msftedit.c user/w/msftedit/Msftedit.def
+	@mkdir -p $(BUILD)
+	$(CLANGWIN) -c user/w/msftedit/Msftedit.c -o $(BUILD)/msftedit.obj
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2F0000000 \
+	           /def:user/w/msftedit/Msftedit.def /out:$@ $(BUILD)/msftedit.obj
+	@echo "  DLL   $@"
+
 $(RPCRT4): user/w/rpcrt4/Rpcrt4.c user/w/rpcrt4/Rpcrt4.def $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/rpcrt4/Rpcrt4.c -o $(BUILD)/rpcrt4.obj
@@ -536,9 +566,9 @@ $(RPCRT4): user/w/rpcrt4/Rpcrt4.c user/w/rpcrt4/Rpcrt4.def $(KERNEL32)
 	           $(BUILD)/rpcrt4.obj $(KERNEL32LIB)
 	@echo "  DLL   $@"
 
-$(WINMM): user/w/winmm/Winmm.c user/w/winmm/Winmm.def $(KERNEL32)
+$(WINMM): Makefile user/w/winmm/Winmm.c user/w/winmm/Winmm.def $(KERNEL32)
 	$(CLANGWIN) -c user/w/winmm/Winmm.c -o $(BUILD)/winmm.obj
-	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2B0000000 \
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2D0000000 \
 	           /def:user/w/winmm/Winmm.def /out:$@ /implib:$(BUILD)/winmm.lib \
 	           $(BUILD)/winmm.obj $(KERNEL32LIB)
 	@echo "  DLL   $@"
@@ -556,7 +586,7 @@ $(TASK_SERVICES): $(BUILD)/%.dll: Makefile user/w/taskservices/%.c $(KERNEL32)
 $(WINDOWSCODECS): user/w/windowscodecs/WindowsCodecs.c user/w/windowscodecs/WindowsCodecs.def user/w/windowscodecs/third_party/stb_image.h $(wildcard user/w/windowscodecs/include/*.h) $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -mno-stack-arg-probe -Iuser/w/windowscodecs/include -c user/w/windowscodecs/WindowsCodecs.c -o $(BUILD)/windowscodecs.obj
-	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2C0000000 \
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x330000000 \
 	           /def:user/w/windowscodecs/WindowsCodecs.def /out:$@ \
 	           $(BUILD)/windowscodecs.obj $(KERNEL32LIB)
 	@echo "  DLL   $@"
@@ -618,7 +648,7 @@ $(ALPINE_APK): tools/StageAlpineApk.py tools/alpine-apk.lock.json tools/AlpineFe
 $(DOS_TESTS): tools/BuildDosTests.py
 	python3 $< $(BUILD)/dos-tests
 
-$(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
+$(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS7_MUI_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
 	@mkdir -p $(BUILD)
 # Include the offline Alpha client and Mesa's software OpenGL stack while
 # keeping the initrd small enough for a contiguous Multiboot2 allocation.
@@ -644,9 +674,25 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	mcopy -i $(INITRD) $(SHLWAPI) ::WINDOWS/SYSTEM32/SHLWAPI.DLL
 	mcopy -i $(INITRD) $(GDIPLUS) ::WINDOWS/SYSTEM32/GDIPLUS.DLL
 	mcopy -i $(INITRD) $(OLEAUT32) ::WINDOWS/SYSTEM32/OLEAUT32.DLL
+	mcopy -i $(INITRD) $(ODBC32) ::WINDOWS/SYSTEM32/ODBC32.DLL
+	mcopy -i $(INITRD) $(PROPSYS) ::WINDOWS/SYSTEM32/PROPSYS.DLL
+	mcopy -i $(INITRD) $(MSFTEDIT) ::WINDOWS/SYSTEM32/MSFTEDIT.DLL
 	mcopy -i $(INITRD) $(RPCRT4) ::WINDOWS/SYSTEM32/RPCRT4.DLL
 	mcopy -i $(INITRD) $(WINMM) ::WINDOWS/SYSTEM32/WINMM.DLL
 	mcopy -i $(INITRD) $(WINDOWSCODECS) ::WINDOWS/SYSTEM32/WINDOWSCODECS.DLL
+	if [ -n "$(WINDOWS_RIBBON_DLL)" ]; then \
+	    mcopy -i $(INITRD) "$(WINDOWS_RIBBON_DLL)" ::WINDOWS/SYSTEM32/UIRIBBON.DLL; \
+	fi
+	if [ -n "$(WINDOWS_RIBBON_RES_DLL)" ]; then \
+	    mcopy -i $(INITRD) "$(WINDOWS_RIBBON_RES_DLL)" ::WINDOWS/SYSTEM32/UIRIBBONRES.DLL; \
+	fi
+	if [ -n "$(WINDOWS_UIA_DLLS)" ]; then \
+	    mcopy -i $(INITRD) $(WINDOWS_UIA_DLLS) ::WINDOWS/SYSTEM32/; \
+	fi
+	if [ -n "$(WINDOWS_RIBBON_MUI_FILES)" ]; then \
+	    mmd -i $(INITRD) ::WINDOWS/SYSTEM32/en-US; \
+	    mcopy -i $(INITRD) $(WINDOWS_RIBBON_MUI_FILES) ::WINDOWS/SYSTEM32/en-US/; \
+	fi
 	mcopy -i $(INITRD) $(IPHLPAPI) ::WINDOWS/SYSTEM32/IPHLPAPI.DLL
 	for dll in $(TASK_SERVICES); do mcopy -i $(INITRD) "$$dll" ::WINDOWS/SYSTEM32/; done
 	mcopy -i $(INITRD) $(COMMAND_BINS) ::WINDOWS/SYSTEM32/
@@ -662,6 +708,10 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	    rel=$${f#user/d/windows3/}; \
 	    mcopy -i $(INITRD) "$$f" "::WINDOWS3/$$rel"; \
 	done
+	if [ -n "$(WINDOWS7_MUI_FILES)" ]; then \
+	    mmd -i $(INITRD) ::WINDOWS7/en-US; \
+	    mcopy -i $(INITRD) $(WINDOWS7_MUI_FILES) ::WINDOWS7/en-US/; \
+	fi
 	if [ -n "$(WINDOWS7_FILES)" ]; then mcopy -i $(INITRD) $(WINDOWS7_FILES) ::WINDOWS7/; fi
 	mmd -i $(INITRD) ::DOS
 	mcopy -i $(INITRD) user/d/win.bat ::DOS/WIN.BAT
@@ -738,6 +788,8 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	if [ -n "$(IMAGE_PROGRAM)" ]; then mcopy -i $(INITRD) $(IMAGE_PROGRAM) ::$(PROGRAM); fi
 
 	@echo "  INITRD $(INITRD)"
+
+$(INITRD): $(WINDOWS_RIBBON_DLL) $(WINDOWS_RIBBON_RES_DLL) $(WINDOWS_RIBBON_MUI_FILES) $(WINDOWS_UIA_DLLS)
 
 $(KERNEL): $(OBJ) $(LWIP_MAKEFILE) kernel/arch/x86_64/Linker.ld
 	@mkdir -p $(dir $@)

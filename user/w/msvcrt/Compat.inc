@@ -6,6 +6,62 @@
 
 /* Floating-point code the compiler emits expects this sentinel linked in. */
 int _fltused;
+__declspec(dllexport) int __argc;
+static WCHAR *g_empty_wargv[1];
+__declspec(dllexport) WCHAR **__wargv=g_empty_wargv;
+
+__declspec(dllexport) int _wsplitpath_s(const WCHAR *path,
+    WCHAR *drive, SIZE_T drive_cap, WCHAR *dir, SIZE_T dir_cap,
+    WCHAR *fname, SIZE_T fname_cap, WCHAR *ext, SIZE_T ext_cap)
+{
+    if (!path) return 22;
+    SIZE_T n=wcslen(path), root=0, slash=0, dot=(SIZE_T)-1;
+    if (n>=2 && path[1]==':') root=2;
+    for(SIZE_T i=root;i<n;i++) if(path[i]=='/'||path[i]=='\\') slash=i+1;
+    for(SIZE_T i=slash;i<n;i++) if(path[i]=='.') dot=i;
+    SIZE_T dn=root, rn=slash-root, fn=(dot==(SIZE_T)-1?n:dot)-slash, en=dot==(SIZE_T)-1?0:n-dot;
+    if ((drive&&drive_cap<=dn)||(dir&&dir_cap<=rn)||(fname&&fname_cap<=fn)||(ext&&ext_cap<=en)) return 34;
+    if(drive){for(SIZE_T i=0;i<dn;i++)drive[i]=path[i];drive[dn]=0;}
+    if(dir){for(SIZE_T i=0;i<rn;i++)dir[i]=path[root+i];dir[rn]=0;}
+    if(fname){for(SIZE_T i=0;i<fn;i++)fname[i]=path[slash+i];fname[fn]=0;}
+    if(ext){for(SIZE_T i=0;i<en;i++)ext[i]=path[dot+i];ext[en]=0;}
+    return 0;
+}
+__declspec(dllexport) char *_expand(const char *path, char *out, SIZE_T cap)
+{
+    if(!path)return 0;SIZE_T n=strlen(path)+1;
+    if(!out)out=(char*)malloc(n);else if(cap<n)return 0;
+    if(out)memcpy(out,path,n);return out;
+}
+__declspec(dllexport) double wcstod(const WCHAR *s, WCHAR **end)
+{
+    const WCHAR *p=s;while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;
+    BOOL neg=0;if(*p=='+'||*p=='-'){neg=(*p=='-');p++;}
+    double v=0.0;BOOL any=0;
+    while(*p>='0'&&*p<='9'){v=v*10.0+(*p++-'0');any=1;}
+    if(*p=='.'){p++;double place=0.1;while(*p>='0'&&*p<='9'){v+=(*p++-'0')*place;place*=0.1;any=1;}}
+    if(!any){if(end)*end=(WCHAR*)s;return 0.0;}
+    int exp=0;BOOL eneg=0;
+    if(*p=='e'||*p=='E'){const WCHAR *mark=p++;if(*p=='+'||*p=='-'){eneg=(*p=='-');p++;}
+        if(*p<'0'||*p>'9')p=mark;else while(*p>='0'&&*p<='9'){if(exp<400)exp=exp*10+(*p-'0');p++;}}
+    while(exp-->0)v=eneg?v/10.0:v*10.0;
+    if(end)*end=(WCHAR*)p;return neg?-v:v;
+}
+__declspec(dllimport) HANDLE GetProcessHeap(void);
+__declspec(dllimport) SIZE_T HeapSize(HANDLE heap, DWORD flags, const void *block);
+__declspec(dllimport) void *HeapReAlloc(HANDLE heap, DWORD flags, void *ptr, SIZE_T size);
+__declspec(dllexport) SIZE_T _msize(void *block)
+{ return block?HeapSize(GetProcessHeap(),0,block):(SIZE_T)-1; }
+__declspec(dllexport) int vswprintf_s(WCHAR *out, SIZE_T cap,
+                                      const WCHAR *format, __builtin_va_list ap)
+{ return _vsnwprintf_s(out,cap,(SIZE_T)-1,format,ap); }
+__declspec(dllexport) int _vscwprintf(const WCHAR *format, __builtin_va_list ap)
+{ WCHAR buffer[512]; return _vsnwprintf(buffer,512,format,ap); }
+__declspec(dllexport) int swprintf_s(WCHAR *out, SIZE_T cap,const WCHAR *format,...)
+{
+    __builtin_va_list ap;__builtin_va_start(ap,format);
+    int n=_vsnwprintf_s(out,cap,(SIZE_T)-1,format,ap);__builtin_va_end(ap);return n;
+}
 
 __declspec(dllexport) void *realloc(void *p, SIZE_T n)
 {
@@ -15,11 +71,7 @@ __declspec(dllexport) void *realloc(void *p, SIZE_T n)
         free(p);
         return 0;
     }
-    void *fresh = malloc(n);
-    if (fresh)
-        memcpy(fresh, p, n);
-    free(p);
-    return fresh;
+    return HeapReAlloc(GetProcessHeap(), 0, p, n);
 }
 
 /* The CRT lock set: real msvcrt guards its streams and the locale with a
@@ -281,6 +333,52 @@ __declspec(dllexport) double log10(double x)
     return exponent * 0.3010299956639812 + 0.8685889638065036 * sum;
 }
 
+__declspec(dllexport) double log(double x)
+{
+    double result;
+    __asm__ volatile("fldln2; fldl %1; fyl2x; fstpl %0"
+                     : "=m"(result) : "m"(x) : "st", "st(1)");
+    return result;
+}
+
+__declspec(dllexport) float logf(float x)
+{
+    return (float)log(x);
+}
+
+__declspec(dllexport) float expf(float x)
+{
+    if (x >= 100.0f) return __builtin_inff();
+    if (x <= -110.0f) return 0.0f;
+
+    float result;
+    __asm__ volatile("flds %1; fldl2e; fmulp; fld %%st(0); frndint;"
+                     "fxch; fsub %%st(1), %%st(0); f2xm1; fld1; faddp;"
+                     "fscale; fstp %%st(1); fstps %0"
+                     : "=m"(result) : "m"(x) : "st", "st(1)", "st(2)");
+    return result;
+}
+
+__declspec(dllexport) double fmod(double x, double y)
+{
+    double result;
+    __asm__ volatile("fldl %2; fldl %1;"
+                     "1: fprem; fnstsw %%ax; testw $0x400, %%ax; jnz 1b;"
+                     "fstp %%st(1); fstpl %0"
+                     : "=m"(result) : "m"(x), "m"(y) : "ax", "cc", "st", "st(1)");
+    return result;
+}
+
+__declspec(dllexport) int _finite(double x)
+{
+    return __builtin_isfinite(x);
+}
+
+__declspec(dllexport) int _isnan(double x)
+{
+    return __builtin_isnan(x);
+}
+
 __declspec(dllexport) char *getenv(const char *name)
 {
     (void)name;
@@ -361,6 +459,7 @@ __declspec(dllexport) double pow(double base, double exp)
 }
 __declspec(dllexport) float floorf(float x) { return (float)floor(x); }
 __declspec(dllexport) float ceilf(float x) { return (float)ceil(x); }
+__declspec(dllexport) float sqrtf(float x) { return (float)sqrt((double)x); }
 
 /* Time: a monotonic-ish epoch over GetTickCount keeps difftime/mktime/localtime
  * self-consistent without timezone rules. */
@@ -381,6 +480,8 @@ __declspec(dllexport) struct tm_shim *localtime(const __time_t_shim *t)
     memset(&g_tm, 0, sizeof(g_tm));
     return &g_tm;
 }
+__declspec(dllexport) struct tm_shim *gmtime(const __time_t_shim *t)
+{ return localtime(t); }
 __declspec(dllexport) __time_t_shim mktime(struct tm_shim *tm)
 {
     (void)tm;
@@ -836,6 +937,30 @@ __declspec(dllexport) int _i64tow_s(long long value, WCHAR *out, SIZE_T cap, int
 }
 __declspec(dllexport) int _itow_s(int value, WCHAR *out, SIZE_T cap, int radix)
 { return _i64tow_s(value,out,cap,radix); }
+__declspec(dllexport) int _ltow_s(long value, WCHAR *out, SIZE_T cap, int radix)
+{ return _i64tow_s(value,out,cap,radix); }
+__declspec(dllexport) WCHAR *_ltow(long value, WCHAR *out, int radix)
+{ return out && !_ltow_s(value,out,34,radix) ? out : 0; }
+__declspec(dllexport) WCHAR *_ultow(unsigned long value, WCHAR *out, int radix)
+{
+    if (!out || radix<2 || radix>36) return 0;
+    WCHAR tmp[34]; SIZE_T n=0; unsigned long v=value;
+    do { unsigned d=(unsigned)(v%(unsigned)radix);tmp[n++]=(WCHAR)(d<10?'0'+d:'a'+d-10);v/=(unsigned)radix; } while(v&&n<33);
+    for(SIZE_T i=0;i<n;i++)out[i]=tmp[n-1-i];out[n]=0;return out;
+}
+__declspec(dllexport) double modf(double value, double *integer)
+{
+    union { double d; unsigned long long u; } bits={value};
+    int exponent=(int)((bits.u>>52)&0x7ff)-1023;
+    if (exponent<0) { *integer=0.0; return value; }
+    if (exponent>=52) { *integer=value; return bits.u&0x7fffffffffffffffULL ? 0.0 : value; }
+    unsigned shift=(unsigned)(52-exponent);
+    unsigned long long mask=(1ULL<<shift)-1;
+    if (!(bits.u&mask)) { *integer=value; return bits.u&0x7fffffffffffffffULL ? 0.0 : value; }
+    union { double d; unsigned long long u; } integral={.u=bits.u&~mask};
+    *integer=integral.d;
+    return value-integral.d;
+}
 __declspec(dllexport) char *_itoa(int value, char *out, int radix)
 {
     if (!out || radix<2 || radix>36) return 0;
@@ -862,6 +987,20 @@ __declspec(dllexport) int wcscat_s(WCHAR *dst, SIZE_T cap, const WCHAR *src)
     if(n>=cap)return 22; while(src[i]&&n+i+1<cap){dst[n+i]=src[i];i++;}
     if(src[i]){dst[0]=0;return 34;} dst[n+i]=0; return 0;
 }
+__declspec(dllexport) int strcat_s(char *dst, SIZE_T cap, const char *src)
+{
+    if(!dst||!src||!cap)return 22;SIZE_T n=strlen(dst),i=0;
+    if(n>=cap)return 22;while(src[i]&&n+i+1<cap){dst[n+i]=src[i];i++;}
+    if(src[i]){dst[0]=0;return 34;}dst[n+i]=0;return 0;
+}
+__declspec(dllexport) int strncpy_s(char *dst, SIZE_T cap, const char *src, SIZE_T count)
+{
+    if(!dst||!src||!cap)return 22;SIZE_T i=0;
+    while(i<count&&src[i]&&i+1<cap){dst[i]=src[i];i++;}
+    if(i<count&&src[i]&&i+1>=cap){dst[0]=0;return 34;}dst[i]=0;return 0;
+}
+__declspec(dllexport) int strcpy_s(char *dst, SIZE_T cap, const char *src)
+{ return strncpy_s(dst,cap,src,src?strlen(src):(SIZE_T)-1); }
 __declspec(dllexport) int _wcslwr_s(WCHAR *s, SIZE_T cap)
 {
     if(!s||!cap)return 22; for(SIZE_T i=0;i<cap&&s[i];i++) if(s[i]>='A'&&s[i]<='Z')s[i]+=32;
@@ -882,8 +1021,6 @@ __declspec(dllexport) int mbstowcs_s(SIZE_T *converted, WCHAR *out, SIZE_T cap,
     if(out){if(i>=cap)return 34;out[i]=0;} if(converted)*converted=i+1; return 0;
 }
 __declspec(dllexport) int __uncaught_exception(void) { return 0; }
-__declspec(dllexport) void __CxxThrowException(void *object, void *record)
-{ (void)object; (void)record; ExitProcess(3); }
 __declspec(dllexport) int __CxxFrameHandler3(void)
 { return 0; }
 __declspec(dllexport) void msvcrt_type_info_dtor(void *self) { (void)self; }
@@ -896,6 +1033,14 @@ __declspec(dllexport) int __crtGetStringTypeW(DWORD info, const WCHAR *src,
       else if(c>='0'&&c<='9')t=0x0004; else if(c==' '|| (c>=9&&c<=13))t=0x0008;
       else if(c<32||c==127)t=0x0020; else if(c)t=0x0010; out[i]=t; }
     return 1;
+}
+
+__declspec(dllexport) void *__RTDynamicCast(void *object,long vf_delta,
+                                             void *source_type,void *target_type,
+                                             int is_reference)
+{
+    (void)object;(void)vf_delta;(void)source_type;(void)target_type;(void)is_reference;
+    return 0;
 }
 __declspec(dllexport) int __crtLCMapStringW(DWORD locale, DWORD flags,
         const WCHAR *src, int count, WCHAR *dst, int cap)

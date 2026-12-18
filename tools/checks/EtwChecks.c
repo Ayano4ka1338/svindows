@@ -82,6 +82,27 @@ int main(void)
     assert(EtwGetTraceEnableLevel(handle) == 4);
     assert(EtwGetTraceEnableFlags(handle) == 2);
     const char first[] = "one", second[] = "two";
+    struct {
+        ETW_CLASSIC_EVENT_HEADER Header;
+        char Payload[4];
+    } classic = {{.Size = sizeof(ETW_CLASSIC_EVENT_HEADER) + 4,
+                  .Type = 7, .Level = 3, .Version = 1}, "one"};
+    assert(SvEtwTraceEvent(handle, &classic.Header) == 0);
+    assert(SvEtwReadEvent(&event) == 0);
+    assert(event.Descriptor.Opcode == 7 && event.Descriptor.Version == 1);
+    assert(event.Size == sizeof(first) && !memcmp(event.Data, first, sizeof(first)));
+    struct {
+        ETW_CLASSIC_EVENT_HEADER Header;
+        ETW_DATA_DESCRIPTOR Fields[2];
+    } mof = {{.Size = sizeof(mof), .Flags = 0x00100000u},
+             {{(ULONGLONG)(uintptr_t)first, sizeof(first), 0},
+              {(ULONGLONG)(uintptr_t)second, sizeof(second), 0}}};
+    assert(SvEtwTraceEvent(handle, &mof.Header) == 0);
+    assert(SvEtwReadEvent(&event) == 0 && event.Size == 8);
+    assert(!memcmp(event.Data, first, sizeof(first)));
+    assert(!memcmp(event.Data + sizeof(first), second, sizeof(second)));
+    mof.Header.Size--;
+    assert(SvEtwTraceEvent(handle, &mof.Header) == ETW_ERROR_INVALID_PARAMETER);
     assert(EtwTraceMessage(handle, ETW_TRACE_MESSAGE_GUID, guid, 49,
                            first, sizeof(first), second, sizeof(second),
                            NULL, (size_t)0) == 0);

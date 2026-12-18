@@ -28,6 +28,21 @@ typedef LONG HRESULT;
 #define ETS_FOCUSED 5
 #define ETS_READONLY 6
 #define TMT_TEXTCOLOR 3803
+#define TMT_FILLCOLOR 3802
+typedef struct { int cxLeftWidth, cxRightWidth, cyTopHeight, cyBottomHeight; } MARGINS;
+typedef struct {
+    DWORD size, flags;
+    COLORREF text_color;
+    int border_size;
+    COLORREF border_color, shadow_color;
+    int text_shadow_type;
+    POINT shadow_offset;
+    COLORREF border_color2, text_color2;
+    int glow_size;
+    void *font;
+    int callback, callback_param;
+} DTTOPTS;
+typedef struct { DWORD size, flags; RECT clip; } DTBGOPTS;
 UXTHEME_API HTHEME OpenThemeData(void *hwnd, const WCHAR *class_list);
 UXTHEME_API HRESULT CloseThemeData(HTHEME theme);
 UXTHEME_API BOOL IsThemeActive(void);
@@ -39,4 +54,21 @@ UXTHEME_API HRESULT GetThemeBackgroundContentRect(HTHEME theme, HDC dc,
                  int part, int state, const RECT *rect, RECT *content);
 UXTHEME_API HRESULT GetThemeColor(HTHEME theme, int part, int state,
                                   int property, COLORREF *color);
+UXTHEME_API HRESULT GetThemeInt(HTHEME theme, int part, int state,
+                                int property, int *value);
+UXTHEME_API HRESULT GetThemeMargins(HTHEME theme, HDC dc, int part, int state,
+                                    int property, const RECT *rect,
+                                    MARGINS *margins);
+UXTHEME_API HRESULT GetThemePartSize(HTHEME theme, HDC dc, int part, int state,
+                                     RECT *rect, int mode, SIZE *size);
+UXTHEME_API HRESULT GetThemeTextExtent(HTHEME theme, HDC dc, int part,
+                                       int state, const WCHAR *text,
+                                       int count, DWORD flags,
+                                       const RECT *bounds, RECT *extent);
+UXTHEME_API HRESULT DrawThemeTextEx(HTHEME theme, HDC dc, int part, int state,
+                                    const WCHAR *text, int count, DWORD flags,
+                                    const RECT *rect, const DTTOPTS *options);
+UXTHEME_API HRESULT DrawThemeBackgroundEx(HTHEME theme, HDC dc, int part,
+                                          int state, const RECT *rect,
+                                          const DTBGOPTS *options);
 #endif

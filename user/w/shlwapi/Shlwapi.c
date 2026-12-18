@@ -46,6 +46,9 @@ __declspec(dllexport) long SHStrDupW(const WCHAR *text, WCHAR **copy)
     return 0;
 }
 
+__declspec(dllexport) unsigned long ShlwapiOrdinal628(void *a,void *b,void *c,void *d)
+{ (void)a;(void)b;(void)c;(void)d;return 0; }
+
 __declspec(dllexport) const WCHAR *StrChrW(const WCHAR *text, WCHAR ch)
 {
     if (!text) return 0;

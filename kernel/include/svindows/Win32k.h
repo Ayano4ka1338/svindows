@@ -84,6 +84,7 @@ void W32kDestroyWindowDc(UINT64 hwnd);
 #define W32K_KIND_TOPLEVEL 1
 #define W32K_KIND_DESKTOP  2  /* WorkerW/Progman: the wallpaper layer      */
 #define W32K_KIND_CHILD    4
+#define W32K_KIND_MESSAGE  5
 #define W32K_KIND_TASKBAR  3  /* Shell_TrayWnd: an always-on-top strip     */
 
 void W32kScreenCompose(void);
@@ -154,6 +155,12 @@ UINT64 NtGdiGetTextMetricsW(UINT64 *args);
 UINT64 NtGdiGetTextExtent(UINT64 *args);
 UINT64 NtGdiGetTextExtentExW(UINT64 *args);
 UINT64 NtGdiSetPixel(UINT64 *args);
+UINT64 SvNtGdiGetPixel(UINT64 *args);
+UINT64 SvNtGdiFloodFill(UINT64 *args);
+UINT64 SvNtGdiSaveDC(UINT64 *args);
+UINT64 SvNtGdiRestoreDC(UINT64 *args);
+UINT64 SvNtGdiTransparentBlt(UINT64 *args);
+UINT64 SvNtGdiAlphaBlend(UINT64 *args);
 UINT64 NtGdiRectangle(UINT64 *args);
 UINT64 NtGdiMoveTo(UINT64 *args);
 UINT64 NtGdiLineTo(UINT64 *args);

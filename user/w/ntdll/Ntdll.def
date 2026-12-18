@@ -1,5 +1,6 @@
 LIBRARY ntdll.dll
 EXPORTS
+    WinSqmSetIfMaxDWORD
     LdrInitializeProcess
     KiUserExceptionDispatcher
     RtlCaptureContext
@@ -101,11 +102,13 @@ EXPORTS
 
 ; --- USER / GDI (win32u) services used by user32.dll and gdi32.dll ---
     NtUserGetMessage
+    NtUserWaitMessage
     NtUserPeekMessage
     NtUserGetDC
     NtUserGetForegroundWindow
     NtUserGetAtomName
     NtUserRegisterWindowMessage
+    NtUserNotifyWinEvent
     NtUserFindExistingCursorIcon
     NtUserCreateWindowEx
     NtUserDestroyWindow
@@ -121,6 +124,9 @@ EXPORTS
     NtUserInvalidateRect
     NtUserValidateRect
     NtUserUpdateWindow
+    NtUserGetUpdateRect
+    NtUserGetWindowDC
+    NtUserDestroyCursor
     NtUserRegisterClassExWOW
     NtUserUnregisterClass
     NtUserTranslateMessage
@@ -154,6 +160,7 @@ EXPORTS
     NtUserMapWindowPoints
     NtUserClassLong
     NtUserSetWindowLongPtr
+    NtUserGetWindowLongPtr
     NtUserGetAncestor
     NtUserGetKeyState
     NtUserTrackMouseEvent
@@ -198,6 +205,7 @@ EXPORTS
     RtlValidateHeap
     RtlInitializeCriticalSection
     RtlInitializeCriticalSectionAndSpinCount
+    RtlSetCriticalSectionSpinCount
     RtlEnterCriticalSection
     RtlLeaveCriticalSection
     RtlTryEnterCriticalSection
@@ -305,6 +313,7 @@ EXPORTS
     EtwGetTraceEnableFlags
     EtwGetTraceLoggerHandle
     EtwLogTraceEvent
+    SvEtwTraceEvent
     EtwTraceMessage
     EtwTraceMessageVa
     EtwStartTraceW
@@ -339,6 +348,7 @@ EXPORTS
     ZwQueryValueKey = NtQueryValueKey
 
     NtUserMenuBar
+    NtUserRegisterHotKey
 
     NtUserWindowRelation
 
@@ -369,6 +379,14 @@ EXPORTS
     NtTerminateProcess
     SvNtUserGetWindowStyle
     SvNtProcessorCounterQuery
+    SvNtGdiGetPixel
+    SvNtGdiFloodFill
+    SvNtGdiSaveDC
+    SvNtGdiRestoreDC
+    SvNtGdiTransparentBlt
+    SvNtGdiAlphaBlend
+    NtYieldExecution
+    SvNtUserChildWindowFromPointEx
     RtlTimeToElapsedTimeFields
     SvNtQueryThreadExitStatus
     SvNtReadProcessMemory

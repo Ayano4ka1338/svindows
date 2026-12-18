@@ -404,6 +404,8 @@ typedef struct _KTHREAD {
     UINT64          UserDesktop; /* explicit desktop association, or inherited */
     UINT64          KernelTime, UserTime; /* scheduler samples, 100 ns */
     ULONG           ContextSwitches;
+    UINT64          CallbackOriginalStackBase;
+    UINT64          CallbackOriginalStackLimit;
 } KTHREAD, *PKTHREAD;
 
 /* Per-processor state reached through GS after swapgs. Keep the first three
@@ -457,7 +459,7 @@ _Static_assert(__builtin_offsetof(KTHREAD, RedirectPending) == 0xB29,
  * Kernel threads use the System process; every user process gets independent
  * lower-half page tables and a private Object Manager handle table.
  */
-#define MM_MAX_PROCESS_REGIONS 64
+#define MM_MAX_PROCESS_REGIONS 1024
 typedef struct _MM_PROCESS_REGION {
     UINT64 Base;
     UINT64 ReserveSize;

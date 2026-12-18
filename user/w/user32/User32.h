@@ -438,6 +438,7 @@ USER32_API HWND      CreateWindowW(const WCHAR *class_name, const WCHAR *window_
                                    void *param);
 USER32_API BOOL      DestroyWindow(HWND hwnd);
 USER32_API BOOL      ShowWindow(HWND hwnd, int command);
+USER32_API int       GetClassNameW(HWND hwnd, WCHAR *buffer, int capacity);
 USER32_API BOOL      UpdateWindow(HWND hwnd);
 USER32_API BOOL      SetWindowTextW(HWND hwnd, const WCHAR *text);
 USER32_API int       GetWindowTextW(HWND hwnd, WCHAR *buffer, int capacity);

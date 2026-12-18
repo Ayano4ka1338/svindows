@@ -63,6 +63,9 @@ extern NTSTATUS NtQueryValueKey(HANDLE KeyHandle, UNICODE_STRING *ValueName,
 extern NTSTATUS NtDeleteKey(HANDLE KeyHandle);
 extern DWORD RtlNtStatusToDosError(NTSTATUS status);
 extern long     NtClose(HANDLE h);
+extern HANDLE GetProcessHeap(void);
+extern void *HeapAlloc(HANDLE heap, DWORD flags, unsigned long long bytes);
+extern int HeapFree(HANDLE heap, DWORD flags, void *memory);
 
 /* Manifest ETW providers live in ntdll's process-local registry. Advapi32's
  * public entry points share the same handles and filtering state. */
@@ -81,6 +84,7 @@ extern DWORD EtwRegisterTraceGuidsW(void *callback, void *context,
                                     const WCHAR *mof_name,
                                     ULONGLONG *handle);
 extern DWORD EtwUnregisterTraceGuids(ULONGLONG handle);
+extern DWORD SvEtwTraceEvent(ULONGLONG logger, const void *event);
 extern DWORD EtwGetTraceEnableLevel(ULONGLONG handle);
 extern DWORD EtwGetTraceEnableFlags(ULONGLONG handle);
 extern ULONGLONG EtwGetTraceLoggerHandle(const void *buffer);
@@ -132,6 +136,23 @@ __declspec(dllexport) DWORD RegisterTraceGuidsW(void *callback, void *context,
     return EtwRegisterTraceGuidsW(callback, context, guid, count, classes,
                                   mof_path, mof_name, handle);
 }
+
+__declspec(dllexport) DWORD RegisterTraceGuidsA(void *callback, void *context,
+                                                const void *guid, DWORD count,
+                                                void *classes,
+                                                const char *mof_path,
+                                                const char *mof_name,
+                                                ULONGLONG *handle)
+{
+    /* The current ETW backend does not consume external MOF files. */
+    (void)mof_path;
+    (void)mof_name;
+    return EtwRegisterTraceGuidsW(callback, context, guid, count, classes,
+                                 0, 0, handle);
+}
+
+__declspec(dllexport) DWORD TraceEvent(ULONGLONG logger, const void *event)
+{ return SvEtwTraceEvent(logger, event); }
 
 __declspec(dllexport) DWORD UnregisterTraceGuids(ULONGLONG handle)
 { return EtwUnregisterTraceGuids(handle); }
@@ -405,25 +426,32 @@ __declspec(dllexport) LONG RegQueryValueExA(HKEY hKey, const char *valueName,
     UNICODE_STRING name;
     init_ustr(&name, wbuf, widen(wbuf, valueName ? valueName : "", 128));
 
-    /* KEY_VALUE_PARTIAL_INFORMATION header + up to a page of data. */
-    BYTE buf[512];
+    /* Leave room for normal UI state values such as the Paint Ribbon's
+     * persisted QAT markup (well above the old 512-byte cap). */
+    BYTE *buf = HeapAlloc(GetProcessHeap(), 0, 2048);
+    if (!buf) return 8;
     DWORD resultLen = 0;
     NTSTATUS st = NtQueryValueKey((HANDLE)hKey, &name, KeyValuePartialInformation,
-                                  buf, sizeof(buf), &resultLen);
-    if (!NT_SUCCESS(st))
+                                  buf, 2048, &resultLen);
+    if (!NT_SUCCESS(st)) {
+        HeapFree(GetProcessHeap(), 0, buf);
         return ERROR_FILE_NOT_FOUND;
+    }
 
     KEY_VALUE_PARTIAL_INFORMATION *kvpi = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
     if (type)
         *type = kvpi->Type;
+    DWORD capacity = cbData ? *cbData : 0;
     if (data && cbData) {
-        DWORD copy = *cbData < kvpi->DataLength ? *cbData : kvpi->DataLength;
+        DWORD copy = capacity < kvpi->DataLength ? capacity : kvpi->DataLength;
         for (DWORD i = 0; i < copy; i++)
             data[i] = kvpi->Data[i];
     }
     if (cbData)
         *cbData = kvpi->DataLength;
-    return ERROR_SUCCESS;
+    int too_small = data && cbData && capacity < kvpi->DataLength;
+    HeapFree(GetProcessHeap(), 0, buf);
+    return too_small ? 234 : ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LONG RegQueryValueExW(HKEY hKey, const WCHAR *valueName,
@@ -435,24 +463,30 @@ __declspec(dllexport) LONG RegQueryValueExW(HKEY hKey, const WCHAR *valueName,
     init_ustr(&name, (WCHAR *)(valueName ? valueName : L""),
               wide_len(valueName));
 
-    BYTE buf[512];
+    BYTE *buf = HeapAlloc(GetProcessHeap(), 0, 2048);
+    if (!buf) return 8;
     DWORD resultLen = 0;
     NTSTATUS st = NtQueryValueKey((HANDLE)hKey, &name, KeyValuePartialInformation,
-                                  buf, sizeof(buf), &resultLen);
-    if (!NT_SUCCESS(st))
+                                  buf, 2048, &resultLen);
+    if (!NT_SUCCESS(st)) {
+        HeapFree(GetProcessHeap(), 0, buf);
         return ERROR_FILE_NOT_FOUND;
+    }
 
     KEY_VALUE_PARTIAL_INFORMATION *kvpi = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
     if (type)
         *type = kvpi->Type;
+    DWORD capacity = cbData ? *cbData : 0;
     if (data && cbData) {
-        DWORD copy = *cbData < kvpi->DataLength ? *cbData : kvpi->DataLength;
+        DWORD copy = capacity < kvpi->DataLength ? capacity : kvpi->DataLength;
         for (DWORD i = 0; i < copy; i++)
             data[i] = kvpi->Data[i];
     }
     if (cbData)
         *cbData = kvpi->DataLength;
-    return ERROR_SUCCESS;
+    int too_small = data && cbData && capacity < kvpi->DataLength;
+    HeapFree(GetProcessHeap(), 0, buf);
+    return too_small ? 234 : ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LONG RegCloseKey(HKEY hKey)
@@ -593,15 +627,47 @@ __declspec(dllexport) LONG RegSetValueW(HKEY key, const WCHAR *subkey,
     return status;
 }
 
+__declspec(dllexport) LONG RegSetKeyValueW(HKEY key, const WCHAR *subkey,
+                                         const WCHAR *name, DWORD type,
+                                         const void *data, DWORD size)
+{
+    const DWORD key_set_value = 2;
+    HKEY target = key;
+    LONG status = ERROR_SUCCESS;
+    if (subkey && *subkey)
+        status = RegCreateKeyExW(key, subkey, 0, 0, 0, key_set_value, 0, &target, 0);
+    else if (is_predefined(key))
+        status = RegOpenKeyExW(key, 0, 0, key_set_value, &target);
+    if (status != ERROR_SUCCESS)
+        return status;
+
+    status = RegSetValueExW(target, name, 0, type, data, size);
+    if (target != key)
+        NtClose(target);
+    return status;
+}
+
 __declspec(dllexport) LONG RegQueryValueW(HKEY hKey, const WCHAR *subKey,
                                           void *data, LONG *data_size)
 {
+    HKEY target = hKey;
+    int opened = 0;
+    if ((subKey && subKey[0]) || is_predefined(hKey)) {
+        LONG open_status = RegOpenKeyExW(hKey, subKey, 0, KEY_READ, &target);
+        if (open_status != ERROR_SUCCESS)
+            return open_status;
+        opened = 1;
+    }
+
     DWORD type = 0;
     DWORD size = data_size ? (DWORD)*data_size : 0;
-    LONG status = RegQueryValueExW(hKey, subKey, 0, &type, data,
+    /* RegQueryValue reads the default value of the named subkey. */
+    LONG status = RegQueryValueExW(target, 0, 0, &type, data,
                                    data_size ? &size : 0);
     if (data_size)
         *data_size = (LONG)size;
+    if (opened)
+        RegCloseKey(target);
     return status;
 }
 
@@ -697,3 +763,32 @@ __declspec(dllexport) int IsTextUnicode(const void *buffer, int size, int *tests
 #include "AdvapiObjectSecurity.inc"
 #include "AdvapiLsa.inc"
 #include "AdvapiCrypto.inc"
+
+extern DWORD GetFileAttributesW(const WCHAR *path);
+
+#define ERROR_INVALID_PARAMETER 87
+#define ERROR_VOLUME_NOT_SUPPORT_EFS 6014
+#define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
+
+__declspec(dllexport) BOOL_K EncryptFileW(const WCHAR *path)
+{
+    if (!path || !*path) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE_K;
+    }
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
+        return FALSE_K;
+
+    /* Svindows volumes do not provide the Encrypting File System. */
+    SetLastError(ERROR_VOLUME_NOT_SUPPORT_EFS);
+    return FALSE_K;
+}
+
+__declspec(dllexport) BOOL_K DecryptFileW(const WCHAR *path, DWORD reserved)
+{
+    if (reserved || !path || !*path) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE_K;
+    }
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}

@@ -1,5 +1,8 @@
 LIBRARY SHLWAPI
 EXPORTS
+    SHStrDupW
+    PathStripPathW @149
+    ShlwapiOrdinal628 @628 NONAME
     SHCreateThread @16
     StrCmpICW @158
     SHGetFileDescriptionW @348

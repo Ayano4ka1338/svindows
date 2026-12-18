@@ -1,7 +1,5 @@
-/* lwIP OS port for the Svindows Executive.  All waits are scheduler waits;
- * no busy loops or fake timeouts are used.  Svindows currently has a UP
- * scheduler, so short queue critical sections use the same IRQ exclusion as
- * the rest of the kernel's dispatcher data structures. */
+/* lwIP OS port for the Svindows Executive. All waits are scheduler waits;
+ * shared lwIP state is protected across CPUs as well as against interrupts. */
 #include <svindows/Ke.h>
 #include <svindows/Ex.h>
 #include <svindows/Mm.h>
@@ -21,6 +19,7 @@ int errno;
 struct _SV_LWIP_SEM { KSEMAPHORE Semaphore; };
 struct _SV_LWIP_MUTEX { KSEMAPHORE Semaphore; };
 struct _SV_LWIP_MBOX {
+    KSPIN_LOCK Lock;
     KSEMAPHORE Items;
     KSEMAPHORE Slots;
     void **Messages;
@@ -31,6 +30,10 @@ struct _SV_LWIP_MBOX {
 };
 
 static KEVENT g_sleep_event;
+/* lwIP's SYS_ARCH_PROTECT guards shared pools and pbuf reference counts.  IRQ
+   masking alone only serializes one CPU, while the normal QEMU configuration
+   runs the network worker and tcpip_thread on separate CPUs. */
+static KSPIN_LOCK g_lwip_protect_lock;
 static BOOLEAN g_sys_initialized;
 
 static UINT64 ms_to_ticks(u32_t ms)
@@ -51,6 +54,7 @@ void sys_init(void)
 {
     if (!g_sys_initialized) {
         KeInitializeEvent(&g_sleep_event, FALSE, FALSE);
+        KeInitializeSpinLock(&g_lwip_protect_lock);
         g_sys_initialized = TRUE;
     }
 }
@@ -156,8 +160,9 @@ err_t sys_mbox_new(sys_mbox_t *mbox, int size)
     object->Head = 0;
     object->Tail = 0;
     object->Count = 0;
-    KeInitializeSemaphore(&object->Items, 0, 0x7fff);
-    KeInitializeSemaphore(&object->Slots, (LONG)capacity, 0x7fff);
+    KeInitializeSpinLock(&object->Lock);
+    KeInitializeSemaphore(&object->Items, 0, (LONG)capacity);
+    KeInitializeSemaphore(&object->Slots, (LONG)capacity, (LONG)capacity);
     *mbox = object;
     KeLog("[lwip] mailbox created: object=%p messages=%p capacity=%u\n",
           object, object->Messages, object->Capacity);
@@ -190,17 +195,17 @@ static void mbox_validate_or_bugcheck(struct _SV_LWIP_MBOX *mbox,
 
 static void mbox_enqueue(struct _SV_LWIP_MBOX *mbox, void *message)
 {
-    UINT64 irq = KiIrqSave();
+    UINT64 irq = KiAcquireRawSpinLock(&mbox->Lock);
     mbox_validate_or_bugcheck(mbox, "enqueue");
     if (mbox->Count >= mbox->Capacity) {
-        KiIrqRestore(irq);
+        KiReleaseRawSpinLock(&mbox->Lock, irq);
         KeBugCheck(KE_PHASE0_INITIALIZATION_FAILED,
                    "lwIP mailbox overfilled");
     }
     mbox->Messages[mbox->Tail] = message;
     mbox->Tail = (mbox->Tail + 1u) % mbox->Capacity;
     mbox->Count++;
-    KiIrqRestore(irq);
+    KiReleaseRawSpinLock(&mbox->Lock, irq);
     (void)KeReleaseSemaphore(&mbox->Items, 1);
 }
 
@@ -208,7 +213,6 @@ void sys_mbox_post(sys_mbox_t *mbox, void *message)
 {
     if (!mbox || !*mbox) return;
     struct _SV_LWIP_MBOX *object = *mbox;
-    mbox_validate_or_bugcheck(object, "post-before-wait");
     (void)KeWaitForSingleObject(&object->Slots.Header);
     mbox_enqueue(object, message);
 }
@@ -217,7 +221,6 @@ err_t sys_mbox_trypost(sys_mbox_t *mbox, void *message)
 {
     if (!mbox || !*mbox) return ERR_ARG;
     struct _SV_LWIP_MBOX *object = *mbox;
-    mbox_validate_or_bugcheck(object, "trypost-before-wait");
     if (KeWaitForSingleObjectTimeout(&object->Slots.Header, 0) == STATUS_TIMEOUT)
         return ERR_MEM;
     mbox_enqueue(object, message);
@@ -226,22 +229,7 @@ err_t sys_mbox_trypost(sys_mbox_t *mbox, void *message)
 
 err_t sys_mbox_trypost_fromisr(sys_mbox_t *mbox, void *message)
 {
-    if (!mbox || !*mbox) return ERR_ARG;
-    struct _SV_LWIP_MBOX *object = *mbox;
-    mbox_validate_or_bugcheck(object, "trypost-isr");
-    UINT64 irq = KiIrqSave();
-    if (object->Slots.Header.SignalState <= 0 ||
-        object->Count >= object->Capacity) {
-        KiIrqRestore(irq);
-        return ERR_MEM;
-    }
-    object->Slots.Header.SignalState--;
-    object->Messages[object->Tail] = message;
-    object->Tail = (object->Tail + 1u) % object->Capacity;
-    object->Count++;
-    KiIrqRestore(irq);
-    (void)KeReleaseSemaphore(&object->Items, 1);
-    return ERR_OK;
+    return sys_mbox_trypost(mbox, message);
 }
 
 u32_t sys_arch_mbox_fetch(sys_mbox_t *mbox, void **message, u32_t timeout_ms)
@@ -251,7 +239,6 @@ u32_t sys_arch_mbox_fetch(sys_mbox_t *mbox, void **message, u32_t timeout_ms)
      * *mbox after a context switch allowed a changed/freed handle to redirect
      * the queue access into an unrelated address space. */
     struct _SV_LWIP_MBOX *object = *mbox;
-    mbox_validate_or_bugcheck(object, "fetch-before-wait");
 
     UINT64 start = KeGetTickCount();
     NTSTATUS status = timeout_ms
@@ -260,10 +247,10 @@ u32_t sys_arch_mbox_fetch(sys_mbox_t *mbox, void **message, u32_t timeout_ms)
         : KeWaitForSingleObject(&object->Items.Header);
     if (status == STATUS_TIMEOUT) return SYS_ARCH_TIMEOUT;
 
-    UINT64 irq = KiIrqSave();
+    UINT64 irq = KiAcquireRawSpinLock(&object->Lock);
     mbox_validate_or_bugcheck(object, "fetch-after-wait");
     if (!object->Count) {
-        KiIrqRestore(irq);
+        KiReleaseRawSpinLock(&object->Lock, irq);
         KeBugCheck(KE_PHASE0_INITIALIZATION_FAILED,
                    "lwIP mailbox item semaphore/count mismatch");
     }
@@ -271,7 +258,7 @@ u32_t sys_arch_mbox_fetch(sys_mbox_t *mbox, void **message, u32_t timeout_ms)
     object->Messages[object->Head] = NULL;
     object->Head = (object->Head + 1u) % object->Capacity;
     object->Count--;
-    KiIrqRestore(irq);
+    KiReleaseRawSpinLock(&object->Lock, irq);
     (void)KeReleaseSemaphore(&object->Slots, 1);
     if (message) *message = value;
     return elapsed_ms(start);
@@ -281,20 +268,20 @@ u32_t sys_arch_mbox_tryfetch(sys_mbox_t *mbox, void **message)
 {
     if (!mbox || !*mbox) return SYS_MBOX_EMPTY;
     struct _SV_LWIP_MBOX *object = *mbox;
-    mbox_validate_or_bugcheck(object, "tryfetch-before-wait");
     /* A zero-tick dispatcher wait is a true non-blocking semaphore acquire. */
     if (KeWaitForSingleObjectTimeout(&object->Items.Header, 0) == STATUS_TIMEOUT)
         return SYS_MBOX_EMPTY;
-    UINT64 irq = KiIrqSave();
+    UINT64 irq = KiAcquireRawSpinLock(&object->Lock);
     mbox_validate_or_bugcheck(object, "tryfetch-after-wait");
-    void *value = NULL;
-    if (object->Count) {
-        value = object->Messages[object->Head];
-        object->Messages[object->Head] = NULL;
-        object->Head = (object->Head + 1u) % object->Capacity;
-        object->Count--;
+    if (!object->Count) {
+        KiReleaseRawSpinLock(&object->Lock, irq);
+        return SYS_MBOX_EMPTY;
     }
-    KiIrqRestore(irq);
+    void *value = object->Messages[object->Head];
+    object->Messages[object->Head] = NULL;
+    object->Head = (object->Head + 1u) % object->Capacity;
+    object->Count--;
+    KiReleaseRawSpinLock(&object->Lock, irq);
     (void)KeReleaseSemaphore(&object->Slots, 1);
     if (message) *message = value;
     return 0;
@@ -336,8 +323,15 @@ void sys_arch_msleep(u32_t milliseconds)
                                        ms_to_ticks(milliseconds));
 }
 
-sys_prot_t sys_arch_protect(void) { return (sys_prot_t)KiIrqSave(); }
-void sys_arch_unprotect(sys_prot_t protection) { KiIrqRestore(protection); }
+sys_prot_t sys_arch_protect(void)
+{
+    return (sys_prot_t)KiAcquireRawSpinLock(&g_lwip_protect_lock);
+}
+
+void sys_arch_unprotect(sys_prot_t protection)
+{
+    KiReleaseRawSpinLock(&g_lwip_protect_lock, (UINT64)protection);
+}
 
 u32_t sys_now(void) { return (u32_t)(KeGetTickCount() * 10u); }
 u32_t sys_jiffies(void) { return (u32_t)KeGetTickCount(); }

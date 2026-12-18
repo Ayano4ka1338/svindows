@@ -14,6 +14,18 @@ __declspec(dllimport) UINT64 NtUserInvalidateRect(HWND hwnd, const RECT *rect,
 __declspec(dllimport) UINT64 NtUserValidateRect(HWND hwnd, const RECT *rect);
 __declspec(dllimport) UINT64 NtUserUpdateWindow(HWND hwnd);
 __declspec(dllimport) UINT64 NtUserGetDC(HWND hwnd);
+__declspec(dllimport) UINT64 NtUserGetWindowDC(HWND hwnd);
+__declspec(dllimport) UINT64 NtUserGetUpdateRect(HWND hwnd, RECT *rect, BOOL erase);
+typedef struct { HDC Dc; HWND Window; } SV_WINDOW_DC_MAP;
+static SV_WINDOW_DC_MAP g_sv_window_dcs[256];
+static void sv_record_window_dc(HWND hwnd,HDC dc)
+{
+    if(!hwnd||!dc)return;SV_WINDOW_DC_MAP *empty=0;
+    for(UINT i=0;i<256;i++){if(g_sv_window_dcs[i].Dc==dc){g_sv_window_dcs[i].Window=hwnd;return;}if(!g_sv_window_dcs[i].Dc&&!empty)empty=&g_sv_window_dcs[i];}
+    if(empty)*empty=(SV_WINDOW_DC_MAP){dc,hwnd};
+}
+USER32_API HWND WindowFromDC(HDC dc)
+{ for(UINT i=0;i<256;i++)if(g_sv_window_dcs[i].Dc==dc)return g_sv_window_dcs[i].Window;return NULL; }
 
 USER32_API HDC BeginPaint(HWND hwnd, PAINTSTRUCT *paint)
 {
@@ -24,6 +36,7 @@ USER32_API HDC BeginPaint(HWND hwnd, PAINTSTRUCT *paint)
      * hands back the window's cached device context over its client raster.
      * EndPaint publishes the completed paint to the compositor. */
     HDC dc = (HDC)(UINT_PTR)NtUserBeginPaint(hwnd, paint);
+    sv_record_window_dc(hwnd,dc);
     /* BeginPaint opens a retained window-surface transaction. Erase through
      * the class/application procedure now, before the caller draws its paint
      * content; EndPaint will publish both together. */
@@ -54,6 +67,14 @@ USER32_API BOOL ValidateRect(HWND hwnd, const RECT *rect)
     return NtUserValidateRect(hwnd, rect) != 0;
 }
 
+/* Invalidate the requested region. The kernel paint queue currently tracks
+ * damage as rectangles, so conservatively queue the full client area. */
+USER32_API BOOL InvalidateRgn(HWND hwnd, HRGN region, BOOL erase)
+{
+    (void)region;
+    return InvalidateRect(hwnd, NULL, erase);
+}
+
 USER32_API BOOL UpdateWindow(HWND hwnd)
 {
     /* Synchronous WM_PAINT, including calls from another window procedure. */
@@ -66,8 +87,18 @@ USER32_API HDC GetDC(HWND hwnd)
      * area. Window DCs retain their pixels independently of the framebuffer;
      * drawing outside a BeginPaint/EndPaint pair publishes each GDI operation.
      * Repeated calls reuse the cached DC. */
-    return (HDC)(UINT_PTR)NtUserGetDC(hwnd);
+    HDC dc=(HDC)(UINT_PTR)NtUserGetDC(hwnd);sv_record_window_dc(hwnd,dc);return dc;
 }
+USER32_API HDC GetDCEx(HWND hwnd,HRGN region,DWORD flags)
+{
+    (void)region;(void)flags;return GetDC(hwnd);
+}
+
+USER32_API HDC GetWindowDC(HWND hwnd)
+{ HDC dc=(HDC)(UINT_PTR)NtUserGetWindowDC(hwnd);sv_record_window_dc(hwnd,dc);return dc; }
+
+USER32_API BOOL GetUpdateRect(HWND hwnd, LPRECT rect, BOOL erase)
+{ return NtUserGetUpdateRect(hwnd, rect, erase) != 0; }
 
 USER32_API int ReleaseDC(HWND hwnd, HDC hdc)
 {

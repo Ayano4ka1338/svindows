@@ -369,6 +369,29 @@ __declspec(dllexport) BOOL FlushInstructionCache(HANDLE process,
     return 1;
 }
 
+__declspec(dllexport) BOOL IsProcessorFeaturePresent(DWORD feature)
+{
+    unsigned eax = 1, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    switch (feature) {
+    case 0: return 0; /* Pentium FDIV erratum */
+    case 1: return 0; /* Hardware floating-point emulation */
+    case 2: return (edx >> 8) & 1;  /* CMPXCHG8B */
+    case 3: return (edx >> 23) & 1; /* MMX */
+    case 6: return (edx >> 25) & 1; /* SSE */
+    case 7: return (edx >> 6) & 1;  /* PAE */
+    case 8: return (edx >> 4) & 1;  /* RDTSC */
+    case 10: return (edx >> 26) & 1; /* SSE2 */
+    case 13: return (ecx >> 0) & 1;  /* SSE3 */
+    case 14: return (ecx >> 13) & 1; /* CMPXCHG16B */
+    case 17: return (ecx >> 27) & 1; /* OSXSAVE */
+    case 36: return (ecx >> 9) & 1;  /* SSSE3 */
+    case 37: return (ecx >> 19) & 1; /* SSE4.1 */
+    case 38: return (ecx >> 20) & 1; /* SSE4.2 */
+    default: return 0;
+    }
+}
+
 /* GS-relative TEB access (the TEB is at GS in ring 3). */
 static DWORD read_gs_dword(ULONGLONG off)
 {

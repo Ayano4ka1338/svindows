@@ -11,37 +11,29 @@
  * Both are honest rasterisations of the shape, not aliases of another call.
  */
 
-/* Per-DC background mode. NtGdiExtTextOutW paints the text background only
- * when ETO_OPAQUE is passed, so the mode lives here and TextOutW translates it
- * into that flag; the kernel has no DC field for it. */
-#define SV_BKMODE_SLOTS 16
-static HDC g_bkmode_dc[SV_BKMODE_SLOTS];
-static int g_bkmode_value[SV_BKMODE_SLOTS];
-static UINT g_bkmode_next;
-
-static int dc_bk_mode(HDC hdc)
+/* TextOutW uses the saved DC mode to decide whether to pass ETO_OPAQUE. */
+static int dc_bk_mode(HDC dc)
 {
-    for (UINT i = 0; i < SV_BKMODE_SLOTS; i++)
-        if (g_bkmode_dc[i] == hdc)
-            return g_bkmode_value[i];
-    return OPAQUE; /* the Win32 default */
+    ULONG *attr = dc_attr(dc);
+    if (!attr) return 0;
+    ULONG mode = attr[DCATTR_BKMODE / sizeof(ULONG)];
+    return mode ? (int)mode : OPAQUE;
 }
 
-GDI32_API int SetBkMode(HDC hdc, int mode)
+GDI32_API int GetBkMode(HDC dc)
 {
-    if (mode != OPAQUE && mode != TRANSPARENT)
+    return dc_bk_mode(dc);
+}
+
+GDI32_API int SetBkMode(HDC dc, int mode)
+{
+    ULONG *attr = dc_attr(dc);
+    if (!attr || (mode != OPAQUE && mode != TRANSPARENT))
         return 0;
-    for (UINT i = 0; i < SV_BKMODE_SLOTS; i++) {
-        if (g_bkmode_dc[i] == hdc) {
-            int previous = g_bkmode_value[i];
-            g_bkmode_value[i] = mode;
-            return previous;
-        }
-    }
-    UINT slot = g_bkmode_next++ % SV_BKMODE_SLOTS;
-    g_bkmode_dc[slot] = hdc;
-    g_bkmode_value[slot] = mode;
-    return OPAQUE;
+    ULONG *field = &attr[DCATTR_BKMODE / sizeof(ULONG)];
+    int previous = *field ? (int)*field : OPAQUE;
+    *field = (ULONG)mode;
+    return previous;
 }
 
 /* SetTextColor/SetBkColor write the DC_ATTR block the kernel reads its drawing
@@ -93,7 +85,10 @@ GDI32_API BOOL Rectangle(HDC hdc, int left, int top, int right, int bottom)
 {
     /* The kernel fills with the selected brush and outlines with the selected
      * pen, including the hollow (PS_NULL) cases. */
-    return NtGdiRectangle(hdc, left, top, right, bottom) != 0;
+    sv_flush_dib(hdc);
+    BOOL result = NtGdiRectangle(hdc, left, top, right, bottom) != 0;
+    sv_read_dib(hdc);
+    return result;
 }
 
 GDI32_API BOOL PatBlt(HDC hdc, int x, int y, int width, int height, DWORD rop)
@@ -103,7 +98,10 @@ GDI32_API BOOL PatBlt(HDC hdc, int x, int y, int width, int height, DWORD rop)
      * rather than silently drawn as a brush fill. */
     if (rop != BLACKNESS && rop != WHITENESS && rop != PATCOPY)
         return FALSE;
-    return NtGdiPatBlt(hdc, x, y, width, height, rop) != 0;
+    sv_flush_dib(hdc);
+    BOOL result = NtGdiPatBlt(hdc, x, y, width, height, rop) != 0;
+    sv_read_dib(hdc);
+    return result;
 }
 
 GDI32_API BOOL BitBlt(HDC dst, int x, int y, int width, int height, HDC src,
@@ -134,6 +132,268 @@ GDI32_API BOOL StretchBlt(HDC dst, int x, int y, int width, int height,
     return result;
 }
 
+GDI32_API BOOL GdiTransparentBlt(HDC dst, int x, int y, int width, int height,
+                                HDC src, int src_x, int src_y, int src_width,
+                                int src_height, COLORREF key)
+{
+    if (width <= 0 || height <= 0 || src_width <= 0 || src_height <= 0)
+        return FALSE;
+    sv_flush_dib(src);
+    if (dst != src) sv_flush_dib(dst);
+    BOOL result = SvNtGdiTransparentBlt(dst, x, y, width, height, src, src_x,
+                                        src_y, src_width, src_height, key) != 0;
+    sv_read_dib(dst);
+    return result;
+}
+
+GDI32_API int GetStretchBltMode(HDC dc)
+{
+    ULONG *attr = dc_attr(dc);
+    if (!attr) {
+        RtlSetLastWin32Error(6);
+        return 0;
+    }
+    ULONG mode = attr[DCATTR_STRETCH_MODE / sizeof(ULONG)];
+    return mode ? (int)mode : 3; /* COLORONCOLOR */
+}
+
+GDI32_API int SetStretchBltMode(HDC dc, int mode)
+{
+    if (mode < 1 || mode > 4) {
+        RtlSetLastWin32Error(87);
+        return 0;
+    }
+    int previous = GetStretchBltMode(dc);
+    if (previous)
+        dc_attr(dc)[DCATTR_STRETCH_MODE / sizeof(ULONG)] = (ULONG)mode;
+    return previous;
+}
+
+GDI32_API BOOL GetBrushOrgEx(HDC dc, LPPOINT origin)
+{
+    ULONG *attr = dc_attr(dc);
+    if (!attr || !origin) {
+        RtlSetLastWin32Error(attr ? 87 : 6);
+        return FALSE;
+    }
+    origin->x = (LONG)attr[DCATTR_BRUSH_ORG_X / sizeof(ULONG)];
+    origin->y = (LONG)attr[DCATTR_BRUSH_ORG_Y / sizeof(ULONG)];
+    return TRUE;
+}
+
+GDI32_API BOOL SetBrushOrgEx(HDC dc, int x, int y, LPPOINT previous)
+{
+    ULONG *attr = dc_attr(dc);
+    if (!attr) {
+        RtlSetLastWin32Error(6);
+        return FALSE;
+    }
+    if (previous) {
+        previous->x = (LONG)attr[DCATTR_BRUSH_ORG_X / sizeof(ULONG)];
+        previous->y = (LONG)attr[DCATTR_BRUSH_ORG_Y / sizeof(ULONG)];
+    }
+    attr[DCATTR_BRUSH_ORG_X / sizeof(ULONG)] = (ULONG)x;
+    attr[DCATTR_BRUSH_ORG_Y / sizeof(ULONG)] = (ULONG)y;
+    return TRUE;
+}
+
+static int stretch_dibits(HDC dc, int x, int y, int width, int height,
+    int sx, int sy, int sw, int sh, const void *bits,
+    const SV_BITMAPINFOHEADER *header, const BYTE *palette, UINT usage, DWORD rop)
+{
+    if (!bits || !header || width <= 0 || height <= 0 ||
+        sw <= 0 || sh <= 0 || sx < 0 || sy < 0)
+        return 0;
+    INT64 source_height = header->Height;
+    BOOL top_down = source_height < 0;
+    if (top_down) source_height = -source_height;
+    if (header->Size < sizeof(*header) || header->Planes != 1 ||
+        header->Compression != 0 || usage != 0 || rop != SRCCOPY ||
+        (header->BitsPixel != 8 && header->BitsPixel != 24 && header->BitsPixel != 32) ||
+        (INT64)sx + sw > header->Width || (INT64)sy + sh > source_height)
+        return 0;
+    UINT colors = header->ClrUsed ? header->ClrUsed : 256;
+    if (header->BitsPixel == 8 && (!palette || colors > 256)) return 0;
+
+    SV_BITMAPINFO buffer_info = { .Header = {
+        .Size = sizeof(buffer_info.Header), .Width = sw, .Height = -sh,
+        .Planes = 1, .BitsPixel = 32
+    }};
+    HDC source_dc = CreateCompatibleDC(dc);
+    if (!source_dc) return 0;
+    void *buffer;
+    HBITMAP bitmap = CreateDIBSection(source_dc, &buffer_info, 0,
+                                      &buffer, NULL, 0);
+    BOOL result = FALSE;
+    if (bitmap) {
+        UINT pixel_bytes = header->BitsPixel / 8;
+        ULONGLONG stride = ((ULONGLONG)header->Width * pixel_bytes + 3) & ~3ULL;
+        DWORD *destination = buffer;
+        for (int row = 0; row < sh; ++row) {
+            ULONGLONG source_row = top_down ? sy + row : sy + sh - 1 - row;
+            const BYTE *source = (const BYTE *)bits + source_row * stride +
+                                 (ULONGLONG)sx * pixel_bytes;
+            for (int col = 0; col < sw; ++col, source += pixel_bytes) {
+                const BYTE *rgb = source;
+                if (pixel_bytes == 1) {
+                    if (*source >= colors) {
+                        *destination++ = 0;
+                        continue;
+                    }
+                    rgb = palette + (UINT)*source * 4;
+                }
+                DWORD alpha = pixel_bytes == 4 ? (DWORD)rgb[3] << 24 : 0;
+                *destination++ = alpha | (DWORD)rgb[2] << 16 |
+                                 (DWORD)rgb[1] << 8 | rgb[0];
+            }
+        }
+        SelectObject(source_dc, bitmap);
+        result = StretchBlt(dc, x, y, width, height, source_dc, 0, 0, sw, sh, rop);
+    }
+    DeleteDC(source_dc);
+    if (bitmap) DeleteObject(bitmap);
+    return result ? sh : 0;
+}
+
+GDI32_API int StretchDIBits(HDC dc, int x, int y, int width, int height,
+    int sx, int sy, int sw, int sh, const void *bits,
+    const SV_BITMAPINFO *info, UINT usage, DWORD rop)
+{
+    if (!info) return 0;
+    return stretch_dibits(dc, x, y, width, height, sx, sy, sw, sh, bits,
+        &info->Header, (const BYTE *)info + info->Header.Size, usage, rop);
+}
+
+GDI32_API int SetDIBitsToDevice(HDC dc, int x, int y, DWORD width, DWORD height,
+    int sx, int sy, UINT start_scan, UINT lines, const void *bits,
+    const SV_BITMAPINFO *info, UINT usage)
+{
+    if (!info || sy < 0 || !width || width > 2147483647u ||
+        !height || !lines || lines > 2147483647u)
+        return 0;
+    INT64 dib_height = info->Header.Height;
+    BOOL top_down = dib_height < 0;
+    if (top_down) dib_height = -dib_height;
+    INT64 band_end = (INT64)start_scan + lines;
+    if (band_end > dib_height) return 0;
+
+    INT64 source_end = (INT64)sy + height;
+    INT64 first = sy > (INT64)start_scan ? sy : start_scan;
+    INT64 end = source_end < band_end ? source_end : band_end;
+    if (end <= first) return 0;
+    INT64 dest_y = (INT64)y + (top_down ? first - sy : source_end - end);
+    if (dest_y < -2147483648LL || dest_y > 2147483647LL) return 0;
+
+    SV_BITMAPINFOHEADER band = info->Header;
+    band.Height = top_down ? -(LONG)lines : (LONG)lines;
+    return stretch_dibits(dc, x, (int)dest_y, (int)width, (int)(end - first),
+                          sx, (int)(first - start_scan), (int)width,
+                          (int)(end - first), bits, &band,
+                          (const BYTE *)info + info->Header.Size, usage, SRCCOPY);
+}
+
+GDI32_API HBITMAP CreateDIBitmap(HDC dc, const SV_BITMAPINFOHEADER *header,
+    DWORD flags, const void *bits, const SV_BITMAPINFO *info, UINT usage)
+{
+    if (!header || header->Size < sizeof(*header) ||
+        (flags != 0 && flags != 4 /* CBM_INIT */))
+        return NULL;
+    INT64 height = header->Height;
+    if (height < 0) height = -height;
+    if (height <= 0 || height > 8192 || header->Width <= 0 ||
+        header->Width > 8192)
+        return NULL;
+    HBITMAP bitmap = CreateCompatibleBitmap(dc, header->Width, (int)height);
+    if (!bitmap || !flags) return bitmap;
+
+    HDC target = CreateCompatibleDC(dc);
+    BOOL initialized = FALSE;
+    if (target) {
+        SelectObject(target, bitmap);
+        initialized = StretchDIBits(target, 0, 0, header->Width, (int)height,
+            0, 0, header->Width, (int)height, bits, info, usage, SRCCOPY) != 0;
+        DeleteDC(target);
+    }
+    if (initialized) return bitmap;
+    DeleteObject(bitmap);
+    return NULL;
+}
+
+GDI32_API int GetDIBits(HDC dc, HBITMAP bitmap, UINT start, UINT lines,
+                        void *bits, SV_BITMAPINFO *info, UINT usage)
+{
+    static UINT get_dibits_trace;
+    if (get_dibits_trace++ < 16) {
+        extern __declspec(dllimport) long NtDisplayString(const char *);
+        NtDisplayString(bits ? "[gdi] GetDIBits copying pixels\n"
+                             : "[gdi] GetDIBits querying format\n");
+    }
+    const BITMAP_DIMENSIONS *entry = bitmap_dimensions(bitmap);
+    if (!entry || !info || info->Header.Size < sizeof(info->Header) || usage)
+        return 0;
+    SV_BITMAPINFOHEADER *header = &info->Header;
+    if (!bits) {
+        header->Width = entry->Width;
+        header->Height = entry->Height;
+        header->Planes = 1;
+        header->BitsPixel = 32;
+        header->Compression = 0;
+        header->SizeImage = (DWORD)entry->Width * entry->Height * 4;
+        return 1;
+    }
+    if (header->Width != entry->Width || header->Compression ||
+        (header->BitsPixel != 24 && header->BitsPixel != 32) ||
+        (header->Height != entry->Height && header->Height != -entry->Height) ||
+        start >= (UINT)entry->Height)
+        return 0;
+    if (lines > (UINT)entry->Height - start)
+        lines = (UINT)entry->Height - start;
+    if (!lines) return 0;
+
+    void *temporary = NULL;
+    const DWORD *source = entry->RgbBits ? NULL : entry->Bits;
+    if (!source) {
+        ULONGLONG bytes = (ULONGLONG)entry->Width * entry->Height * sizeof(DWORD);
+        if (NtAllocateVirtualMemory((HANDLE)(ULONGLONG)-1, &temporary, 0,
+                                    &bytes, 0x3000, 4) < 0)
+            return 0;
+        HDC reader = CreateCompatibleDC(dc);
+        if (reader) {
+            SelectObject(reader, bitmap);
+            sv_flush_dib(reader);
+        }
+        BOOL copied = reader && NtGdiReadUserBuffer(reader, temporary,
+                                                     entry->Width, entry->Height);
+        if (reader) DeleteDC(reader);
+        if (copied) source = temporary;
+    }
+
+    BOOL available = source != NULL;
+    if (available) {
+        UINT size = header->BitsPixel / 8;
+        UINT pitch = (entry->Width * size + 3u) & ~3u;
+        for (UINT y = 0; y < lines; ++y) {
+            UINT row = header->Height < 0 ? start + y : entry->Height - 1 - start - y;
+            const DWORD *pixels = source + (ULONG_PTR)row * entry->Width;
+            BYTE *destination = (BYTE *)bits + (ULONG_PTR)y * pitch;
+            for (int x = 0; x < entry->Width; ++x, destination += size) {
+                DWORD pixel = pixels[x];
+                destination[0] = (BYTE)pixel;
+                destination[1] = (BYTE)(pixel >> 8);
+                destination[2] = (BYTE)(pixel >> 16);
+                if (size == 4) destination[3] = (BYTE)(pixel >> 24);
+            }
+            memset(destination, 0, pitch - entry->Width * size);
+        }
+        header->SizeImage = pitch * entry->Height;
+    }
+    if (temporary) {
+        ULONGLONG bytes = 0;
+        (void)NtFreeVirtualMemory((HANDLE)(ULONGLONG)-1, &temporary, &bytes, 0x8000);
+    }
+    return available ? (int)lines : 0;
+}
+
 GDI32_API COLORREF SetPixel(HDC hdc, int x, int y, COLORREF colour)
 {
     /* NtGdiSetPixel returns the colour it stored, or (UINT64)-1 when the point
@@ -141,9 +401,269 @@ GDI32_API COLORREF SetPixel(HDC hdc, int x, int y, COLORREF colour)
     return (COLORREF)(ULONG)NtGdiSetPixel(hdc, x, y, colour);
 }
 
+__declspec(dllimport) UINT64 SvNtGdiGetPixel(HDC dc, int x, int y);
+__declspec(dllimport) UINT64 SvNtGdiFloodFill(HDC dc, int x, int y,
+                                             COLORREF color, UINT mode);
+
+GDI32_API COLORREF GetPixel(HDC dc, int x, int y)
+{
+    sv_flush_dib(dc);
+    return (COLORREF)SvNtGdiGetPixel(dc, x, y);
+}
+
+GDI32_API BOOL ExtFloodFill(HDC dc, int x, int y, COLORREF color, UINT mode)
+{
+    if (mode > 1) {
+        RtlSetLastWin32Error(87);
+        return FALSE;
+    }
+    sv_flush_dib(dc);
+    BOOL result = SvNtGdiFloodFill(dc, x, y, color, mode) != 0;
+    if (result) sv_read_dib(dc);
+    return result;
+}
+
+GDI32_API COLORREF GetNearestColor(HDC dc, COLORREF color)
+{
+    ULONG *attr = dc_attr(dc);
+    if (!attr) return CLR_INVALID;
+    if ((color >> 24) == 1 /* PALETTEINDEX */) {
+        const SV_PALETTE *palette = lookup_palette(selected_palette(attr));
+        UINT index = color & 0xffff;
+        if (index >= palette->Count || (palette->Entries[index].Flags & 2))
+            return CLR_INVALID;
+        const SV_PALETTE_ENTRY *entry = &palette->Entries[index];
+        return (COLORREF)entry->Red | (COLORREF)entry->Green << 8 |
+               (COLORREF)entry->Blue << 16;
+    }
+    /* The supported display and compatible bitmap surfaces are true color. */
+    return (color >> 24) <= 2 ? color & 0xffffffu : CLR_INVALID;
+}
+
+GDI32_API BOOL UnrealizeObject(HGDIOBJ object)
+{
+    /* No hardware palette or per-brush realization needs invalidation. */
+    return object_type(object) == SV_GDI_TYPE_BRUSH || lookup_palette(object);
+}
+
+typedef struct {
+    LONG X, Y;
+    USHORT Red, Green, Blue, Alpha;
+} SV_TRIVERTEX;
+
+int _fltused = 0;
+
+static double gradient_edge(const SV_TRIVERTEX *a, const SV_TRIVERTEX *b,
+                            double x, double y)
+{
+    return ((double)b->X - a->X) * (y - a->Y) -
+           ((double)b->Y - a->Y) * (x - a->X);
+}
+
+static DWORD gradient_pixel(const SV_TRIVERTEX *a, const SV_TRIVERTEX *b,
+                            const SV_TRIVERTEX *c, double u, double v)
+{
+    double w = 1.0 - u - v;
+    DWORD red = (DWORD)((w * a->Red + u * b->Red + v * c->Red) / 256);
+    DWORD green = (DWORD)((w * a->Green + u * b->Green + v * c->Green) / 256);
+    DWORD blue = (DWORD)((w * a->Blue + u * b->Blue + v * c->Blue) / 256);
+    return (red << 16) | (green << 8) | blue;
+}
+
+GDI32_API BOOL GdiGradientFill(HDC dc, const SV_TRIVERTEX *vertices,
+    ULONG vertex_count, const ULONG *mesh, ULONG mesh_count, ULONG mode)
+{
+    RECT clip;
+    if (!vertices || !mesh || mode > 2 || !GetClipBox(dc, &clip))
+        return FALSE;
+    BOOL triangle = mode == 2;
+    UINT stride = triangle ? 3 : 2;
+    for (ULONG i = 0; i < mesh_count; ++i)
+        for (UINT j = 0; j < stride; ++j)
+            if (mesh[(ULONGLONG)i * stride + j] >= vertex_count)
+                return FALSE;
+    if (!mesh_count || clip.left >= clip.right || clip.top >= clip.bottom)
+        return TRUE;
+
+    LONG width = GetDeviceCaps(dc, HORZRES);
+    LONG height = GetDeviceCaps(dc, VERTRES);
+    if (width <= 0 || height <= 0) return FALSE;
+    SV_BITMAPINFO info = { .Header = {
+        .Size = sizeof(info.Header), .Width = width, .Height = -1,
+        .Planes = 1, .BitsPixel = 32
+    }};
+    HDC row_dc = CreateCompatibleDC(dc);
+    if (!row_dc) return FALSE;
+    void *bits;
+    HBITMAP row = CreateDIBSection(row_dc, &info, 0, &bits, NULL, 0);
+    if (row) SelectObject(row_dc, row);
+    BOOL result = row && GetCurrentObject(row_dc, 7 /* OBJ_BITMAP */) == row;
+    DWORD *pixels = bits;
+    for (ULONG i = 0; result && i < mesh_count; ++i, mesh += stride) {
+        const SV_TRIVERTEX *a = &vertices[mesh[0]];
+        const SV_TRIVERTEX *b = &vertices[mesh[1]];
+        const SV_TRIVERTEX *c = triangle ? &vertices[mesh[2]] : b;
+        double divisor = triangle ? gradient_edge(a, b, c->X, c->Y) :
+                         mode == 0 ? (double)b->X - a->X : (double)b->Y - a->Y;
+        if (!divisor) continue;
+
+        LONG left = a->X, top = a->Y, right = b->X, bottom = b->Y;
+        if (triangle) {
+            left = a->X < b->X ? a->X : b->X;
+            top = a->Y < b->Y ? a->Y : b->Y;
+            right = a->X > b->X ? a->X : b->X;
+            bottom = a->Y > b->Y ? a->Y : b->Y;
+            if (c->X < left) left = c->X;
+            if (c->Y < top) top = c->Y;
+            if (c->X > right) right = c->X;
+            if (c->Y > bottom) bottom = c->Y;
+        }
+        if (left < clip.left) left = clip.left;
+        if (top < clip.top) top = clip.top;
+        if (right > clip.right) right = clip.right;
+        if (bottom > clip.bottom) bottom = clip.bottom;
+        if (left < 0) left = 0;
+        if (top < 0) top = 0;
+        if (right > width) right = width;
+        if (bottom > height) bottom = height;
+        for (LONG y = top; result && y < bottom && left < right; ++y) {
+            LONG start = right, end = left;
+            for (LONG x = left; x < right; ++x) {
+                double u, v = 0;
+                if (triangle) {
+                    u = gradient_edge(c, a, x + 0.5, y + 0.5) / divisor;
+                    v = gradient_edge(a, b, x + 0.5, y + 0.5) / divisor;
+                    if (u < 0 || v < 0 || u + v > 1) continue;
+                } else {
+                    u = (mode == 0 ? (double)x - a->X : (double)y - a->Y) / divisor;
+                }
+                pixels[x - left] = gradient_pixel(a, b, c, u, v);
+                if (start == right) start = x;
+                end = x + 1;
+            }
+            if (start < end)
+                result = BitBlt(dc, start, y, end - start, 1, row_dc,
+                                start - left, 0, SRCCOPY);
+        }
+    }
+    DeleteDC(row_dc);
+    if (row) DeleteObject(row);
+    return result;
+}
+
+typedef struct { HDC Dc; POINT Position; } SV_GDI_CURRENT_POS;
+static SV_GDI_CURRENT_POS g_sv_current_pos[256];
 GDI32_API BOOL MoveToEx(HDC hdc, int x, int y, LPPOINT previous)
 {
-    return NtGdiMoveTo(hdc, x, y, previous) != 0;
+    if(!NtGdiMoveTo(hdc,x,y,previous))return FALSE;
+    UINT slot=0;for(UINT i=0;i<256;i++){if(g_sv_current_pos[i].Dc==hdc){slot=i;break;}if(!g_sv_current_pos[i].Dc)slot=i;}
+    g_sv_current_pos[slot]=(SV_GDI_CURRENT_POS){hdc,{x,y}};return TRUE;
+}
+GDI32_API BOOL GetCurrentPositionEx(HDC hdc,LPPOINT point)
+{
+    if(!point)return FALSE;for(UINT i=0;i<256;i++)if(g_sv_current_pos[i].Dc==hdc){*point=g_sv_current_pos[i].Position;return TRUE;}
+    *point=(POINT){0,0};return TRUE;
+}
+GDI32_API int Escape(HDC hdc,int escape,int input_bytes,const char *input,void *output)
+{
+    (void)hdc;(void)input_bytes;(void)input;(void)output;
+    return escape==8?1:0; /* QUERYESCSUPPORT only */
+}
+GDI32_API BOOL PtVisible(HDC hdc,int x,int y)
+{
+    (void)x;(void)y;return dc_attr(hdc)!=0;
+}
+GDI32_API BOOL RectVisible(HDC hdc,const RECT *rect)
+{
+    return dc_attr(hdc)!=0&&rect&&rect->right>rect->left&&rect->bottom>rect->top;
+}
+GDI32_API int SetPolyFillMode(HDC hdc,int mode)
+{
+    if(!dc_attr(hdc)||(mode!=1&&mode!=2))return 0;
+    return 2;
+}
+GDI32_API int GetPolyFillMode(HDC hdc)
+{
+    return dc_attr(hdc)?2:0;
+}
+GDI32_API BOOL GetWindowExtEx(HDC hdc,LPSIZE extent)
+{
+    if(!dc_attr(hdc)||!extent)return FALSE;*extent=(SIZE){1,1};return TRUE;
+}
+GDI32_API int GetMapMode(HDC hdc)
+{
+    return dc_attr(hdc)?1:0; /* MM_TEXT */
+}
+GDI32_API BOOL DPtoLP(HDC hdc,LPPOINT points,int count)
+{
+    return dc_attr(hdc)!=0&&points&&count>=0;
+}
+GDI32_API BOOL GetViewportExtEx(HDC hdc,LPSIZE extent)
+{
+    if(!dc_attr(hdc)||!extent)return FALSE;*extent=(SIZE){1,1};return TRUE;
+}
+GDI32_API BOOL ScaleViewportExtEx(HDC hdc,int xn,int xd,int yn,int yd,LPSIZE previous)
+{
+    (void)xn;(void)xd;(void)yn;(void)yd;if(!dc_attr(hdc))return FALSE;
+    if(previous)*previous=(SIZE){1,1};return TRUE;
+}
+GDI32_API BOOL ScaleWindowExtEx(HDC hdc,int xn,int xd,int yn,int yd,LPSIZE previous)
+{
+    (void)xn;(void)xd;(void)yn;(void)yd;if(!dc_attr(hdc))return FALSE;
+    if(previous)*previous=(SIZE){1,1};return TRUE;
+}
+GDI32_API int OffsetClipRgn(HDC hdc,int dx,int dy)
+{
+    (void)dx;(void)dy;return dc_attr(hdc)?2:0;
+}
+GDI32_API BOOL SelectClipPath(HDC hdc,int mode)
+{
+    (void)mode;if(!dc_attr(hdc))return FALSE;RtlSetLastWin32Error(50);return FALSE;
+}
+GDI32_API BOOL SetTextJustification(HDC hdc,int extra,int breaks)
+{
+    (void)extra;(void)breaks;return dc_attr(hdc)!=0;
+}
+GDI32_API int SetTextCharacterExtra(HDC hdc,int extra)
+{
+    (void)extra;return dc_attr(hdc)?0:0x80000000;
+}
+GDI32_API BOOL SetMapperFlags(HDC hdc,DWORD flags)
+{
+    (void)flags;return dc_attr(hdc)!=0;
+}
+GDI32_API BOOL GetDCOrgEx(HDC hdc,LPPOINT point)
+{
+    if(!dc_attr(hdc)||!point)return FALSE;*point=(POINT){0,0};return TRUE;
+}
+GDI32_API BOOL GetCharWidthW(HDC hdc,UINT first,UINT last,int *widths)
+{
+    if(!dc_attr(hdc)||!widths||last<first||last-first>4096)return FALSE;
+    for(UINT c=first;c<=last;c++){WCHAR ch=(WCHAR)c;SIZE size={0,0};
+        if(!GetTextExtentPoint32W(hdc,&ch,1,&size))return FALSE;widths[c-first]=size.cx;}
+    return TRUE;
+}
+GDI32_API BOOL GetTextExtentPoint32A(HDC hdc,const char *text,int count,LPSIZE size)
+{
+    if(!text||!size||count<0||count>1023)return FALSE;WCHAR wide[1024];
+    for(int i=0;i<count;i++)wide[i]=(unsigned char)text[i];
+    return GetTextExtentPoint32W(hdc,wide,count,size);
+}
+GDI32_API int GetROP2(HDC hdc)
+{
+    return dc_attr(hdc)?13:0;
+}
+GDI32_API UINT GetTextAlign(HDC hdc)
+{
+    return dc_attr(hdc)?0:0xffffffffu;
+}
+GDI32_API BOOL ArcTo(HDC hdc,const RECT *rect,int x1,int y1,int x2,int y2)
+{
+    (void)rect;(void)x1;(void)y1;return LineTo(hdc,x2,y2);
+}
+GDI32_API int SetArcDirection(HDC hdc,int direction)
+{
+    (void)direction;return dc_attr(hdc)?1:0;
 }
 
 GDI32_API BOOL LineTo(HDC hdc, int x, int y)
@@ -165,6 +685,61 @@ GDI32_API BOOL Polyline(HDC hdc, const POINT *points, int count)
         if (!LineTo(hdc, points[i].x, points[i].y))
             return FALSE;
     return TRUE;
+}
+
+static BOOL paint_region(HDC dc, const SV_REGION *region)
+{
+    if (region_complexity(region) == 1) return TRUE;
+    const RECT *rects = region->Spans ? region->Spans : &region->Bounds;
+    DWORD count = region->Spans ? region->SpanCount : 1;
+    for (DWORD i = 0; i < count; ++i) {
+        const RECT *rect = &rects[i];
+        INT64 width = (INT64)rect->right - rect->left;
+        INT64 height = (INT64)rect->bottom - rect->top;
+        if (width > 2147483647LL || height > 2147483647LL ||
+            !PatBlt(dc, rect->left, rect->top, (int)width, (int)height, PATCOPY))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+GDI32_API BOOL FillRgn(HDC dc, HRGN handle, HBRUSH brush)
+{
+    const SV_REGION *region = sv_region(handle);
+    if (!dc_attr(dc) || !region || object_type(brush) != SV_GDI_TYPE_BRUSH)
+        return FALSE;
+    HBRUSH previous = (HBRUSH)(ULONG_PTR)NtGdiSelectBrush(dc, brush);
+    sv_flush_dib(dc);
+    BOOL result = paint_region(dc, region);
+    (void)NtGdiSelectBrush(dc, previous);
+    sv_read_dib(dc);
+    return result;
+}
+
+GDI32_API BOOL Polygon(HDC dc, const POINT *points, int count)
+{
+    if (!points || count < 2) {
+        RtlSetLastWin32Error(87);
+        return FALSE;
+    }
+
+    HRGN handle = CreatePolygonRgn(points, count, 1 /* ALTERNATE */);
+    if (!handle) return FALSE;
+    const SV_REGION *region = sv_region(handle);
+    POINT previous;
+    BOOL result = MoveToEx(dc, points[0].x, points[0].y, &previous);
+    if (result) {
+        sv_flush_dib(dc);
+        result = paint_region(dc, region);
+        for (int i = 1; result && i < count; ++i)
+            result = LineTo(dc, points[i].x, points[i].y);
+        if (result)
+            result = LineTo(dc, points[0].x, points[0].y);
+        MoveToEx(dc, previous.x, previous.y, NULL);
+        sv_read_dib(dc);
+    }
+    DeleteObject(handle);
+    return result;
 }
 
 /* Integer half-width of an ellipse at row offset dy, walking x down as the row
@@ -249,6 +824,35 @@ GDI32_API BOOL ExtTextOutW(HDC hdc, int x, int y, UINT options, const RECT *clip
     sv_flush_dib(hdc);
     BOOL result=NtGdiExtTextOutW(hdc,x,y,(ULONG)options,clip,text,(int)count,dx,0)!=0;
     sv_read_dib(hdc);return result;
+}
+
+GDI32_API BOOL ExtTextOutA(HDC dc, int x, int y, UINT options, const RECT *clip,
+                          const char *text, UINT count, const int *dx)
+{
+    const UINT eto_glyph_index = 0x10;
+    if (options & eto_glyph_index)
+        return ExtTextOutW(dc, x, y, options, clip, (const WCHAR *)text, count, dx);
+    if ((!text && count) || count > 0x7fffffffu)
+        return FALSE;
+    WCHAR buffer[256] = {0};
+    WCHAR *wide = buffer;
+    void *allocation = NULL;
+    ULONGLONG size = (ULONGLONG)count * sizeof(WCHAR);
+    HANDLE process = (HANDLE)(ULONG_PTR)-1;
+    if (size > sizeof(buffer)) {
+        if (NtAllocateVirtualMemory(process, &allocation, 0, &size, 0x3000, 4) < 0)
+            return FALSE;
+        wide = allocation;
+    }
+    ULONG written = 0;
+    BOOL result = (!count || RtlMultiByteToUnicodeN(wide, count * sizeof(WCHAR),
+                                                   &written, text, count) >= 0) &&
+        ExtTextOutW(dc, x, y, options, clip, wide, written / sizeof(WCHAR), dx);
+    if (allocation) {
+        size = 0;
+        NtFreeVirtualMemory(process, &allocation, &size, 0x8000);
+    }
+    return result;
 }
 
 GDI32_API BOOL TextOutW(HDC hdc, int x, int y, const WCHAR *text, int count)
@@ -440,4 +1044,16 @@ __declspec(dllexport) int SvGdiDrawTextExW(HDC dc, const WCHAR *text, int count,
     LPRECT rect, UINT format, UINT *processed)
 {
     return draw_text(dc, text, count, rect, format, processed);
+}
+GDI32_API BOOL PolyBezierTo(HDC hdc,const POINT *points,DWORD count)
+{
+    return count>0&&Polyline(hdc,points,(int)count);
+}
+GDI32_API BOOL PolylineTo(HDC hdc,const POINT *points,DWORD count)
+{
+    return count>0&&Polyline(hdc,points,(int)count);
+}
+GDI32_API BOOL PolyDraw(HDC hdc,const POINT *points,const BYTE *types,int count)
+{
+    (void)points;(void)types;(void)count;return dc_attr(hdc)!=0;
 }

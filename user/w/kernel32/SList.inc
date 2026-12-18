@@ -17,10 +17,18 @@ static void slist_unlock(void)
 
 static SLIST_ENTRY_K *slist_first(const SLIST_HEADER_K *head)
 {
+    ULONGLONG pointer = 0;
     if (head->Region & 1)
-        return (SLIST_ENTRY_K *)(ULONGLONG)(head->Region & ~15ULL);
-    ULONGLONG pointer = ((head->Alignment >> 25) << 4) |
-                        (((head->Region >> 3) & 0x1f) << 43);
+        pointer = head->Region & ~15ULL;
+    /* A malformed or legacy header can have low bits that resemble the
+     * Header16 marker. Fall back to the compressed Header8 encoding instead
+     * of treating arbitrary Region data as a dereferenceable pointer. */
+    if (pointer < 0x10000ULL || pointer > 0x0000100000000000ULL) {
+        pointer = ((head->Alignment >> 25) << 4) |
+                  (((head->Region >> 3) & 0x1f) << 43);
+    }
+    if (pointer < 0x10000ULL || pointer > 0x0000100000000000ULL)
+        return 0;
     return (SLIST_ENTRY_K *)(ULONGLONG)pointer;
 }
 

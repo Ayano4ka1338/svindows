@@ -133,6 +133,36 @@ __declspec(dllexport) BOOL ImageList_Destroy(HANDLE handle)
     sv_image_list_clear(list);return TRUE;
 }
 
+__declspec(dllexport) int ImageList_GetImageCount(HANDLE handle)
+{
+    SV_IMAGELIST *list=(SV_IMAGELIST*)handle;
+    return list&&list->Magic==SV_IMAGE_LIST_MAGIC?list->Count:0;
+}
+
+__declspec(dllexport) BOOL ImageList_Draw(HANDLE handle,int index,HDC target,
+                                           int x,int y,UINT style)
+{
+    (void)style;
+    SV_IMAGELIST *list=(SV_IMAGELIST*)handle;
+    if(!list||list->Magic!=SV_IMAGE_LIST_MAGIC||index<0||index>=list->Count||!target)
+        return FALSE;
+    HDC source=CreateCompatibleDC(target);
+    if(!source)return FALSE;
+    HGDIOBJ previous=SelectObject(source,list->Images[index]);
+    BOOL result=BitBlt(target,x,y,list->Width,list->Height,source,0,0,SRCCOPY);
+    if(previous)SelectObject(source,previous);
+    DeleteDC(source);
+    return result;
+}
+
+__declspec(dllexport) LONG LoadIconWithScaleDown(HANDLE instance,
+    const WCHAR *resource,int width,int height,HICON *icon)
+{
+    (void)instance;(void)resource;(void)width;(void)height;
+    if(icon)*icon=0;
+    return (LONG)0x80004001u;
+}
+
 __declspec(dllexport) BOOL ImageList_Remove(HANDLE handle, int index)
 {
     SV_IMAGELIST *list = 0;

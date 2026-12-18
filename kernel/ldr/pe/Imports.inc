@@ -103,6 +103,10 @@ UINT64 LdrGetProcAddress(UINT64 base, const char *name)
     IMAGE_EXPORT_DIRECTORY exports;
     memcpy(&exports, (void *)(base + dir.VirtualAddress), sizeof(exports));
     IMAGE_EXPORT_DIRECTORY *ed = &exports;
+    BOOL trace_send_dlg = strcmp(name, "SendDlgItemMessageA") == 0;
+    if (trace_send_dlg)
+        KeLog("[ldr]  probing USER export base=%p names=%u funcs=%u\n",
+              (void *)base, ed->NumberOfNames, ed->NumberOfFunctions);
     if (!LdrpImageContains(base, ed->AddressOfNames, (UINT64)ed->NumberOfNames * 4) ||
         !LdrpImageContains(base, ed->AddressOfNameOrdinals, (UINT64)ed->NumberOfNames * 2) ||
         !LdrpImageContains(base, ed->AddressOfFunctions, (UINT64)ed->NumberOfFunctions * 4)) return 0;
@@ -115,6 +119,8 @@ UINT64 LdrGetProcAddress(UINT64 base, const char *name)
         memcpy(&ordinal, (void *)(base + ed->AddressOfNameOrdinals + (UINT64)i * 2), 2);
         const char *export_name = LdrpImageString(base, name_rva);
         if (!export_name || ordinal >= ed->NumberOfFunctions) return 0;
+        if (trace_send_dlg && i > 0 && i < 5)
+            KeLog("[ldr]  USER export[%u]=%s\n", i, export_name);
         if (strcmp(export_name, name) == 0) {
             memcpy(&function_rva, (void *)(base + ed->AddressOfFunctions + (UINT64)ordinal * 4), 4);
             return LdrpExportRvaToAddress(base, function_rva, dir);
@@ -389,11 +395,34 @@ static NTSTATUS LdrValidateDelayImports(UINT64 base)
     return STATUS_INVALID_IMAGE_FORMAT;
 }
 
+static BOOLEAN ldr_path_equal(const char *a, const char *b)
+{
+    for (;;) {
+        char left = *a++, right = *b++;
+        if (left == '/') left = '\\';
+        if (right == '/') right = '\\';
+        if (left >= 'A' && left <= 'Z') left += 'a' - 'A';
+        if (right >= 'A' && right <= 'Z') right += 'a' - 'A';
+        if (left != right) return FALSE;
+        if (!left) return TRUE;
+    }
+}
+
 static UINT64 lookup_module(const char *name)
 {
-    for (int i = 0; i < MAX_LOADED_MODULES; i++)
-        if (g_loaded[i].Valid && ci_strcmp(name, g_loaded[i].Name) == 0)
+    BOOLEAN is_path = FALSE;
+    for (const char *p = name; *p; ++p)
+        if (*p == ':' || *p == '/' || *p == '\\') {
+            is_path = TRUE;
+            break;
+        }
+    for (int i = 0; i < MAX_LOADED_MODULES; i++) {
+        if (!g_loaded[i].Valid)
+            continue;
+        if (is_path ? ldr_path_equal(name, g_loaded[i].Path)
+                    : ci_strcmp(name, g_loaded[i].Name) == 0)
             return g_loaded[i].Base;
+    }
     return 0;
 }
 
@@ -415,15 +444,22 @@ static void remember_dependency(UINT64 importer, UINT64 dependency)
         g_loaded[from].Dependencies |= 1ULL << to;
 }
 
-static BOOLEAN remember_module(const char *name, UINT64 base)
+static BOOLEAN remember_module(const char *name, const char *path, UINT64 base)
 {
     for (int i = 0; i < MAX_LOADED_MODULES; i++) {
         if (g_loaded[i].Valid)
             continue;
+        const char *base_name = name;
+        for (const char *p = name; *p; p++)
+            if (*p == '/' || *p == '\\')
+                base_name = p + 1;
         int j = 0;
-        for (; j < 31 && name[j]; j++)
-            g_loaded[i].Name[j] = name[j];
+        for (; j < sizeof(g_loaded[i].Name) - 1 && base_name[j]; j++)
+            g_loaded[i].Name[j] = base_name[j];
         g_loaded[i].Name[j] = 0;
+        for (j = 0; j < sizeof(g_loaded[i].Path) - 1 && path[j]; j++)
+            g_loaded[i].Path[j] = path[j];
+        g_loaded[i].Path[j] = 0;
         g_loaded[i].Base = base;
         g_loaded[i].Valid = TRUE;
         LdrpRegisterTls(base);
@@ -485,6 +521,10 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
      * SVINDOWS host instead of treating every API set as kernel32. */
     if (ci_starts_with(name, "api-ms-win-core-registry-"))
         return LdrpLoadModule("advapi32.dll");
+    if (ci_starts_with(name, "api-ms-win-core-localregistry-"))
+        return LdrpLoadModule("advapi32.dll");
+    if (ci_starts_with(name, "api-ms-win-security-"))
+        return LdrpLoadModule("advapi32.dll");
 
     /* Resolve this API-set family only if its actual host DLL is available. */
     if (ci_starts_with(name, "api-ms-win-storage-exports-"))
@@ -507,6 +547,14 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
      * CoCreateInstance) are this supported bootstrap surface. */
     if (ci_strcmp(name, "ole32.dll") == 0)
         return LdrpLoadModule("kernel32.dll");
+
+    /* The window manager's small IMM32 surface is inert without an input
+     * method. Host these five compatibility entry points in USER32 so apps
+     * can create ordinary windows without a separate IME subsystem. */
+    if (ci_strcmp(name, "imm32.dll") == 0)
+        return LdrpLoadModule("user32.dll");
+    if (ci_strcmp(name, "dwmapi.dll") == 0)
+        return LdrpLoadModule("user32.dll");
 
     /* GDI32's private kernel-facing contract is hosted by win32u.dll. */
     if (LdrpNameContains(name, "gdi-internal-uap") ||
@@ -532,6 +580,12 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
 
     void *buf = NULL;
     SIZE_T size = 0;
+    char resolved_path[260];
+    SIZE_T resolved_length = strlen(name);
+    if (resolved_length >= sizeof(resolved_path))
+        resolved_length = sizeof(resolved_path) - 1;
+    memcpy(resolved_path, name, resolved_length);
+    resolved_path[resolved_length] = 0;
     NTSTATUS file_status = FatLoadFile(name, &buf, &size, NULL);
     BOOLEAN has_path_separator = FALSE;
     for (SIZE_T i = 0; name[i]; i++)
@@ -541,13 +595,17 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
         /* System DLLs live under the standard Windows system directory. Keep
          * root lookup first for compatibility with legacy flat installations. */
         static const char system_dir[] = "C:\\Windows\\System32\\";
-        char system_path[sizeof(system_dir) + 32];
+        char system_path[sizeof(resolved_path)];
         SIZE_T name_length = strlen(name);
-        if (name_length < 32) {
+        if (name_length < sizeof(system_path) - sizeof(system_dir)) {
             memcpy(system_path, system_dir, sizeof(system_dir) - 1);
             memcpy(system_path + sizeof(system_dir) - 1, name,
                    name_length + 1);
             file_status = FatLoadFile(system_path, &buf, &size, NULL);
+            if (NT_SUCCESS(file_status)) {
+                SIZE_T path_length = sizeof(system_dir) - 1 + name_length;
+                memcpy(resolved_path, system_path, path_length + 1);
+            }
         }
     }
     if (!NT_SUCCESS(file_status) && !has_path_separator) {
@@ -561,6 +619,8 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
             memcpy(path, directory, prefix);
             memcpy(path + prefix, name, name_length + 1);
             file_status = FatLoadFile(path, &buf, &size, NULL);
+            if (NT_SUCCESS(file_status))
+                memcpy(resolved_path, path, prefix + name_length + 1);
         }
     }
     if (!NT_SUCCESS(file_status)) {
@@ -577,7 +637,7 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
         return 0;
     }
 
-    if (!remember_module(name, base)) { /* cache before resolving to break cycles */
+    if (!remember_module(name, resolved_path, base)) { /* cache before resolving to break cycles */
         LdrpReleaseImagePages(base, PAGE_ALIGN_UP(
             nt_headers(base)->OptionalHeader.SizeOfImage));
         LdrpCurrentContext()->LoadStatus = STATUS_INSUFFICIENT_RESOURCES;

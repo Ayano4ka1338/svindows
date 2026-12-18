@@ -65,6 +65,8 @@ static NTSTATUS exception_status(UINT64 vector)
 {
     switch (vector) {
     case 0:  return STATUS_INTEGER_DIVIDE_BY_ZERO;
+    case 1:  return (NTSTATUS)0x80000004u; /* STATUS_SINGLE_STEP */
+    case 3:  return (NTSTATUS)0x80000003u; /* STATUS_BREAKPOINT */
     case 4:  return STATUS_INTEGER_OVERFLOW;
     case 6:  return STATUS_ILLEGAL_INSTRUCTION;
     case 13:
@@ -175,6 +177,29 @@ void KiDumpUserException(UINT64 record_va, UINT64 context_va)
     KeLog("R12=%p R13=%p R14=%p R15=%p\n", (void *)context->R12,
           (void *)context->R13, (void *)context->R14, (void *)context->R15);
 
+    /* A faulting indirect call to address zero leaves its return address at
+     * the saved RSP. The exception dispatcher itself has its own stack, so
+     * dump the original stack here while the saved CONTEXT is still live. */
+    if (context->Rsp && MmProbeForRead(context->Rsp, 16)) {
+        KeLog("saved user stack (original RSP=%p):\n",
+              (void *)context->Rsp);
+        for (UINT64 i = 0; i < 12; i++) {
+            UINT64 slot = context->Rsp + i * sizeof(UINT64);
+            if (!MmProbeForRead(slot, sizeof(UINT64)))
+                break;
+            KeLog("  [%02lu] %p\n", (unsigned long)i,
+                  (void *)*(volatile UINT64 *)slot);
+        }
+    }
+    /* A null indirect call can come from an incomplete framework callback
+     * object. Preserve the call target object's first fields for diagnosis. */
+    if (context->Rcx && MmProbeForRead(context->Rcx, 0x60)) {
+        KeLog("fault-call object RCX=%p:\n", (void *)context->Rcx);
+        for (UINT64 i = 0; i < 12; i++)
+            KeLog("  +0x%02lx %p\n", (unsigned long)(i * 8),
+                  (void *)*(volatile UINT64 *)(context->Rcx + i * 8));
+    }
+
     if ((UINT32)record->ExceptionCode ==
             (UINT32)STATUS_ACCESS_VIOLATION &&
         record->NumberParameters >= 2) {
@@ -223,6 +248,16 @@ static BOOLEAN dispatch_user_exception(PKTRAP_FRAME f)
 
     r->ExceptionCode = exception_status(f->vector);
     r->ExceptionAddress = f->rip;
+    if (f->vector == 3 && f->rip && MmProbeForRead(f->rip - 1, 1) &&
+        *(const UINT8 *)(f->rip - 1) == 0xcc)
+        r->ExceptionAddress = f->rip - 1;
+    static UINT32 first_chance_logs;
+    if (first_chance_logs++ < 36) {
+        KeLog("[exc] first chance vector=%lu error=%lx address=%p\n",
+              (unsigned long)f->vector, (unsigned long)f->error_code,
+              (void *)(f->vector == 14 ? read_cr2() : 0));
+        dump_user_location("[exc] first chance location=", f->rip);
+    }
     if (f->vector == 14) {
         r->NumberParameters = 2;
         r->ExceptionInformation[0] = (f->error_code & 16) ? 8 :

@@ -290,6 +290,9 @@ static void SvReceiveEthernetFrame(const void *frame, UINT32 length,
         pbuf_free(packet);
         return;
     }
+    /* netif->input follows lwIP's ownership contract: ERR_OK transfers the
+       pbuf to tcpip_thread, which consumes/frees it.  On failure ownership
+       stays here, so release exactly once. */
     if (g_netif.input(packet, &g_netif) != ERR_OK)
         pbuf_free(packet);
 }

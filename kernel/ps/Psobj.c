@@ -749,9 +749,10 @@ UINT64 NtQueryInformationProcess(UINT64 *a)
     ULONG length = (ULONG)a[3];
     ULONG *return_length = (ULONG *)a[4];
     if (info_class != 0 && info_class != 18 && info_class != 27 &&
-        info_class != 0x1000 && info_class != 0x1001)
+        info_class != 0x1000 && info_class != 0x1001 && info_class != 0x1003)
         return (UINT64)STATUS_INVALID_INFO_CLASS;
-    ULONG required = info_class == 0x1001 ? sizeof(ULONG) :
+    ULONG required = info_class == 0x1003 ? sizeof(UINT64) :
+                     info_class == 0x1001 ? sizeof(ULONG) :
                      info_class == 0x1000 ? 2 * sizeof(ULONG) :
                      info_class == 18 ? sizeof(PRIORITY_CLASS_INFO) :
                                       sizeof(PROCESS_BASIC_INFORMATION_LOCAL);
@@ -778,6 +779,18 @@ UINT64 NtQueryInformationProcess(UINT64 *a)
         if (referenced)
             ObDereferenceObject(referenced);
         return (UINT64)STATUS_INVALID_HANDLE;
+    }
+
+    /* Private snapshot of the reservations tracked by the VM manager.
+       PE images are tracked separately by the loader. */
+    if (info_class == 0x1003) {
+        UINT64 reserved = 0;
+        for (ULONG i = 0; i < MM_MAX_PROCESS_REGIONS; ++i)
+            if (process->VmRegions[i].InUse)
+                reserved += process->VmRegions[i].ReserveSize;
+        *(UINT64 *)buffer = reserved;
+        if (referenced) ObDereferenceObject(referenced);
+        return (UINT64)STATUS_SUCCESS;
     }
 
     if (info_class == 27) {

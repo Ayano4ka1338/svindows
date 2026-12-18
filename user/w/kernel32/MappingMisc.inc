@@ -359,6 +359,62 @@ __declspec(dllexport) SIZE_T VirtualQuery(const void *address, MBI_K *buffer,
 /* Machine, power, packages, timer queue                               */
 /* ------------------------------------------------------------------ */
 
+typedef struct {
+    DWORD Length, MemoryLoad;
+    ULONGLONG TotalPhysical, AvailablePhysical, CommitLimit, AvailableCommit;
+    ULONGLONG TotalVirtual, AvailableVirtual, AvailableExtendedVirtual;
+} MEMORY_STATUS_EX_K;
+
+__declspec(dllexport) BOOL GlobalMemoryStatusEx(MEMORY_STATUS_EX_K *memory)
+{
+    struct {
+        DWORD Reserved, TimerResolution, PageSize, PhysicalPages;
+        DWORD LowestPage, HighestPage, AllocationGranularity, Padding;
+        ULONGLONG MinimumAddress, MaximumAddress, ActiveMask;
+        BYTE ProcessorCount, Tail[7];
+    } basic;
+    struct {
+        BYTE Prefix[44];
+        DWORD AvailablePages, CommittedPages, CommitLimit;
+        BYTE Tail[272];
+    } performance;
+    ULONGLONG reserved = 0;
+    if (!memory || memory->Length != sizeof(*memory)) {
+        SetLastError(87);
+        return 0;
+    }
+    NTSTATUS result = NtQuerySystemInformation(0, &basic, sizeof(basic), 0);
+    if (NT_SUCCESS(result))
+        result = NtQuerySystemInformation(2, &performance, sizeof(performance), 0);
+    if (NT_SUCCESS(result))
+        result = NtQueryInformationProcess(NT_INVALID_HANDLE, 0x1003,
+                                          &reserved, sizeof(reserved), 0);
+    if (!NT_SUCCESS(result)) {
+        SetLastError(ntstatus_to_win32(result));
+        return 0;
+    }
+
+    PEB_LDR_DATA *loader = NtCurrentPeb()->Ldr;
+    if (loader) {
+        LIST_ENTRY *head = &loader->InLoadOrderModuleList;
+        for (LIST_ENTRY *item = head->Flink; item != head; item = item->Flink)
+            reserved += ((LDR_ENTRY *)item)->SizeOfImage;
+    }
+    ULONGLONG total = basic.PhysicalPages;
+    ULONGLONG free = performance.AvailablePages;
+    ULONGLONG commit = performance.CommitLimit;
+    ULONGLONG used = performance.CommittedPages;
+    ULONGLONG address_space = basic.MaximumAddress - basic.MinimumAddress + 1;
+    if (free > total) free = total;
+    *memory = (MEMORY_STATUS_EX_K){
+        sizeof(*memory), total ? (DWORD)((total - free) * 100 / total) : 0,
+        total * basic.PageSize, free * basic.PageSize,
+        commit * basic.PageSize, used < commit ? (commit - used) * basic.PageSize : 0,
+        address_space, reserved < address_space ? address_space - reserved : 0, 0
+    };
+    return 1;
+}
+
 __declspec(dllexport) BOOL GetComputerNameW(WCHAR *buffer, DWORD *size)
 {
     static const WCHAR name[] = {
@@ -905,6 +961,17 @@ __declspec(dllexport) BOOL GetDiskFreeSpaceExW(const WCHAR *path,
     if (available) *available = 512ULL * 1024 * 1024;
     if (total) *total = 1024ULL * 1024 * 1024;
     if (free_bytes) *free_bytes = 512ULL * 1024 * 1024;
+    return 1;
+}
+__declspec(dllexport) BOOL GetDiskFreeSpaceW(const WCHAR *root,DWORD *sectors_per_cluster,
+    DWORD *bytes_per_sector,DWORD *free_clusters,DWORD *total_clusters)
+{
+    ULONGLONG free_bytes=0,total_bytes=0;
+    if(!GetDiskFreeSpaceExW(root,&free_bytes,&total_bytes,0))return 0;
+    if(sectors_per_cluster)*sectors_per_cluster=8;
+    if(bytes_per_sector)*bytes_per_sector=512;
+    if(free_clusters)*free_clusters=(DWORD)(free_bytes/4096);
+    if(total_clusters)*total_clusters=(DWORD)(total_bytes/4096);
     return 1;
 }
 

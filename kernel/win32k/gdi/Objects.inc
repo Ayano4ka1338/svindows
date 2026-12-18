@@ -35,6 +35,10 @@ _Static_assert(sizeof(GDICELL64) == 24, "GDICELL64 must be 24 bytes");
 #define DCATTR_ULBRUSH     0x34
 #define DCATTR_CRPEN       0x38
 #define DCATTR_ULPEN       0x3C
+/* Private DC attributes shared with user/w/gdi32/Gdi32.c. */
+#define DCATTR_STRETCH_MODE 0x40
+#define DCATTR_BRUSH_ORG_X  0x44
+#define DCATTR_BRUSH_ORG_Y  0x48
 #define DCATTR_SIZE        0x200
 
 #define GDI_MAX_OBJECTS 512   /* handle indices 1..511 */
@@ -59,6 +63,16 @@ typedef struct {
     INT32 Left, Top, Right, Bottom;
 } W32K_CLIP_RECT;
 
+typedef struct _W32K_SAVED_DC {
+    struct _W32K_SAVED_DC *Next;
+    UINT32 Level;
+    INT32 ViewX, ViewY, CurX, CurY;
+    W32K_CLIP_RECT AppClip;
+    BOOLEAN HasAppClip;
+    UINT64 Brush, Pen, Font, Bitmap;
+    UINT8 Attr[0x60 - DCATTR_CRBACKGND];
+} W32K_SAVED_DC;
+
 typedef struct _W32K_DC {
     W32K_SURFACE *Surface;
     W32K_SURFACE  DeviceSurface; /* screen DC or retained window drawing buffer */
@@ -81,6 +95,7 @@ typedef struct _W32K_DC {
     UINT64 SelectedPen;
     UINT64 SelectedFont;
     UINT64 SelectedBitmap;
+    W32K_SAVED_DC *Saved;
 } W32K_DC;
 
 static BOOLEAN dc_prepare_window(W32K_DC *dc);
@@ -88,7 +103,17 @@ static void dc_dispose_window(W32K_DC *dc);
 static void dc_damage(W32K_DC *dc, INT32 x, INT32 y, INT32 w, INT32 h);
 static void dc_present(W32K_DC *dc);
 
+static void dc_discard_saved(W32K_DC *dc)
+{
+    while (dc->Saved) {
+        W32K_SAVED_DC *state = dc->Saved;
+        dc->Saved = state->Next;
+        ExFreePool(state);
+    }
+}
+
 typedef struct _W32K_BRUSH {
+    BOOLEAN UseDcColor;
     UINT32 Color;   /* COLORREF */
     BOOLEAN Hollow;
     W32K_SURFACE Pattern;
@@ -195,8 +220,10 @@ static void gdi_free(UINT64 handle)
         ExFreePool(object->u.Bitmap.Storage);
     if (object->Type == GDI_TYPE_BRUSH && object->u.Brush.Pattern.Bits)
         ExFreePool(object->u.Brush.Pattern.Bits);
-    if (object->Type == GDI_TYPE_DC)
+    if (object->Type == GDI_TYPE_DC) {
+        dc_discard_saved(&object->u.Dc);
         dc_dispose_window(&object->u.Dc);
+    }
     object->Type = 0;
     object->Owner = NULL;
     object->UserInfo = 0;
@@ -533,8 +560,10 @@ void W32kCleanupProcessGdi(PKPROCESS process)
             ExFreePool(object->u.Bitmap.Storage);
         if (object->Type == GDI_TYPE_BRUSH && object->u.Brush.Pattern.Bits)
             ExFreePool(object->u.Brush.Pattern.Bits);
-        if (object->Type == GDI_TYPE_DC)
+        if (object->Type == GDI_TYPE_DC) {
+            dc_discard_saved(&object->u.Dc);
             dc_dispose_window(&object->u.Dc);
+        }
         object->Type = 0;
         object->Owner = NULL;
         object->UserInfo = 0;

@@ -36,3 +36,67 @@ __declspec(dllexport) RPC_STATUS RpcStringFreeW(WCHAR **s)
     if (*s) HeapFree(GetProcessHeap(),0,*s);
     *s=0; return 0;
 }
+
+/* Minimal proxy/stub runtime imports used by oleacc.dll. The actual NDR
+ * interpreter and remote transport are not present, so dispatch helpers
+ * fail explicitly while local proxy bookkeeping remains harmless. */
+__declspec(dllexport) void *NdrOleAllocate(unsigned long long bytes)
+{ return HeapAlloc(GetProcessHeap(), 0, bytes); }
+__declspec(dllexport) void NdrOleFree(void *memory)
+{ if (memory) HeapFree(GetProcessHeap(), 0, memory); }
+__declspec(dllexport) void NdrStubCall3(void *message)
+{ (void)message; }
+__declspec(dllexport) void NdrStubForwardingFunction(void *stub,
+    void *channel, void *message)
+{ (void)stub; (void)channel; (void)message; }
+__declspec(dllexport) unsigned long CStdStubBuffer_AddRef(void *stub)
+{ (void)stub; return 1; }
+__declspec(dllexport) unsigned long CStdStubBuffer_Release(void *stub,
+    void *server)
+{ (void)stub; (void)server; return 0; }
+__declspec(dllexport) unsigned long NdrCStdStubBuffer_Release(void *stub,
+    void *server)
+{ return CStdStubBuffer_Release(stub, server); }
+__declspec(dllexport) unsigned long NdrCStdStubBuffer2_Release(void *stub,
+    void *server)
+{ return CStdStubBuffer_Release(stub, server); }
+__declspec(dllexport) unsigned long CStdStubBuffer_CountRefs(void *stub)
+{ (void)stub; return 1; }
+__declspec(dllexport) void CStdStubBuffer_Disconnect(void *stub)
+{ (void)stub; }
+__declspec(dllexport) int CStdStubBuffer_IsIIDSupported(void *stub,
+    const UUID *iid)
+{ (void)stub; (void)iid; return 0; }
+__declspec(dllexport) RPC_STATUS CStdStubBuffer_Connect(void *stub,
+    void *server)
+{ (void)stub; (void)server; return 0; }
+__declspec(dllexport) RPC_STATUS CStdStubBuffer_QueryInterface(void *stub,
+    const UUID *iid, void **object)
+{ (void)stub; (void)iid; if (object) *object=0; return 0x80004002u; }
+__declspec(dllexport) RPC_STATUS CStdStubBuffer_Invoke(void *stub,
+    void *channel, void *message)
+{ (void)stub; (void)channel; (void)message; return 0x80004001u; }
+__declspec(dllexport) RPC_STATUS CStdStubBuffer_DebugServerRelease(void *stub,
+    void **server)
+{ (void)stub; if (server) *server=0; return 0x80004001u; }
+__declspec(dllexport) RPC_STATUS CStdStubBuffer_DebugServerQueryInterface(
+    void *stub, void **server)
+{ (void)stub; if (server) *server=0; return 0x80004001u; }
+__declspec(dllexport) unsigned long IUnknown_AddRef_Proxy(void *object)
+{ if (!object) return 0; void **v=*(void ***)object; return ((unsigned long (*)(void *))v[1])(object); }
+__declspec(dllexport) unsigned long IUnknown_Release_Proxy(void *object)
+{ if (!object) return 0; void **v=*(void ***)object; return ((unsigned long (*)(void *))v[2])(object); }
+__declspec(dllexport) RPC_STATUS IUnknown_QueryInterface_Proxy(void *object,
+    const UUID *iid, void **result)
+{ if (!object) return 0x80004003u; void **v=*(void ***)object; return ((RPC_STATUS (*)(void *,const UUID *,void **))v[0])(object,iid,result); }
+__declspec(dllexport) RPC_STATUS NdrDllGetClassObject(const UUID *class_id,
+    const UUID *iid, void **object)
+{ (void)class_id; (void)iid; if (object) *object=0; return 0x80040154u; }
+__declspec(dllexport) RPC_STATUS NdrDllCanUnloadNow(void)
+{ return 1; }
+__declspec(dllexport) RPC_STATUS NdrDllRegisterProxy(void *module,
+    const void *file_info, const UUID *proxy_clsid)
+{ (void)module; (void)file_info; (void)proxy_clsid; return 0x80004001u; }
+__declspec(dllexport) RPC_STATUS NdrDllUnregisterProxy(void *module,
+    const void *file_info, const UUID *proxy_clsid)
+{ (void)module; (void)file_info; (void)proxy_clsid; return 0x80004001u; }

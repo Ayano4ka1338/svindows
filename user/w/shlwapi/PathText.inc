@@ -25,6 +25,14 @@ static WCHAR *shell_path_extension(WCHAR *path)
 __declspec(dllexport) void PathRemoveExtensionW(WCHAR *path)
 { WCHAR *extension = shell_path_extension(path); if (extension) *extension = 0; }
 
+__declspec(dllexport) void PathStripPathW(WCHAR *path)
+{
+    if(!path)return;
+    WCHAR *base=path;
+    for(WCHAR *p=path;*p;p++)if(*p=='\\'||*p=='/'||*p==':')base=p+1;
+    if(base!=path){WCHAR *out=path;while((*out++=*base++));}
+}
+
 __declspec(dllexport) int PathAddExtensionW(WCHAR *path, const WCHAR *extension)
 {
     if (!path) return 0;

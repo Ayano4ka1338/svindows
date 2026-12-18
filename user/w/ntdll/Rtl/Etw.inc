@@ -469,6 +469,41 @@ ULONGLONG EtwGetTraceLoggerHandle(const void *buffer)
 }
 ULONG EtwLogTraceEvent(const void *event)
 { (void)event; return ETW_ERROR_INVALID_HANDLE; }
+
+typedef struct {
+    USHORT Size, FieldTypeFlags;
+    BYTE Type, Level;
+    USHORT Version;
+    ULONG ThreadId, ProcessId;
+    ULONGLONG TimeStamp;
+    BYTE Guid[16];
+    ULONG ClientContext, Flags;
+} ETW_CLASSIC_EVENT_HEADER;
+
+ULONG SvEtwTraceEvent(ULONGLONG logger, const ETW_CLASSIC_EVENT_HEADER *event)
+{
+    const ULONG use_mof_ptr = 0x00100000u;
+    if (!logger)
+        return ETW_ERROR_INVALID_HANDLE;
+    if (!event || event->Size < sizeof(*event))
+        return ETW_ERROR_INVALID_PARAMETER;
+
+    ULONG bytes = event->Size - sizeof(*event);
+    ETW_EVENT_DESCRIPTOR descriptor = {0};
+    descriptor.Version = (BYTE)event->Version;
+    descriptor.Level = event->Level;
+    descriptor.Opcode = event->Type;
+    if (event->Flags & use_mof_ptr) {
+        if (bytes % sizeof(ETW_DATA_DESCRIPTOR))
+            return ETW_ERROR_INVALID_PARAMETER;
+        return etw_write(logger, &descriptor, 0, 0,
+                         bytes / sizeof(ETW_DATA_DESCRIPTOR),
+                         (const ETW_DATA_DESCRIPTOR *)(event + 1), TRUE);
+    }
+    ETW_DATA_DESCRIPTOR data = {(ULONGLONG)(event + 1), bytes, 0};
+    return etw_write(logger, &descriptor, 0, 0, 1, &data, TRUE);
+}
+
 ULONG EtwTraceMessageVa(ULONGLONG logger, ULONG flags, const void *guid,
                         USHORT number, va_list args)
 {

@@ -52,7 +52,28 @@ __declspec(dllexport) BOOL GetVersionExW(void *version_info)
     v[2] = 0;        /* minor */
     v[3] = 14393;    /* advertised compatibility build */
     v[4] = 2;        /* VER_PLATFORM_WIN32_NT */
+    /* OSVERSIONINFOEXW fields follow the fixed 128-WCHAR service-pack
+     * string. Paint reads wProductType during startup, so leave a complete,
+     * valid client-workstation structure when the caller supplied it. */
+    if (size >= 284) {
+        WCHAR *service_pack = (WCHAR *)((BYTE *)version_info + 20);
+        for (DWORD i = 0; i < 128; i++) service_pack[i] = 0;
+        WORD *extended = (WORD *)((BYTE *)version_info + 276);
+        extended[0] = 0; /* service-pack major */
+        extended[1] = 0; /* service-pack minor */
+        extended[2] = 0; /* suite mask */
+        BYTE *tail = (BYTE *)version_info + 282;
+        tail[0] = 1; /* VER_NT_WORKSTATION */
+        tail[1] = 0;
+    }
     return 1;
+}
+__declspec(dllexport) DWORD GetVersion(void)
+{ return (DWORD)10 | ((DWORD)0<<8) | ((DWORD)14393<<16); }
+__declspec(dllexport) DWORD GetProcessVersion(DWORD process_id)
+{
+    (void)process_id;
+    return 0x000A0000; /* Current Svindows Win32 compatibility version: 10.0. */
 }
 
 __declspec(dllexport) BOOL GetVersionExA(void *version_info)
@@ -67,9 +88,16 @@ __declspec(dllexport) BOOL GetVersionExA(void *version_info)
     v[2] = 0;
     v[3] = 14393;
     v[4] = 2;
-    if (size >= 148) {
+    if (size >= 156) {
         char *service_pack = (char *)version_info + 20;
-        service_pack[0] = 0;
+        for (DWORD i = 0; i < 128; i++) service_pack[i] = 0;
+        WORD *extended = (WORD *)((BYTE *)version_info + 148);
+        extended[0] = 0;
+        extended[1] = 0;
+        extended[2] = 0;
+        BYTE *tail = (BYTE *)version_info + 154;
+        tail[0] = 1; /* VER_NT_WORKSTATION */
+        tail[1] = 0;
     }
     return 1;
 }
@@ -278,6 +306,11 @@ __declspec(dllexport) WORD AddAtomA(const char *name)
     return GlobalAddAtomA(name);
 }
 
+__declspec(dllexport) WORD AddAtomW(const WCHAR *name)
+{
+    return GlobalAddAtomW(name);
+}
+
 __declspec(dllexport) WORD FindAtomA(const char *name)
 {
     return GlobalFindAtomA(name);
@@ -407,6 +440,26 @@ __declspec(dllexport) int lstrlenW(const WCHAR *s)
     while (s && s[n]) n++;
     return n;
 }
+__declspec(dllexport) WCHAR *lstrcpyW(WCHAR *dst,const WCHAR *src)
+{ WCHAR *out=dst;while((*dst++=*src++));return out; }
+__declspec(dllexport) WCHAR *lstrcpynW(WCHAR *dst, const WCHAR *src, int count)
+{
+    int i = 0;
+    if (!dst || count <= 0)
+        return dst;
+    if (!src) {
+        dst[0] = 0;
+        return dst;
+    }
+    while (i + 1 < count && src[i]) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+    return dst;
+}
+__declspec(dllexport) WCHAR *lstrcatW(WCHAR *dst,const WCHAR *src)
+{ WCHAR *out=dst;while(*dst)dst++;while((*dst++=*src++));return out; }
 
 #include "UnicodeUpper.inc"
 
@@ -466,6 +519,12 @@ __declspec(dllexport) DWORD GetSystemDirectoryW(WCHAR *buffer, DWORD capacity)
     static const WCHAR path[] = {'C',':','\\','W','I','N','D','O','W','S','\\',
                                   'S','Y','S','T','E','M','3','2',0};
     return copy_system_directory(buffer, capacity, path, 19);
+}
+__declspec(dllexport) DWORD GetSystemDirectoryA(char *buffer,DWORD capacity)
+{
+    WCHAR wide[32];DWORD n=GetSystemDirectoryW(wide,32);
+    if(!buffer||capacity<=n)return n+1;
+    for(DWORD i=0;i<=n;i++)buffer[i]=(char)wide[i];return n;
 }
 
 /* NLS data for the en-US locale currently selected by the process and thread.
@@ -720,6 +779,25 @@ __declspec(dllexport) int CompareStringW(DWORD locale, DWORD flags,
         if (ca != cb) return ca < cb ? 1 : 3;
     }
     return a_len == b_len ? 2 : (a_len < b_len ? 1 : 3);
+}
+
+__declspec(dllexport) int CompareStringEx(const WCHAR *locale, DWORD flags,
+                                         const WCHAR *a, int a_len,
+                                         const WCHAR *b, int b_len,
+                                         const void *version, void *reserved,
+                                         long long sort_handle)
+{
+    if (!a || !b || a_len < -1 || b_len < -1 || version || reserved ||
+        sort_handle) {
+        SetLastError(87);
+        return 0;
+    }
+    if (flags & ~1u) {
+        SetLastError(1004); /* ERROR_INVALID_FLAGS */
+        return 0;
+    }
+    (void)locale; /* Same locale-independent collation as CompareStringW. */
+    return CompareStringW(0, flags, a, a_len, b, b_len);
 }
 
 __declspec(dllexport) int CompareStringOrdinal(const WCHAR *a, int a_len,
@@ -1310,6 +1388,16 @@ __declspec(dllexport) DWORD GetLongPathNameW(const WCHAR *path, WCHAR *out,
                                              DWORD size)
 {
     return copy_wide_value(path, out, size);
+}
+/* Svindows' FAT-backed namespace does not create 8.3 aliases. For paths that
+ * resolve to an existing object, the canonical long spelling is therefore
+ * also the only usable spelling returned by this API. */
+__declspec(dllexport) DWORD GetShortPathNameW(const WCHAR *path, WCHAR *out,
+                                              DWORD size)
+{
+    if(!path)return 0;DWORD attrs=GetFileAttributesW(path);
+    if(attrs==(DWORD)-1)return 0;
+    return copy_wide_value(path,out,size);
 }
 
 __declspec(dllexport) WCHAR *CharUpperW(WCHAR *text)

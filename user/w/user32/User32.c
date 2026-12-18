@@ -9,6 +9,187 @@ typedef unsigned long long UINT64;
 typedef long long      INT64;
 
 #include "User32.h"
+
+/* oleacc.dll uses these while initializing its process wide accessibility
+ * helpers. Registration is accepted by win32k; global hotkey delivery itself
+ * remains a separate input feature. */
+__declspec(dllimport) UINT64 NtUserRegisterHotKey(HWND window, int id,
+                                                   UINT modifiers, UINT key);
+__declspec(dllexport) BOOL RegisterHotKey(HWND window, int id,
+                                          UINT modifiers, UINT key)
+{
+    return NtUserRegisterHotKey(window, id, modifiers, key) != 0;
+}
+__declspec(dllexport) BOOL UnregisterHotKey(HWND window, int id)
+{
+    (void)window;
+    (void)id;
+    return TRUE;
+}
+
+__declspec(dllexport) short VkKeyScanW(WCHAR ch)
+{
+    UINT vk = (UINT)ch;
+    UINT shift = 0;
+    if (ch >= L'a' && ch <= L'z') vk = (UINT)(ch - L'a' + L'A');
+    else if (ch >= L'A' && ch <= L'Z') shift = 1;
+    else if (ch >= L'0' && ch <= L'9') { }
+    else {
+        static const WCHAR plain[] = L" -=\\\\[];'`,./";
+        static const WCHAR upper[] = L"_+|{}:\"~<>?";
+        const WCHAR *p = plain;
+        for (; *p && *p != ch; ++p) { }
+        if (*p) vk = (UINT)(0xBD + (p - plain));
+        else {
+            p = upper;
+            for (; *p && *p != ch; ++p) { }
+            if (!*p) return (short)-1;
+            shift = 1;
+            vk = (UINT)(0xBD + (p - upper));
+        }
+    }
+    return (short)(vk | (shift << 8));
+}
+
+__declspec(dllexport) DWORD OemKeyScan(DWORD ch)
+{
+    short key = VkKeyScanW((WCHAR)(ch & 0xffff));
+    return key < 0 ? 0xffffffffu :
+        ((DWORD)(BYTE)((unsigned short)key >> 8) << 16) |
+        (DWORD)(BYTE)key;
+}
+
+__declspec(dllexport) WCHAR *CharPrevW(const WCHAR *start, const WCHAR *current)
+{
+    return (WCHAR *)(current > start ? current - 1 : start);
+}
+
+__declspec(dllexport) UINT MenuItemFromPoint(void *window, HMENU menu,
+                                              POINT point)
+{
+    (void)window; (void)menu; (void)point;
+    return (UINT)-1;
+}
+
+__declspec(dllexport) int GetKeyNameTextW(LONG parameter, WCHAR *buffer,
+                                          int capacity)
+{
+    if (!buffer || capacity <= 0) return 0;
+    UINT scan = ((UINT)parameter >> 16) & 0xff;
+    WCHAR ch = scan >= 0x02 && scan <= 0x0b
+        ? (WCHAR)(L'1' + ((scan - 0x02) % 10)) :
+        scan >= 0x10 && scan <= 0x19
+        ? (WCHAR)(L'Q' + (scan - 0x10)) : 0;
+    if (!ch) { buffer[0] = 0; return 0; }
+    buffer[0] = ch;
+    if (capacity > 1) buffer[1] = 0;
+    return 1;
+}
+
+__declspec(dllexport) UINT MapVirtualKeyW(UINT code, UINT type)
+{
+    if (type == 1 || type == 3) {
+        if (code >= 'A' && code <= 'Z')
+            return 0x1e + ((code - 'A') % 26);
+        if (code >= '0' && code <= '9')
+            return 0x0b + ((code - '0') % 10);
+        if (code == 0x0d) return 0x1c;
+        if (code == 0x1b) return 0x01;
+        if (code == 0x20) return 0x39;
+    } else if (type == 0 || type == 4) {
+        if (code >= 0x1e && code <= 0x37)
+            return (UINT)(L'A' + ((code - 0x1e) % 26));
+        if (code >= 0x02 && code <= 0x0b)
+            return (UINT)(L'1' + ((code - 0x02) % 10));
+        if (code == 0x1c) return 0x0d;
+        if (code == 0x01) return 0x1b;
+        if (code == 0x39) return 0x20;
+    }
+    return 0;
+}
+
+__declspec(dllexport) DWORD CharLowerBuffW(WCHAR *text, DWORD length)
+{
+    if (!text) return 0;
+    for (DWORD i = 0; i < length && text[i]; ++i)
+        if (text[i] >= L'A' && text[i] <= L'Z')
+            text[i] = (WCHAR)(text[i] + (L'a' - L'A'));
+    return length;
+}
+
+__declspec(dllexport) HWND FindWindowExW(HWND parent, HWND child_after,
+                                         const WCHAR *class_name,
+                                         const WCHAR *window_name)
+{
+    (void)parent; (void)child_after; (void)class_name; (void)window_name;
+    return 0;
+}
+
+/* Minimal IMM32 compatibility for controls that probe IME support at runtime.
+ * This OS currently has no input-method contexts; callers receive the normal
+ * no-IME results while keyboard and mouse input continue through USER32. */
+__declspec(dllexport) void *ImmAssociateContext(void *window, void *context)
+{
+    (void)window;
+    (void)context;
+    return 0;
+}
+
+__declspec(dllexport) void *ImmGetContext(void *window)
+{
+    (void)window;
+    return 0;
+}
+
+__declspec(dllexport) void *ImmGetDefaultIMEWnd(void *window)
+{
+    (void)window;
+    return 0;
+}
+
+__declspec(dllexport) UINT ImmGetVirtualKey(void *window)
+{
+    (void)window;
+    return 0;
+}
+
+__declspec(dllexport) BOOL ImmReleaseContext(void *window, void *context)
+{
+    (void)window;
+    (void)context;
+    return 1;
+}
+
+/* Desktop Window Manager compatibility: the current compositor draws ordinary
+ * client and non-client areas itself, so report composition as disabled. */
+__declspec(dllexport) BOOL DwmDefWindowProc(void *window, UINT message,
+                                           UINT_PTR wparam, LONG_PTR lparam,
+                                           LONG_PTR *result)
+{
+    (void)window; (void)message; (void)wparam; (void)lparam;
+    if (result) *result = 0;
+    return 0;
+}
+
+__declspec(dllexport) LONG DwmExtendFrameIntoClientArea(void *window,
+                                                         const void *margins)
+{
+    (void)window; (void)margins;
+    return 0;
+}
+
+__declspec(dllexport) LONG DwmGetWindowAttribute(void *window, DWORD attribute,
+                                                  void *value, DWORD size)
+{
+    (void)window; (void)attribute; (void)value; (void)size;
+    return (LONG)0x80004001u;
+}
+
+__declspec(dllexport) LONG DwmIsCompositionEnabled(BOOL *enabled)
+{
+    if (enabled) *enabled = 0;
+    return 0;
+}
 #include "controls/Control.h"
 _Static_assert(sizeof(CREATESTRUCTW) == 80, "CREATESTRUCTW x64");
 
@@ -37,6 +218,7 @@ __declspec(dllimport) UINT64 NtUserDestroyWindow(HWND hwnd);
 __declspec(dllimport) UINT64 NtUserSetWindowText(HWND hwnd, const WCHAR *text);
 __declspec(dllimport) UINT64 NtUserGetWindowText(HWND hwnd, WCHAR *buffer, ULONG count);
 __declspec(dllimport) UINT64 NtUserQueryWindow(HWND hwnd, UINT type);
+__declspec(dllimport) DWORD GetCurrentThreadId(void);
 __declspec(dllimport) DWORD GetCurrentProcessId(void);
 __declspec(dllimport) UINT64 NtUserWindowFromPoint(int x, int y);
 __declspec(dllimport) UINT64 NtUserRegisterClassExWOW(const void *wndclass,
@@ -158,6 +340,7 @@ USER32_API BOOL UnregisterClassW(const WCHAR *class_name, HINSTANCE instance)
 /* Windows                                                             */
 /* ------------------------------------------------------------------ */
 
+static UINT_PTR sv_cbt_create_callback(void);
 USER32_API HWND CreateWindowExW(DWORD ex_style, const WCHAR *class_name,
                                 const WCHAR *window_name, DWORD style, int x, int y,
                                 int width, int height, HWND parent, HMENU menu,
@@ -192,7 +375,8 @@ USER32_API HWND CreateWindowExW(DWORD ex_style, const WCHAR *class_name,
      * rectangle and sends WM_SIZE when the window is created or resized. */
     HWND hwnd = (HWND)(UINT_PTR)NtUserCreateWindowEx(
         ex_style, class_arg, 0, (UINT64)(UINT_PTR)window_name, style,
-        x, y, width, height, parent, menu, instance, param, 0, 0, 0);
+        x, y, width, height, parent, menu, instance, param,
+        sv_cbt_create_callback(), 0, 0);
     if (hwnd)
         sv_user_record_window(hwnd, class_name, window_name, style, ex_style,
                               parent, menu, instance);
@@ -233,10 +417,17 @@ USER32_API BOOL SetWindowPos(HWND hwnd, HWND insert_after, int x, int y, int wid
 {
     if (!hwnd)
         return FALSE;
-    /* The window manager resizes the frame, moves the client rectangle and
-     * generates WM_SIZE/WM_MOVE itself, so this layer only translates the call:
-     * synthesizing WM_SIZE here as well would deliver it twice. */
-    return NtUserSetWindowPos(hwnd, insert_after, x, y, width, height, flags) != 0;
+    struct {
+        HWND hwnd, after;
+        int x, y, width, height;
+        UINT flags;
+    } position = {hwnd, insert_after, x, y, width, height, flags};
+    if (!(flags & 0x0400u) && NtUserQueryWindow(hwnd, 0) == GetCurrentThreadId())
+        SendMessageW(hwnd, 0x0046 /* WM_WINDOWPOSCHANGING */, 0,
+                     (LPARAM)&position);
+    /* A window procedure can adjust the requested geometry before commit. */
+    return NtUserSetWindowPos(hwnd, position.after, position.x, position.y,
+                            position.width, position.height, position.flags) != 0;
 }
 
 USER32_API BOOL MoveWindow(HWND hwnd, int x, int y, int width, int height,
@@ -244,7 +435,8 @@ USER32_API BOOL MoveWindow(HWND hwnd, int x, int y, int width, int height,
 {
     if (!hwnd)
         return FALSE;
-    return NtUserMoveWindow(hwnd, x, y, width, height, repaint) != 0;
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | (repaint ? 0 : SWP_NOREDRAW);
+    return SetWindowPos(hwnd, NULL, x, y, width, height, flags);
 }
 
 USER32_API BOOL SetWindowTextW(HWND hwnd, const WCHAR *text)
@@ -339,11 +531,37 @@ USER32_API DWORD GetSysColor(int index)
 }
 
 
-#include "User32Message.inc"
 #include "User32Input.inc"
+#include "User32Message.inc"
 #include "User32Paint.inc"
 #include "User32Compat.inc"
 #include "User32Tasks.inc"
+
+static LRESULT sv_cbt_create(HWND hwnd, WNDPROC original, HWND insert_after,
+                             CREATESTRUCTW *create)
+{
+    struct { CREATESTRUCTW *Create; HWND InsertAfter; } info = {create, insert_after};
+    SV_CBT_PROC hook = sv_cbt_proc();
+    if (hook) {
+        sv_user_record_window(hwnd, IS_INTRESOURCE(create->lpszClass) ? NULL :
+            create->lpszClass, create->lpszName, create->style, create->dwExStyle,
+            create->hwndParent, create->hMenu, create->hInstance);
+        if (hook(3, (WPARAM)hwnd, (LPARAM)&info)) {
+            sv_user_forget_window(hwnd);
+            return 0;
+        }
+    }
+    WNDPROC proc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    LRESULT result = (proc ? proc : original)(hwnd, WM_NCCREATE, 0, (LPARAM)create);
+    if (!result) sv_user_forget_window(hwnd);
+    return result;
+}
+
+static UINT_PTR sv_cbt_create_callback(void)
+{
+    return sv_cbt_proc() ? (UINT_PTR)sv_cbt_create : 0;
+}
+
 
 USER32_API int GetWindowTextLengthW(HWND hwnd)
 {
@@ -374,3 +592,521 @@ USER32_API BOOL IsChild(HWND parent, HWND child)
 
 __declspec(dllimport) UINT64 NtUserWindowRelation(HWND,UINT);
 USER32_API HWND GetWindow(HWND hwnd,UINT command){return (HWND)(UINT_PTR)NtUserWindowRelation(hwnd,command);}
+
+__declspec(dllimport) LONG RtlMultiByteToUnicodeN(WCHAR *, ULONG, ULONG *,
+                                                  const char *, ULONG);
+__declspec(dllimport) LONG RtlUnicodeToMultiByteN(char *, ULONG, ULONG *,
+                                                  const WCHAR *, ULONG);
+__declspec(dllimport) UINT RegisterWindowMessageW(const WCHAR *);
+
+static const WCHAR *user_widen_name(const char *name, WCHAR buffer[256])
+{
+    if (IS_INTRESOURCE(name)) return (const WCHAR *)name;
+    ULONG count = 0;
+    while (count < 256 && name[count]) ++count;
+    if (count == 256) {
+        SetLastError(87);
+        return NULL;
+    }
+    ULONG written = 0;
+    if (RtlMultiByteToUnicodeN(buffer, 255 * sizeof(WCHAR), &written,
+                               name, count) < 0)
+        return NULL;
+    buffer[written / sizeof(WCHAR)] = 0;
+    return buffer;
+}
+
+USER32_API UINT RegisterWindowMessageA(const char *name)
+{
+    WCHAR buffer[256];
+    return IS_INTRESOURCE(name) ? 0 :
+        RegisterWindowMessageW(user_widen_name(name, buffer));
+}
+
+USER32_API HCURSOR LoadCursorA(HINSTANCE instance, const char *name)
+{
+    WCHAR buffer[256];
+    return LoadCursorW(instance, user_widen_name(name, buffer));
+}
+
+USER32_API HBITMAP LoadImageA(HINSTANCE instance, const char *name, UINT type,
+                             int width, int height, UINT flags)
+{
+    WCHAR buffer[256];
+    return LoadImageW(instance, user_widen_name(name, buffer), type, width, height,
+                      flags);
+}
+
+USER32_API HBITMAP LoadBitmapA(HINSTANCE instance, const char *name)
+{
+    return LoadImageA(instance, name, 0, 0, 0, 0);
+}
+
+USER32_API LONG_PTR GetWindowLongPtrA(HWND hwnd, int index)
+{
+    return GetWindowLongPtrW(hwnd, index);
+}
+
+USER32_API LONG_PTR SetWindowLongPtrA(HWND hwnd, int index, LONG_PTR value)
+{
+    return SetWindowLongPtrW(hwnd, index, value);
+}
+
+USER32_API LONG GetWindowLongA(HWND hwnd, int index)
+{
+    return GetWindowLongW(hwnd, index);
+}
+
+USER32_API LONG_PTR GetClassLongPtrA(HWND hwnd, int index)
+{
+    return GetClassLongPtrW(hwnd, index);
+}
+
+USER32_API DWORD GetClassLongA(HWND hwnd, int index)
+{
+    return (DWORD)GetClassLongPtrA(hwnd, index);
+}
+
+USER32_API HANDLE GetPropA(HWND hwnd, const char *name)
+{
+    WCHAR buffer[256];
+    const WCHAR *wide = user_widen_name(name, buffer);
+    return wide ? GetPropW(hwnd, wide) : NULL;
+}
+
+USER32_API BOOL GetMonitorInfoA(HANDLE monitor, SV_MONITORINFO *info)
+{
+    return GetMonitorInfoW(monitor, info);
+}
+
+USER32_API LRESULT SendMessageA(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    if (message != WM_SETTEXT && message != WM_GETTEXT)
+        return SendMessageW(hwnd, message, wparam, lparam);
+    if (!lparam) return SendMessageW(hwnd, message, wparam, 0);
+
+    ULONG_PTR count = wparam;
+    const char *text = (const char *)lparam;
+    if (message == WM_SETTEXT) {
+        count = 0;
+        while (count < 0x7ffffffeu && text[count]) ++count;
+        ++count;
+    }
+    if (!count || count > 0x7fffffffu) {
+        SetLastError(87);
+        return 0;
+    }
+    HANDLE heap = GetProcessHeap();
+    WCHAR *wide = HeapAlloc(heap, 8, count * sizeof(WCHAR));
+    if (!wide) {
+        SetLastError(8);
+        return 0;
+    }
+    LRESULT result = 0;
+    if (message == WM_SETTEXT) {
+        if (RtlMultiByteToUnicodeN(wide, count * sizeof(WCHAR), NULL, text,
+                                   (ULONG)count) >= 0) {
+            wide[count - 1] = 0;
+            result = SendMessageW(hwnd, message, wparam, (LPARAM)wide);
+        }
+    } else {
+        LRESULT chars = SendMessageW(hwnd, message, count, (LPARAM)wide);
+        if (chars < 0) chars = 0;
+        if ((ULONG_PTR)chars >= count) chars = count - 1;
+        ULONG bytes = 0;
+        char *out = (char *)lparam;
+        if (RtlUnicodeToMultiByteN(out, (ULONG)count - 1, &bytes, wide,
+                                   chars * sizeof(WCHAR)) >= 0) {
+            out[bytes] = 0;
+            result = bytes;
+        }
+    }
+    HeapFree(heap, 0, wide);
+    return result;
+}
+
+USER32_API BOOL SetWindowTextA(HWND hwnd, const char *text)
+{
+    return SendMessageA(hwnd, WM_SETTEXT, 0, (LPARAM)(text ? text : "")) != 0;
+}
+
+USER32_API BOOL PostMessageA(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    if ((message == WM_SETTEXT || message == WM_GETTEXT) && lparam) {
+        SetLastError(1159); /* ERROR_MESSAGE_SYNC_ONLY */
+        return FALSE;
+    }
+    return PostMessageW(hwnd, message, wparam, lparam);
+}
+
+USER32_API BOOL PeekMessageA(MSG *message, HWND hwnd, UINT first, UINT last,
+                            UINT flags)
+{
+    if (!PeekMessageW(message, hwnd, first, last, flags)) return FALSE;
+    if (message->message == WM_CHAR || message->message == 0x0106 /* WM_SYSCHAR */) {
+        WCHAR value = (WCHAR)message->wParam;
+        char converted = '?';
+        RtlUnicodeToMultiByteN(&converted, 1, NULL, &value, sizeof(value));
+        message->wParam = (BYTE)converted;
+    }
+    return TRUE;
+}
+
+__declspec(dllimport) UINT64 NtUserNotifyWinEvent(DWORD event, HWND hwnd,
+                                                 LONG object, LONG child);
+
+USER32_API void NotifyWinEvent(DWORD event, HWND hwnd, LONG object, LONG child)
+{
+    NtUserNotifyWinEvent(event, hwnd, object, child);
+}
+
+USER32_API BOOL IsWindowUnicode(HWND hwnd)
+{
+    /* All classes in the current window manager use a Unicode window proc. */
+    return IsWindow(hwnd);
+}
+
+USER32_API LRESULT SendMessageTimeoutA(HWND hwnd, UINT message, WPARAM wparam,
+                                     LPARAM lparam, UINT flags, UINT timeout,
+                                     ULONG_PTR *result)
+{
+    if (message != WM_SETTEXT && message != WM_GETTEXT)
+        return SendMessageTimeoutW(hwnd, message, wparam, lparam, flags, timeout,
+                                   result);
+    if (!IsWindow(hwnd)) { SetLastError(1400); return 0; }
+    if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) {
+        SetLastError(timeout ? 50 : 1460);
+        return 0;
+    }
+    LRESULT value = SendMessageA(hwnd, message, wparam, lparam);
+    if (result) *result = (ULONG_PTR)value;
+    return 1;
+}
+
+USER32_API BOOL EnumWindows(BOOL (*callback)(HWND, LONG_PTR), LONG_PTR data)
+{
+    return EnumDesktopWindows(NULL, callback, data);
+}
+
+typedef struct {
+    DWORD Thread;
+    BOOL Found;
+    BOOL (*Callback)(HWND, LONG_PTR);
+    LONG_PTR Data;
+} SV_ENUM_THREAD_WINDOWS;
+
+static BOOL enum_thread_window(HWND hwnd, LONG_PTR arg)
+{
+    SV_ENUM_THREAD_WINDOWS *enumeration = (SV_ENUM_THREAD_WINDOWS *)arg;
+    if (GetWindowThreadProcessId(hwnd, NULL) != enumeration->Thread) return TRUE;
+    enumeration->Found = TRUE;
+    return enumeration->Callback(hwnd, enumeration->Data);
+}
+
+USER32_API BOOL EnumThreadWindows(DWORD thread, BOOL (*callback)(HWND, LONG_PTR),
+                                  LONG_PTR data)
+{
+    if (!thread || !callback) { SetLastError(87); return FALSE; }
+    SV_ENUM_THREAD_WINDOWS enumeration = {thread, FALSE, callback, data};
+    return EnumWindows(enum_thread_window, (LONG_PTR)&enumeration) &&
+           enumeration.Found;
+}
+
+USER32_API int GetClassNameA(HWND hwnd, char *name, int capacity)
+{
+    if (!name || capacity < 1) return 0;
+    WCHAR buffer[256];
+    int chars = GetClassNameW(hwnd, buffer, sizeof(buffer) / sizeof(buffer[0]));
+    ULONG bytes = 0;
+    if (chars <= 0 || RtlUnicodeToMultiByteN(name, capacity - 1, &bytes, buffer,
+                                             chars * sizeof(WCHAR)) < 0)
+        return 0;
+    name[bytes] = 0;
+    return (int)bytes;
+}
+
+USER32_API int GetWindowTextLengthA(HWND hwnd)
+{
+    return GetWindowTextLengthW(hwnd);
+}
+
+USER32_API HANDLE SetWindowsHookExA(int hook_id, void *procedure,
+                                    HINSTANCE module, DWORD thread)
+{
+    return SetWindowsHookExW(hook_id, procedure, module, thread);
+}
+
+USER32_API BOOL AnimateWindow(HWND hwnd, DWORD duration, DWORD flags)
+{
+    const DWORD hide = 0x10000, activate = 0x20000;
+    if (!IsWindow(hwnd)) { SetLastError(1400); return FALSE; }
+    if ((flags & ~(0x1fu | hide | activate | 0xc0000u)) ||
+        ((flags & hide) && (flags & activate))) {
+        SetLastError(87);
+        return FALSE;
+    }
+    BOOL hidden = (flags & hide) != 0;
+    if (IsWindowVisible(hwnd) == !hidden) return FALSE;
+    /* The compositor applies the final visibility state synchronously. */
+    (void)duration;
+    ShowWindow(hwnd, hidden ? SW_HIDE : (flags & activate) ? SW_SHOW : SW_SHOWNA);
+    return IsWindowVisible(hwnd) == !hidden;
+}
+
+static UINT sv_double_click_time = 500;
+
+USER32_API UINT GetDoubleClickTime(void)
+{
+    return __atomic_load_n(&sv_double_click_time, __ATOMIC_RELAXED);
+}
+
+USER32_API BOOL SetDoubleClickTime(UINT milliseconds)
+{
+    if (milliseconds > 5000) milliseconds = 5000;
+    __atomic_store_n(&sv_double_click_time, milliseconds ? milliseconds : 500,
+                     __ATOMIC_RELAXED);
+    return TRUE;
+}
+
+typedef struct {
+    DWORD Size;
+    RECT Window, Client;
+    DWORD Style, ExStyle, Status;
+    UINT BorderX, BorderY;
+    WORD Atom, Version;
+} SV_WINDOW_INFO;
+
+USER32_API BOOL GetWindowInfo(HWND hwnd, SV_WINDOW_INFO *info)
+{
+    if (!info || info->Size != sizeof(*info)) { SetLastError(87); return FALSE; }
+    SV_WINDOW_INFO value = {sizeof(value)};
+    POINT origin = {0};
+    if (!GetWindowRect(hwnd, &value.Window) || !GetClientRect(hwnd, &value.Client) ||
+        !ClientToScreen(hwnd, &origin))
+        return FALSE;
+    OffsetRect(&value.Client, origin.x, origin.y);
+    value.Style = GetWindowLongW(hwnd, GWL_STYLE);
+    value.ExStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    value.Status = GetActiveWindow() == hwnd;
+    LONG border_x = value.Window.right - value.Client.right;
+    LONG border_y = value.Window.bottom - value.Client.bottom;
+    value.BorderX = border_x > 0 ? border_x : 0;
+    value.BorderY = border_y > 0 ? border_y : 0;
+    value.Atom = (WORD)GetClassLongPtrW(hwnd, -32); /* GCW_ATOM */
+    value.Version = 0x0601;
+    *info = value;
+    return TRUE;
+}
+
+typedef struct { DWORD Size; RECT Title; DWORD State[6]; } SV_TITLE_BAR_INFO;
+
+USER32_API BOOL GetTitleBarInfo(HWND hwnd, SV_TITLE_BAR_INFO *info)
+{
+    if (!info || info->Size != sizeof(*info)) { SetLastError(87); return FALSE; }
+    SV_WINDOW_INFO window = {sizeof(window)};
+    if (!GetWindowInfo(hwnd, &window)) return FALSE;
+    SV_TITLE_BAR_INFO value = {sizeof(value)};
+    const DWORD invisible = 0x8000, unavailable = 1;
+    if ((window.Style & WS_CAPTION) == WS_CAPTION) {
+        value.Title = (RECT){window.Window.left + window.BorderX,
+                            window.Window.top + window.BorderY,
+                            window.Window.right - window.BorderX,
+                            window.Client.top};
+        if (!IsWindowVisible(hwnd)) value.State[0] = invisible;
+        if (!(window.Style & WS_SYSMENU)) value.State[1] = invisible;
+        if (!(window.Style & WS_MINIMIZEBOX)) value.State[2] = invisible;
+        if (!(window.Style & WS_MAXIMIZEBOX)) value.State[3] = invisible;
+        value.State[4] = invisible;
+        if (!(window.Style & WS_SYSMENU)) value.State[5] = unavailable;
+    } else {
+        for (UINT i = 0; i < 6; ++i) value.State[i] = invisible;
+    }
+    *info = value;
+    return TRUE;
+}
+
+USER32_API short VkKeyScanExW(WCHAR ch, HANDLE layout)
+{
+    /* The current session uses a US keyboard map. */
+    if (layout && layout != GetKeyboardLayout(0)) return -1;
+    if (ch >= 'a' && ch <= 'z') return (short)(ch - 'a' + 'A');
+    if ((ch >= '0' && ch <= '9') || ch == ' ' || ch == '\t' || ch == '\r')
+        return (short)ch;
+    if (ch >= 'A' && ch <= 'Z') return (short)(0x100 | ch);
+    static const char base[] = ";=,-./`[\\]'";
+    static const char shifted[] = ":+<_>?~{|}\"";
+    static const BYTE keys[] = {0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf,
+                                0xc0, 0xdb, 0xdc, 0xdd, 0xde};
+    static const char shifted_digits[] = ")!@#$%^&*(";
+    for (UINT i = 0; i < sizeof(keys); ++i) {
+        if (ch == (BYTE)base[i]) return keys[i];
+        if (ch == (BYTE)shifted[i]) return (short)(0x100 | keys[i]);
+    }
+    for (UINT i = 0; i < 10; ++i)
+        if (ch == (BYTE)shifted_digits[i]) return (short)(0x100 | ('0' + i));
+    return -1;
+}
+
+typedef struct {
+    UINT style;
+    WNDPROC proc;
+    int class_extra, window_extra;
+    HINSTANCE instance;
+    HICON icon;
+    HCURSOR cursor;
+    HBRUSH background;
+    const char *menu, *name;
+} SV_WNDCLASSA;
+
+USER32_API BOOL GetClassInfoA(HINSTANCE instance, const char *name, SV_WNDCLASSA *out)
+{
+    WCHAR buffer[256];
+    WNDCLASSW wide;
+    if (!out) { SetLastError(87); return FALSE; }
+    if (!GetClassInfoW(instance, user_widen_name(name, buffer), &wide)) return FALSE;
+    if (!IS_INTRESOURCE(wide.lpszMenuName)) { SetLastError(50); return FALSE; }
+    *out = (SV_WNDCLASSA){wide.style, wide.lpfnWndProc, wide.cbClsExtra,
+        wide.cbWndExtra, wide.hInstance, wide.hIcon, wide.hCursor,
+        wide.hbrBackground, (const char *)wide.lpszMenuName, name};
+    return TRUE;
+}
+
+USER32_API int SetWindowRgn(HWND hwnd, HRGN region, BOOL redraw)
+{
+    RECT window;
+    if (!GetWindowRect(hwnd, &window)) return 0;
+    if (region) {
+        RECT bounds;
+        if (GetRgnBox(region, &bounds) != 2 || bounds.left || bounds.top ||
+            bounds.right != window.right - window.left ||
+            bounds.bottom != window.bottom - window.top) {
+            SetLastError(50);
+            return 0;
+        }
+        DeleteObject(region);
+    }
+    if (redraw) InvalidateRect(hwnd, NULL, TRUE);
+    return 1;
+}
+
+USER32_API BOOL SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags)
+{
+    (void)key;
+    if (!IsWindow(hwnd)) { SetLastError(1400); return FALSE; }
+    if (!(GetWindowLongW(hwnd, GWL_EXSTYLE) & 0x80000) || !flags || (flags & ~3u)) {
+        SetLastError(87);
+        return FALSE;
+    }
+    if (flags != 2 || alpha != 255) {
+        SetLastError(50);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+USER32_API BOOL UpdateLayeredWindow(HWND hwnd, HDC target, const POINT *position,
+    const SIZE *size, HDC source, const POINT *origin, COLORREF key,
+    const DWORD *blend, DWORD flags)
+{
+    (void)target;
+    (void)key;
+    if (!IsWindow(hwnd)) { SetLastError(1400); return FALSE; }
+    if (!(GetWindowLongW(hwnd, GWL_EXSTYLE) & 0x80000)) {
+        SetLastError(87);
+        return FALSE;
+    }
+    if (source && flags != 4 && !(flags == 2 && blend && *blend == 0x00ff0000u)) {
+        SetLastError(50);
+        return FALSE;
+    }
+    if ((position || size) && !SetWindowPos(hwnd, NULL, position ? position->x : 0,
+            position ? position->y : 0, size ? size->cx : 0, size ? size->cy : 0,
+            SWP_NOACTIVATE | SWP_NOZORDER | (position ? 0 : SWP_NOMOVE) |
+            (size ? 0 : SWP_NOSIZE)))
+        return FALSE;
+    if (!source) return TRUE;
+    RECT client;
+    if (!GetClientRect(hwnd, &client)) return FALSE;
+    HDC dc = GetDC(hwnd);
+    if (!dc) return FALSE;
+    BOOL result = BitBlt(dc, 0, 0, client.right, client.bottom, source,
+                         origin ? origin->x : 0, origin ? origin->y : 0, SRCCOPY);
+    ReleaseDC(hwnd, dc);
+    return result;
+}
+
+USER32_API BOOL DrawFrameControl(HDC dc, RECT *rect, UINT type, UINT state)
+{
+    if (!dc || !rect || rect->left >= rect->right || rect->top >= rect->bottom)
+        return FALSE;
+    const UINT part = state & 0x1fu;
+    if (!((type == 4 && (part == 0 || part == 4 || part == 0x10)) ||
+          (type == 3 && part <= 3) || (type == 1 && part <= 4))) {
+        SetLastError(50);
+        return FALSE;
+    }
+    HBRUSH face = CreateSolidBrush(state & 0x200 ? 0x00c0c0c0 : 0x00e0e0e0);
+    HBRUSH edge = CreateSolidBrush(0x00808080);
+    HPEN pen = CreatePen(PS_SOLID, 1, state & 0x100 ? 0x00808080 : 0);
+    if (!face || !edge || !pen) {
+        if (face) DeleteObject(face);
+        if (edge) DeleteObject(edge);
+        if (pen) DeleteObject(pen);
+        return FALSE;
+    }
+    BOOL painted = FillRect(dc, rect, face);
+    HGDIOBJ previous = SelectObject(dc, pen);
+    int middle_x = rect->left + (rect->right - rect->left) / 2;
+    int middle_y = rect->top + (rect->bottom - rect->top) / 2;
+    if (type == 4 && part == 4) {
+        HGDIOBJ previous_brush = SelectObject(dc, face);
+        painted = Ellipse(dc, rect->left, rect->top, rect->right, rect->bottom);
+        if (state & 0x400) {
+            HGDIOBJ radio_face = SelectObject(dc, GetStockObject(BLACK_BRUSH));
+            Ellipse(dc, middle_x - 2, middle_y - 2, middle_x + 3, middle_y + 3);
+            if (radio_face) SelectObject(dc, radio_face);
+        }
+        if (previous_brush) SelectObject(dc, previous_brush);
+    } else {
+        painted = FrameRect(dc, rect, edge) != 0 && painted;
+        if (type == 4 && part == 0 && (state & 0x400)) {
+            MoveToEx(dc, middle_x - 4, middle_y, NULL);
+            LineTo(dc, middle_x - 1, middle_y + 3);
+            LineTo(dc, middle_x + 4, middle_y - 3);
+        } else if (type == 3) {
+            static const int triangle[4][6] = {
+                {-3, 2, 0, -2, 3, 2}, {-3, -2, 0, 2, 3, -2},
+                {2, -3, -2, 0, 2, 3}, {-2, -3, 2, 0, -2, 3}
+            };
+            MoveToEx(dc, middle_x + triangle[part][0], middle_y + triangle[part][1], NULL);
+            LineTo(dc, middle_x + triangle[part][2], middle_y + triangle[part][3]);
+            LineTo(dc, middle_x + triangle[part][4], middle_y + triangle[part][5]);
+        } else if (type == 1 && part == 0) {
+            MoveToEx(dc, middle_x - 3, middle_y - 3, NULL);
+            LineTo(dc, middle_x + 4, middle_y + 4);
+            MoveToEx(dc, middle_x + 3, middle_y - 3, NULL);
+            LineTo(dc, middle_x - 4, middle_y + 4);
+        } else if (type == 1 && part == 1) {
+            MoveToEx(dc, middle_x - 4, middle_y + 3, NULL);
+            LineTo(dc, middle_x + 5, middle_y + 3);
+        } else if (type == 1 && (part == 2 || part == 3)) {
+            HGDIOBJ previous_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, middle_x - 4, middle_y - 3, middle_x + 5, middle_y + 4);
+            if (previous_brush) SelectObject(dc, previous_brush);
+        } else if (type == 1 && part == 4) {
+            MoveToEx(dc, middle_x - 2, middle_y - 2, NULL);
+            LineTo(dc, middle_x, middle_y - 4);
+            LineTo(dc, middle_x + 3, middle_y - 2);
+            LineTo(dc, middle_x, middle_y);
+            SetPixel(dc, middle_x, middle_y + 3, 0);
+        }
+    }
+    if (previous) SelectObject(dc, previous);
+    DeleteObject(pen);
+    DeleteObject(face);
+    DeleteObject(edge);
+    if (painted && (state & 0x2000)) {
+        ++rect->left; ++rect->top; --rect->right; --rect->bottom;
+    }
+    return painted;
+}

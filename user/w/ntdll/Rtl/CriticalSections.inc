@@ -29,6 +29,12 @@ NTSTATUS RtlInitializeCriticalSectionAndSpinCount(void *cs, ULONG count)
     return st;
 }
 
+ULONG RtlSetCriticalSectionSpinCount(void *cs, ULONG count)
+{
+    RTL_CRITICAL_SECTION_NT *section = cs;
+    return (ULONG)__atomic_exchange_n(&section->SpinCount, count, __ATOMIC_RELAXED);
+}
+
 NTSTATUS RtlEnterCriticalSection(void *cs)
 {
     RTL_CRITICAL_SECTION_NT *c = (RTL_CRITICAL_SECTION_NT *)cs;
@@ -38,9 +44,21 @@ NTSTATUS RtlEnterCriticalSection(void *cs)
         return STATUS_SUCCESS;
     }
     for (;;) {
-        if (__sync_bool_compare_and_swap(&c->LockCount, -1, 0)) {
+        /* A few native DLLs in this environment reach a statically
+         * zero-filled critical section before their CRT initializer has
+         * called InitializeCriticalSection. Claim the zero state once, then
+         * publish it as an ordinary unlocked section. -3 is our private
+         * initialization sentinel; -2 below marks a thread acquiring it. */
+        if (__atomic_load_n(&c->LockCount, __ATOMIC_ACQUIRE) == 0 &&
+            !c->DebugInfo && !c->RecursionCount && !c->OwningThread &&
+            !c->LockSemaphore && !c->SpinCount &&
+            __sync_bool_compare_and_swap(&c->LockCount, 0, -3)) {
+            __atomic_store_n(&c->LockCount, -1, __ATOMIC_RELEASE);
+        }
+        if (__sync_bool_compare_and_swap(&c->LockCount, -1, -2)) {
             __atomic_store_n(&c->OwningThread, (HANDLE)tid, __ATOMIC_RELAXED);
             c->RecursionCount = 1;
+            __atomic_store_n(&c->LockCount, 0, __ATOMIC_RELEASE);
             return STATUS_SUCCESS;
         }
         __asm__ volatile("pause");
@@ -69,10 +87,16 @@ BOOL RtlTryEnterCriticalSection(void *cs)
         c->RecursionCount++;
         return TRUE;
     }
-    if (!__sync_bool_compare_and_swap(&c->LockCount, -1, 0))
+    if (__atomic_load_n(&c->LockCount, __ATOMIC_ACQUIRE) == 0 &&
+        !c->DebugInfo && !c->RecursionCount && !c->OwningThread &&
+        !c->LockSemaphore && !c->SpinCount &&
+        __sync_bool_compare_and_swap(&c->LockCount, 0, -3))
+        __atomic_store_n(&c->LockCount, -1, __ATOMIC_RELEASE);
+    if (!__sync_bool_compare_and_swap(&c->LockCount, -1, -2))
         return FALSE;
     __atomic_store_n(&c->OwningThread, (HANDLE)tid, __ATOMIC_RELAXED);
     c->RecursionCount = 1;
+    __atomic_store_n(&c->LockCount, 0, __ATOMIC_RELEASE);
     return TRUE;
 }
 

@@ -6,6 +6,30 @@ static UINT32 *g_w32k_composite;
 static UINT32 g_w32k_composite_w, g_w32k_composite_h;
 static INT32 g_w32k_clip_x, g_w32k_clip_y, g_w32k_clip_w, g_w32k_clip_h;
 
+enum { W32K_ARROW_WIDTH = 12, W32K_ARROW_HEIGHT = 19 };
+/* The tip at (0, 0) is the hotspot. A space leaves the desktop visible. */
+static const char g_w32k_arrow[W32K_ARROW_HEIGHT][W32K_ARROW_WIDTH + 1] = {
+    "#",
+    "##",
+    "#.#",
+    "#..#",
+    "#...#",
+    "#....#",
+    "#.....#",
+    "#......#",
+    "#.......#",
+    "#........#",
+    "#.........#",
+    "#......#####",
+    "#...#..#",
+    "#..# #..#",
+    "#.#  #..#",
+    "##    #..#",
+    "#     #..#",
+    "       ##",
+    "       ",
+};
+
 static BOOLEAN W32kEnsureComposite(void)
 {
     UINT32 width = GfxFramebuffer.Width, height = GfxFramebuffer.Height;
@@ -117,4 +141,33 @@ static void W32kPresentDamage(INT32 x, INT32 y, INT32 width, INT32 height)
         W32kCopyPixels(GfxFramebuffer.Base + (UINT64)row * (GfxFramebuffer.Pitch / 4) + x,
                g_w32k_composite + (UINT64)row * g_w32k_composite_w + x,
                (SIZE_T)width);
+
+    if (!g_w32k_pointer_valid || HalConsoleFramebufferInUse())
+        return;
+    UINT32 black = GfxColor(0, 0, 0), white = GfxColor(255, 255, 255);
+    for (INT32 row = 0; row < W32K_ARROW_HEIGHT; ++row) {
+        INT32 py = g_w32k_pointer_y + row;
+        if (py < y || py >= y + height) continue;
+        for (INT32 col = 0; g_w32k_arrow[row][col]; ++col) {
+            INT32 px = g_w32k_pointer_x + col;
+            char pixel = g_w32k_arrow[row][col];
+            if (pixel != ' ' && px >= x && px < x + width)
+                GfxFramebuffer.Base[(UINT64)py * (GfxFramebuffer.Pitch / 4) + px] =
+                    pixel == '#' ? black : white;
+        }
+    }
+}
+
+static void W32kPresentPointerArea(INT32 x, INT32 y)
+{
+    if (!g_w32k_composite || !GfxAvailable() || HalConsoleFramebufferInUse() ||
+        g_w32k_composite_w != GfxFramebuffer.Width ||
+        g_w32k_composite_h != GfxFramebuffer.Height)
+        return;
+    INT32 left = x < 0 ? 0 : x, top = y < 0 ? 0 : y;
+    INT32 right = x + W32K_ARROW_WIDTH, bottom = y + W32K_ARROW_HEIGHT;
+    if (right > (INT32)g_w32k_composite_w) right = (INT32)g_w32k_composite_w;
+    if (bottom > (INT32)g_w32k_composite_h) bottom = (INT32)g_w32k_composite_h;
+    if (right > left && bottom > top)
+        W32kPresentDamage(left, top, right - left, bottom - top);
 }

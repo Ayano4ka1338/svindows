@@ -65,6 +65,7 @@ void MmProtectRange(UINT64 base, UINT64 size, BOOLEAN writable)
 { (void)base; (void)size; (void)writable; }
 BOOLEAN GfxAvailable(void) { return graphics; }
 void HalConsoleSetGraphicsMode(BOOLEAN enabled) { (void)enabled; }
+BOOLEAN HalConsoleFramebufferInUse(void) { return FALSE; }
 UINT32 GfxColor(UINT8 r, UINT8 g, UINT8 b) { return ((UINT32)r << 16) | ((UINT32)g << 8) | b; }
 void GfxFillRect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 color)
 { (void)x; (void)y; (void)w; (void)h; (void)color; }
@@ -667,6 +668,18 @@ static void check_retained_window_painting(void)
     W32kRaise((UINT16)sibling);INT32 hit_x,hit_y,hit_w,hit_h;W32kClientOrigin(slot,&hit_x,&hit_y,&hit_w,&hit_h);
     assert(W32kChildAt(slot,hit_x+1,hit_y+4,0)==(UINT16)child);
     g_w32k[(UINT16)sibling].Style|=0x100;assert(W32kChildAt(slot,hit_x+1,hit_y+4,0)==(UINT16)sibling);
+    UINT64 hit_args[] = {hwnd, 1, 4, 0};
+    assert(SvNtUserChildWindowFromPointEx(hit_args) == sibling);
+    g_w32k[(UINT16)sibling].Visible = FALSE;
+    hit_args[3] = 1;
+    assert(SvNtUserChildWindowFromPointEx(hit_args) == child);
+    g_w32k[(UINT16)sibling].Visible = TRUE;
+    g_w32k[(UINT16)sibling].Style |= 0x08000000u;
+    hit_args[3] = 2;
+    assert(SvNtUserChildWindowFromPointEx(hit_args) == child);
+    g_w32k[(UINT16)sibling].ExStyle |= 0x20u;
+    hit_args[3] = 4;
+    assert(SvNtUserChildWindowFromPointEx(hit_args) == child);
     sibling_args[0]=sibling;assert(NtUserDestroyWindow(sibling_args));
 
     args[0] = child; args[1] = (UINT64)ps;
@@ -784,6 +797,23 @@ int main(void)
     assert(dc);
     args[0] = dc; args[1] = bitmap;
     NtGdiSelectBitmap(args);
+    UINT64 source_bitmap = NtGdiCreateBitmap((UINT64[]){2, 1, 1, 32, 0});
+    UINT64 source_dc = NtGdiCreateCompatibleDC((UINT64[]){0});
+    assert(source_bitmap && source_dc);
+    NtGdiSelectBitmap((UINT64[]){source_dc, source_bitmap});
+    const UINT32 key = 0x00ff00ff, ink = 0x00010203, background = 0x00112233;
+    assert(NtGdiSetPixel((UINT64[]){source_dc, 0, 0, key}) == key);
+    assert(NtGdiSetPixel((UINT64[]){source_dc, 1, 0, ink}) == ink);
+    assert(NtGdiSetPixel((UINT64[]){dc, 0, 0, background}) == background);
+    UINT64 transparent[] = {dc, 0, 0, 2, 2, source_dc, 0, 0, 2, 1, key};
+    assert(SvNtGdiTransparentBlt(transparent));
+    assert(SvNtGdiGetPixel((UINT64[]){dc, 0, 0}) == background);
+    assert(SvNtGdiGetPixel((UINT64[]){dc, 1, 0}) == ink);
+    assert(SvNtGdiGetPixel((UINT64[]){dc, 1, 1}) == ink);
+    transparent[5] = dc;
+    assert(!SvNtGdiTransparentBlt(transparent));
+    assert(NtGdiDeleteObjectApp((UINT64[]){source_dc}));
+    assert(NtGdiDeleteObjectApp((UINT64[]){source_bitmap}));
     args[0] = bitmap;
     assert(!NtGdiDeleteObjectApp(args));
     args[0] = dc;

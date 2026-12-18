@@ -40,6 +40,91 @@ extern long SvNtReadProcessMemory(HANDLE process, const void *source,
 extern DWORD SvNtQueryGuiResources(DWORD process_id, DWORD kind);
 extern long NtQuerySystemInformation(DWORD info_class, void *buffer,
                                      DWORD length, DWORD *return_length);
+extern long NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token);
+extern DWORD RtlNtStatusToDosError(long status);
+extern DWORD GetModuleFileNameW(HANDLE module, unsigned short *buffer,
+                                DWORD capacity);
+
+__declspec(dllexport) BOOL WriteProcessMemory(HANDLE process, void *address,
+    const void *source, SIZE_T size, SIZE_T *written)
+{
+    if ((process && process != (HANDLE)-1) || (!address && size) ||
+        (!source && size)) {
+        if (written) *written = 0;
+        SetLastError(process && process != (HANDLE)-1 ? 50 : 87);
+        return 0;
+    }
+    unsigned char *dst = (unsigned char *)address;
+    const unsigned char *src = (const unsigned char *)source;
+    for (SIZE_T i = 0; i < size; ++i)
+        dst[i] = src[i];
+    if (written) *written = size;
+    SetLastError(0);
+    return 1;
+}
+
+/* A few inbox API-set tables assign the token open entry points to the
+ * ProcessThreads contract on Windows 7. The call itself is implemented by
+ * the native process-token service. */
+__declspec(dllexport) BOOL OpenProcessToken(HANDLE process,
+                                           DWORD desired_access,
+                                           HANDLE *token_handle)
+{
+    if (!token_handle) {
+        SetLastError(87);
+        return 0;
+    }
+    long status = NtOpenProcessToken(process, desired_access, token_handle);
+    if (status < 0) {
+        SetLastError(RtlNtStatusToDosError(status));
+        return 0;
+    }
+    SetLastError(0);
+    return 1;
+}
+
+__declspec(dllexport) DWORD K32GetModuleBaseNameW(HANDLE process,
+    HANDLE module, unsigned short *name, DWORD capacity)
+{
+    if (!name || !capacity || (process && process != (HANDLE)-1)) {
+        SetLastError(87);
+        return 0;
+    }
+    unsigned short path[260];
+    DWORD length = GetModuleFileNameW(module, path,
+                                     sizeof(path) / sizeof(path[0]));
+    if (!length || length >= sizeof(path) / sizeof(path[0]))
+        return 0;
+    DWORD start = length;
+    while (start && path[start - 1] != '\\' && path[start - 1] != '/')
+        --start;
+    DWORD base_length = length - start;
+    DWORD copy = base_length < capacity - 1 ? base_length : capacity - 1;
+    for (DWORD i = 0; i < copy; ++i)
+        name[i] = path[start + i];
+    name[copy] = 0;
+    SetLastError(0);
+    return copy;
+}
+
+__declspec(dllexport) BOOL SetProcessWorkingSetSize(HANDLE process,
+                                                   SIZE_T minimum, SIZE_T maximum)
+{
+    unsigned char basic[48];
+    if (NtQueryInformationProcess(process, 0, basic, sizeof(basic), 0) < 0) {
+        SetLastError(6);
+        return 0;
+    }
+    if ((minimum == (SIZE_T)-1) != (maximum == (SIZE_T)-1) ||
+        minimum > maximum) {
+        SetLastError(87);
+        return 0;
+    }
+    /* This kernel allocates resident pages directly and has no per-process
+       resident-set trimming or limit enforcement. */
+    SetLastError(50);
+    return 0;
+}
 
 __declspec(dllexport) BOOL GetExitCodeThread(HANDLE thread, DWORD *exit_code)
 {

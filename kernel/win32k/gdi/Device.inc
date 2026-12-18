@@ -105,7 +105,29 @@ static BOOLEAN clip_rect_empty(W32K_CLIP_RECT rect)
 UINT64 SvNtGdiClipRect(UINT64 *a)
 {
     W32K_DC *dc = dc_from_handle(a[0]);
-    if (!dc || a[1] > 1) return 0;
+    if (!dc || a[1] > 2) return 0;
+    if (a[1] == 2) { /* Query the effective clip in logical coordinates. */
+        if (!MmProbeForWrite(a[2], sizeof(W32K_CLIP_RECT))) return 0;
+        W32K_CLIP_RECT clip = {dc->ClipX - dc->OrgX, dc->ClipY - dc->OrgY,
+            dc->ClipX - dc->OrgX + dc->ClipW,
+            dc->ClipY - dc->OrgY + dc->ClipH};
+        if (dc->HasAppClip) {
+            if (clip.Left < dc->AppClip.Left) clip.Left = dc->AppClip.Left;
+            if (clip.Top < dc->AppClip.Top) clip.Top = dc->AppClip.Top;
+            if (clip.Right > dc->AppClip.Right) clip.Right = dc->AppClip.Right;
+            if (clip.Bottom > dc->AppClip.Bottom) clip.Bottom = dc->AppClip.Bottom;
+        }
+        if (clip_rect_empty(clip)) {
+            *(W32K_CLIP_RECT *)a[2] = (W32K_CLIP_RECT){0};
+            return 1; /* NULLREGION */
+        }
+        clip.Left -= dc->ViewX;
+        clip.Top -= dc->ViewY;
+        clip.Right -= dc->ViewX;
+        clip.Bottom -= dc->ViewY;
+        *(W32K_CLIP_RECT *)a[2] = clip;
+        return 2; /* SIMPLEREGION */
+    }
     if (a[1] == 0 && !a[2]) {
         dc->HasAppClip = FALSE;
         return 2; /* SIMPLEREGION */

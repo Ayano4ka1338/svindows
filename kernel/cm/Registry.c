@@ -97,10 +97,13 @@ static CM_KEY *cm_find_subkey(CM_KEY *parent, const char *name)
 /* Walk a (possibly multi-component, '\'-separated) path from `start`, creating
  * missing keys when `create` is set. Empty components are skipped, so a leading
  * '\' and the absolute "\Registry\..." form both work. */
-static CM_KEY *cm_walk(CM_KEY *start, const char *path, BOOLEAN create)
+static CM_KEY *cm_walk(CM_KEY *start, const char *path, BOOLEAN create,
+                       BOOLEAN *was_created)
 {
     CM_KEY *cur = start;
     const char *p = path;
+    if (was_created)
+        *was_created = FALSE;
 
     while (*p) {
         while (*p == '\\' || *p == '/')
@@ -123,6 +126,8 @@ static CM_KEY *cm_walk(CM_KEY *start, const char *path, BOOLEAN create)
             child = cm_alloc_key(comp, cur);
             if (!child)
                 return NULL;
+            if (was_created)
+                *was_created = TRUE;
         }
         cur = child;
     }
@@ -232,7 +237,7 @@ static CM_KEY *cm_key_from_handle(UINT64 handle)
 /* Resolve OBJECT_ATTRIBUTES (RootDirectory + captured name) to a target key.
  * Returns STATUS on failure; on success writes *out. */
 static NTSTATUS cm_resolve_oa(POBJECT_ATTRIBUTES oa, BOOLEAN create,
-                              CM_KEY **out)
+                              CM_KEY **out, BOOLEAN *was_created)
 {
     if (!MmProbeForRead((UINT64)oa, sizeof(OBJECT_ATTRIBUTES)))
         return STATUS_ACCESS_VIOLATION;
@@ -247,7 +252,7 @@ static NTSTATUS cm_resolve_oa(POBJECT_ATTRIBUTES oa, BOOLEAN create,
     if (!MmCaptureUnicodeName((UINT64)oa->ObjectName, name, sizeof(name)))
         return STATUS_ACCESS_VIOLATION;
 
-    CM_KEY *k = cm_walk(parent, name, create);
+    CM_KEY *k = cm_walk(parent, name, create, was_created);
     if (!k) {
         KeLog("[cm]   key %s%s not found\n",
               create ? "" : "(open) ", name);
@@ -267,15 +272,16 @@ UINT64 NtCreateKey(UINT64 *a)
         return (UINT64)STATUS_ACCESS_VIOLATION;
 
     CM_KEY *k;
-    NTSTATUS st = cm_resolve_oa((POBJECT_ATTRIBUTES)a[2], TRUE, &k);
+    BOOLEAN was_created = FALSE;
+    NTSTATUS st = cm_resolve_oa((POBJECT_ATTRIBUTES)a[2], TRUE, &k,
+                                &was_created);
     if (!NT_SUCCESS(st))
         return (UINT64)st;
 
     UINT64 h = cm_make_handle(k);
     *out_handle = (HANDLE)(ULONG_PTR)h;
     if (disp && MmProbeForWrite((UINT64)disp, sizeof(UINT32)))
-        *disp = 1; /* REG_CREATED_NEW_KEY (we don't distinguish) */
-    KeLog("[cm]   NtCreateKey -> handle %p\n", (void *)h);
+        *disp = was_created ? 1 : 2; /* REG_CREATED_NEW_KEY / OPENED_EXISTING */
     return (UINT64)STATUS_SUCCESS;
 }
 
@@ -287,13 +293,12 @@ UINT64 NtOpenKey(UINT64 *a)
         return (UINT64)STATUS_ACCESS_VIOLATION;
 
     CM_KEY *k;
-    NTSTATUS st = cm_resolve_oa((POBJECT_ATTRIBUTES)a[2], FALSE, &k);
+    NTSTATUS st = cm_resolve_oa((POBJECT_ATTRIBUTES)a[2], FALSE, &k, NULL);
     if (!NT_SUCCESS(st))
         return (UINT64)st;
 
     UINT64 h = cm_make_handle(k);
     *out_handle = (HANDLE)(ULONG_PTR)h;
-    KeLog("[cm]   NtOpenKey -> handle %p\n", (void *)h);
     return (UINT64)STATUS_SUCCESS;
 }
 
@@ -544,14 +549,51 @@ void CmInitialize(void)
     g_cm_root = cm_alloc_key("", NULL);
 
     /* Build \Registry\Machine\Software\SVINDOWS with a couple of preset values. */
-    CM_KEY *svindows = cm_walk(g_cm_root, "\\Registry\\Machine\\Software\\SVINDOWS", TRUE);
+    CM_KEY *svindows = cm_walk(g_cm_root, "\\Registry\\Machine\\Software\\SVINDOWS", TRUE, NULL);
     if (svindows) {
         cm_set_value(svindows, "Version", REG_SZ, "0.6.0", 6);
         UINT32 build = 600;
         cm_set_value(svindows, "BuildNumber", REG_DWORD, &build, sizeof(build));
     }
-    /* An empty \Registry\User for HKEY_CURRENT_USER to hang off of. */
-    cm_walk(g_cm_root, "\\Registry\\User", TRUE);
+    /* Seed the standard per-user Software branch. Win32 applications expect
+     * HKCU\\Software to exist even when their own settings do not. */
+    cm_walk(g_cm_root, "\\Registry\\User\\Software", TRUE, NULL);
+
+    static const char *const ribbon_classes[] = {
+        "{926749FA-2615-4987-8845-C33E65F2B957}",
+        "{0F7434B6-59B6-4250-999E-D168D6AE4293}",
+        "{32665929-D77E-4AB5-8C08-FBF409B8A233}",
+    };
+    static const UINT16 ribbon_server[] = u"C:\\Windows\\System32\\UIRibbon.dll";
+    /* The Windows Ribbon framework queries Microsoft Active Accessibility
+     * while constructing its host controls. Keep the system-provided class
+     * registered so CoCreateInstance can reach the staged oleacc.dll. */
+    static const char *const accessibility_classes[] = {
+        "{B5F8350B-0548-48B1-A6EE-88BD00B4A5E7}",
+    };
+    static const UINT16 accessibility_server[] = u"C:\\Windows\\System32\\oleacc.dll";
+    CM_KEY *classes = cm_walk(g_cm_root,
+        "\\Registry\\Machine\\Software\\Classes\\CLSID", TRUE, NULL);
+    if (classes) {
+        for (SIZE_T i = 0; i < sizeof(ribbon_classes) / sizeof(ribbon_classes[0]); ++i) {
+            CM_KEY *clsid = cm_walk(classes, ribbon_classes[i], TRUE, NULL);
+            if (!clsid)
+                continue;
+            CM_KEY *inproc = cm_walk(clsid, "InprocServer32", TRUE, NULL);
+            if (inproc)
+                cm_set_value(inproc, "", REG_SZ, ribbon_server, sizeof(ribbon_server));
+        }
+        for (SIZE_T i = 0; i < sizeof(accessibility_classes) /
+                                sizeof(accessibility_classes[0]); ++i) {
+            CM_KEY *clsid = cm_walk(classes, accessibility_classes[i], TRUE, NULL);
+            if (!clsid)
+                continue;
+            CM_KEY *inproc = cm_walk(clsid, "InprocServer32", TRUE, NULL);
+            if (inproc)
+                cm_set_value(inproc, "", REG_SZ, accessibility_server,
+                             sizeof(accessibility_server));
+        }
+    }
 
     KeLog("[cm]   registry ready: Key type + \\Registry hive\n");
 }

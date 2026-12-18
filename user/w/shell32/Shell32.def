@@ -4,8 +4,17 @@ EXPORTS
     PathYetAnotherMakeUniqueName @75
     SHRestricted @100
     SHTestTokenMembership @245
-    SHGetSpecialFolderPathW
-    SHGetFolderPathW
-    ShellAboutW
+    SHGetSpecialFolderPathW @225
+    SHGetFolderPathW @195
+    SHGetFolderPathEx @194
+    ShellAboutW @282
     SHCreateDirectory @165
-    ShellExecuteExW
+    ShellExecuteExW @289
+    SHChangeNotify @127
+    DragQueryFileW @31
+    DragFinish @27
+    SHAddToRecentDocs @112
+    SHBindToParent @120
+    SHCreateShellItem @154
+    SHParseDisplayName @246
+    ILFree @155

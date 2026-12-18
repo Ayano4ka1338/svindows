@@ -153,6 +153,36 @@ __declspec(dllexport) int fgetc(FILE *f)
     return fread(&c, 1, 1, f) == 1 ? c : EOF;
 }
 __declspec(dllexport) int getc(FILE *f) { return fgetc(f); }
+__declspec(dllexport) char *fgets(char *out, int count, FILE *f)
+{
+    if (!out || count <= 0 || !qg_is_file(f) || !f->can_read)
+        return 0;
+    int length = 0;
+    while (length < count - 1) {
+        int c = fgetc(f);
+        if (c == EOF)
+            break;
+        out[length++] = (char)c;
+        if (c == '\n')
+            break;
+    }
+    if ((!length && count > 1) || f->error)
+        return 0;
+    out[length] = 0;
+    return out;
+}
+__declspec(dllexport) WCHAR *fgetws(WCHAR *out, int count, FILE *f)
+{
+    if(!out||count<=0||!qg_is_file(f)||!f->can_read)return 0;
+    int i=0;while(i<count-1){int c=fgetc(f);if(c==EOF)break;out[i++]=(WCHAR)(unsigned char)c;if(c=='\n')break;}
+    if(!i)return 0;out[i]=0;return out;
+}
+__declspec(dllexport) int fputws(const WCHAR *text, FILE *f)
+{
+    if(!text||!qg_is_file(f)||!f->can_write)return -1;
+    int n=0;for(;text[n];n++)if(fputc((unsigned char)text[n],f)==EOF)return -1;
+    return n;
+}
 
 __declspec(dllexport) int ungetc(int c, FILE *f)
 {
@@ -163,6 +193,8 @@ __declspec(dllexport) int ungetc(int c, FILE *f)
 
 __declspec(dllexport) int feof(FILE *f) { return qg_is_file(f) ? f->eof : 0; }
 __declspec(dllexport) int ferror(FILE *f) { return qg_is_file(f) ? f->error : 0; }
+__declspec(dllexport) void clearerr(FILE *f)
+{ if(qg_is_file(f)){f->eof=0;f->error=0;} }
 int qg_fflush(FILE *f) { return qg_is_file(f) ? 0 : EOF; }
 
 __declspec(dllexport) char *strncpy(char *dst, const char *src, QG_SIZE n)
@@ -246,6 +278,10 @@ __declspec(dllexport) double cos(double x)
            x2 * (-1.0/720.0 + x2 * (1.0/40320.0 + x2 * (-1.0/3628800.0)))));
 }
 __declspec(dllexport) double tan(double x) { return sin(x) / cos(x); }
+__declspec(dllexport) float sinf(float x) { return (float)sin((double)x); }
+__declspec(dllexport) float cosf(float x) { return (float)cos((double)x); }
+__declspec(dllexport) float tanf(float x) { return (float)tan((double)x); }
+__declspec(dllexport) float atan2f(float y,float x) { return (float)atan2((double)y,(double)x); }
 
 static FILE *qg_fds[32];
 __declspec(dllexport) int open(const char *path, int flags, ...)

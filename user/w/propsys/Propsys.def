@@ -1,0 +1,14 @@
+LIBRARY PROPSYS
+EXPORTS
+    PropVariantToInt32
+    PropVariantGetElementCount
+    PropVariantGetUInt32Elem
+    InitPropVariantFromPropVariantVectorElem
+    InitPropVariantFromStringVector
+    PropVariantToStringWithDefault
+    PropVariantToString
+    PropVariantToUInt32
+    PropVariantToBoolean
+    PropVariantToInt32WithDefault
+    InitPropVariantFromUInt32Vector
+    PropVariantToUInt32WithDefault

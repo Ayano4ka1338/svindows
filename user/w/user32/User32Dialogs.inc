@@ -74,3 +74,11 @@ USER32_API HWND CreateDialogParamW(HINSTANCE instance,const WCHAR *resource,
     if(proc)proc(hwnd,0x110,0,param);
     return hwnd;
 }
+
+USER32_API HWND CreateDialogIndirectParamW(HINSTANCE instance,const void *template,
+        HWND parent,WNDPROC proc,LPARAM param)
+{
+    (void)instance;(void)template;(void)parent;(void)proc;(void)param;
+    SetLastError(50);
+    return 0;
+}

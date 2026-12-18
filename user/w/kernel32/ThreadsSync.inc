@@ -585,6 +585,19 @@ __declspec(dllexport) BOOL InitializeCriticalSectionAndSpinCount(void *cs,
     return NT_SUCCESS(RtlInitializeCriticalSectionAndSpinCount(cs, count));
 }
 
+extern DWORD RtlSetCriticalSectionSpinCount(void *, DWORD);
+extern NTSTATUS NtYieldExecution(void);
+
+__declspec(dllexport) DWORD SetCriticalSectionSpinCount(void *cs, DWORD count)
+{
+    return RtlSetCriticalSectionSpinCount(cs, count);
+}
+
+__declspec(dllexport) BOOL SwitchToThread(void)
+{
+    return NtYieldExecution() == 0;
+}
+
 __declspec(dllexport) BOOL InitializeCriticalSectionEx(void *cs, DWORD count,
                                                         DWORD flags)
 {

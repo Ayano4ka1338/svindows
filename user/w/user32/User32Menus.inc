@@ -211,6 +211,14 @@ USER32_API BOOL GetMenuItemInfoW(HMENU menu, UINT id, BOOL position, void *value
     }
     return TRUE;
 }
+USER32_API BOOL SetMenuItemBitmaps(HMENU menu,UINT item,UINT flags,HBITMAP unchecked,HBITMAP checked)
+{
+    (void)menu;(void)item;(void)flags;(void)unchecked;(void)checked;return TRUE;
+}
+USER32_API DWORD GetMenuCheckMarkDimensions(void)
+{
+    return 13u|(13u<<16);
+}
 
 USER32_API int GetMenuStringW(HMENU menu, UINT id, WCHAR *text, int capacity,
                               UINT flags)
@@ -261,6 +269,7 @@ USER32_API BOOL DeleteMenu(HMENU menu,UINT id,UINT flags)
 USER32_API HMENU GetSubMenu(HMENU menu,int position)
 { SV_USER_MENU *m=sv_menu(menu);return m&&position>=0&&(UINT)position<m->Count?m->Items[position].Sub:0; }
 USER32_API int GetMenuItemCount(HMENU menu){SV_USER_MENU *m=sv_menu(menu);return m?(int)m->Count:-1;}
+USER32_API BOOL IsMenu(HMENU menu){return sv_menu(menu)!=0;}
 USER32_API UINT GetMenuItemID(HMENU menu,int position)
 { SV_USER_MENU *m=sv_menu(menu);return m&&position>=0&&(UINT)position<m->Count&&!m->Items[position].Sub?m->Items[position].Id:(UINT)-1; }
 USER32_API DWORD GetMenuState(HMENU menu,UINT id,UINT flags)
@@ -554,6 +563,10 @@ static void sv_user_forget_window(HWND hwnd)
     for(UINT i=0;i<SV_USER_WINDOWS;i++)if(g_sv_windows[i].Used&&g_sv_windows[i].Window==hwnd){
         HMENU owned=(g_sv_windows[i].Style&WS_CHILD)?0:g_sv_windows[i].Menu;
         HMENU system = g_sv_windows[i].SystemMenu;
+        for (UINT j = 0; j < SV_USER_PROPS; ++j) {
+            const WCHAR *name = g_sv_windows[i].Props[j].Name;
+            if (!IS_INTRESOURCE(name)) HeapFree(GetProcessHeap(), 0, (void *)name);
+        }
         g_sv_windows[i]=(SV_USER_WINDOW_STATE){0};
         if(sv_menu(owned))DestroyMenu(owned);
         if(sv_menu(system))DestroyMenu(system);

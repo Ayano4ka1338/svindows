@@ -89,6 +89,7 @@ __declspec(dllexport) char  *_acmdln = g_acmdline;
 __declspec(dllexport) WCHAR *_wcmdln = g_wcmdline;
 
 static int g_errno;
+__declspec(dllexport) unsigned long __doserrno;
 
 __declspec(dllexport) int *_errno(void)
 {

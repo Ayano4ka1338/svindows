@@ -24,6 +24,11 @@ void HalConsoleAcquireFramebuffer(void)
     KiIrqRestore(flags);
 }
 
+BOOLEAN HalConsoleFramebufferInUse(void)
+{
+    return g_framebuffer_users != 0;
+}
+
 BOOLEAN HalConsoleReleaseFramebuffer(void)
 {
     UINT64 flags = KiIrqSave();

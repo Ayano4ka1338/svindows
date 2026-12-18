@@ -50,9 +50,12 @@
 #define W32K_WM_KEYUP       0x0101
 #define W32K_WM_CHAR        0x0102
 #define W32K_WM_SIZE        0x0005
+#define W32K_WM_ACTIVATE    0x0006
 #define W32K_WM_SETFOCUS    0x0007
 #define W32K_WM_KILLFOCUS   0x0008
 #define W32K_WM_CLOSE       0x0010
+#define W32K_WM_SHOWWINDOW  0x0018
+#define W32K_WM_ACTIVATEAPP 0x001C
 #define W32K_WM_SYSCOMMAND  0x0112
 #define W32K_WM_NCACTIVATE  0x0086
 
@@ -110,6 +113,12 @@ BOOLEAN W32kWindowExists(UINT16 slot)
 {
     return slot && slot < W32K_SLOTS && g_w32k[slot].Kind != W32K_KIND_NONE;
 }
+
+static BOOLEAN W32kMessageOnly(UINT16 slot)
+{
+    return W32kWindowExists(slot) && g_w32k[slot].Kind == W32K_KIND_MESSAGE;
+}
+
 
 UINT16 W32kActiveSlot(void)
 {
@@ -265,7 +274,7 @@ static void W32kUnlink(UINT16 slot)
 
 static void W32kRaise(UINT16 slot)
 {
-    if (!W32kWindowExists(slot))
+    if (!W32kWindowExists(slot) || g_w32k[slot].Kind == W32K_KIND_MESSAGE)
         return;
     if (g_w32k[slot].Parent) W32kRaise(W32kRootSlot(slot));
     UINT64 flags = KiIrqSave();
@@ -304,7 +313,7 @@ static void W32kRaise(UINT16 slot)
  * requested ordering instead of implicitly raising a background control. */
 void W32kSetZOrder(UINT16 slot, UINT64 after)
 {
-    if (!W32kWindowExists(slot)) return;
+    if (!W32kWindowExists(slot) || g_w32k[slot].Kind == W32K_KIND_MESSAGE) return;
     if (after == 0 || after == (UINT64)-1 || after == (UINT64)-2) {
         W32kRaise(slot);
         return;
@@ -317,6 +326,7 @@ void W32kSetZOrder(UINT16 slot, UINT64 after)
     } else {
         anchor = (UINT16)after;
         if (!W32kWindowExists(anchor) || anchor == slot ||
+            g_w32k[anchor].Kind == W32K_KIND_MESSAGE ||
             g_w32k[anchor].Parent != g_w32k[slot].Parent) return;
     }
     if (!anchor) return;
@@ -383,9 +393,23 @@ static void W32kSetActive(UINT16 slot)
                         (INT32)g_w32k[slot].W+2*W32K_SHADOW_MARGIN,
                         (INT32)g_w32k[slot].H+2*W32K_SHADOW_MARGIN);
     }
-    if (previous) W32kSendWindowMessage(previous, W32K_WM_NCACTIVATE, 0, 0);
-    if (slot)
+    UINT64 next_hwnd = slot ? KiUserWindowHandle(slot) : 0;
+    UINT64 previous_hwnd = previous ? KiUserWindowHandle(previous) : 0;
+    BOOLEAN app_changed = g_window_process[previous] != g_window_process[slot];
+    if (previous) {
+        if (app_changed)
+            W32kSendWindowMessage(previous, W32K_WM_ACTIVATEAPP, 0, g_window_owner[slot]);
+        W32kSendWindowMessage(previous, W32K_WM_NCACTIVATE, 0, 0);
+        UINT64 state = g_w32k[previous].Minimized ? 0x10000 : 0;
+        W32kSendWindowMessage(previous, W32K_WM_ACTIVATE, state, (INT64)next_hwnd);
+    }
+    if (slot) {
+        if (app_changed)
+            W32kSendWindowMessage(slot, W32K_WM_ACTIVATEAPP, 1, g_window_owner[previous]);
         W32kSendWindowMessage(slot, W32K_WM_NCACTIVATE, 1, 0);
+        UINT64 state = g_w32k[slot].Minimized ? 0x10001 : 1;
+        W32kSendWindowMessage(slot, W32K_WM_ACTIVATE, state, (INT64)previous_hwnd);
+    }
     KiIrqRestore(flags);
 }
 
@@ -788,6 +812,10 @@ void W32kScreenWindowCreated(UINT16 slot, const WCHAR *title, UINT32 style,
             window->Title[i] = title[i];
         window->Title[i] = 0;
     }
+    if (kind == W32K_KIND_MESSAGE) {
+        KiIrqRestore(flags);
+        return;
+    }
     W32kRaise(slot);
     if (kind == W32K_KIND_DESKTOP) {
         window->Visible = TRUE;
@@ -841,18 +869,19 @@ void W32kSetWindowText(UINT64 hwnd, const WCHAR *text)
     W32kScreenSetTitle((UINT16)(hwnd & 0xFFFF), text);
 }
 
-void W32kMoveWindow(UINT64 hwnd, INT32 x, INT32 y, UINT32 width, UINT32 height)
+static BOOLEAN W32kApplyWindowGeometry(UINT64 hwnd, INT32 x, INT32 y,
+                                       UINT32 width, UINT32 height)
 {
     UINT16 slot = (UINT16)(hwnd & 0xFFFF);
     if (!W32kWindowExists(slot))
-        return;
+        return FALSE;
     UINT64 flags = KiIrqSave();
     W32K_WINDOW_STATE *window = &g_w32k[slot];
     if (window->X == x && window->Y == y && window->W == width &&
         window->H == height)
     {
         KiIrqRestore(flags);
-        return;
+        return FALSE;
     }
     INT32 old_x, old_y; W32kScreenPosition(slot, &old_x, &old_y);
     UINT32 old_w = window->W, old_h = window->H;
@@ -864,7 +893,7 @@ void W32kMoveWindow(UINT64 hwnd, INT32 x, INT32 y, UINT32 width, UINT32 height)
     if (window->Kind == W32K_KIND_DESKTOP) {
         W32kScreenCompose();
         KiIrqRestore(flags);
-        return;
+        return FALSE;
     }
     W32kScreenPosition(slot, &x, &y);
     INT32 damage_left = old_x < x ? old_x : x;
@@ -880,8 +909,15 @@ void W32kMoveWindow(UINT64 hwnd, INT32 x, INT32 y, UINT32 width, UINT32 height)
     W32kComposeRect(damage_left - W32K_SHADOW_MARGIN, damage_top - W32K_SHADOW_MARGIN,
                     damage_right - damage_left + 2 * W32K_SHADOW_MARGIN,
                     damage_bottom - damage_top + 2 * W32K_SHADOW_MARGIN);
+    BOOLEAN notify_resize = resized && window->Visible;
     KiIrqRestore(flags);
-    if (resized && window->Visible) {
+    return notify_resize;
+}
+
+void W32kMoveWindow(UINT64 hwnd, INT32 x, INT32 y, UINT32 width, UINT32 height)
+{
+    UINT16 slot = (UINT16)hwnd;
+    if (W32kApplyWindowGeometry(hwnd, x, y, width, height)) {
         W32kInvalidateWindow(slot);
         INT32 cx, cy, cw, ch;
         W32kClientOrigin(slot, &cx, &cy, &cw, &ch);
@@ -907,6 +943,8 @@ static void W32kShowWindowLocked(UINT64 hwnd, UINT32 command)
         return;
     }
     BOOLEAN visible = command != 0;
+    if (g_w32k[slot].Visible != visible)
+        W32kSendWindowMessage(slot, W32K_WM_SHOWWINDOW, visible, 0);
     if (g_w32k[slot].Kind == W32K_KIND_CHILD) {
         g_w32k[slot].Visible = visible;
         if (visible) W32kInvalidateWindow(slot);
@@ -1142,9 +1180,11 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
         g_w32k_pointer_x = x;
         g_w32k_pointer_y = y;
         g_w32k_pointer_buttons = buttons;
+        W32kPresentPointerArea(x, y);
         return;
     }
 
+    INT32 old_x = g_w32k_pointer_x, old_y = g_w32k_pointer_y;
     g_w32k_pointer_x = x;
     g_w32k_pointer_y = y;
 
@@ -1202,20 +1242,28 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
         g_w32k_drag = 0;
     }
 
+    UINT8 changed = g_w32k_pointer_buttons ^ buttons;
     g_w32k_pointer_buttons = buttons;
 
-    if (target && (pressed || released) &&
+    if (target && (changed & 7) &&
         (part == W32K_PART_CLIENT || g_w32k_capture == target)) {
         INT32 cx, cy, cw, ch;
         W32kClientOrigin(target, &cx, &cy, &cw, &ch);
-        W32kSendWindowMessage(target,
-                              pressed ? W32K_WM_LBUTTONDOWN
-                                      : W32K_WM_LBUTTONUP,
-                              W32kMouseWParam(buttons),
-                              W32kMouseLParam(x - cx, y - cy));
+        /* Each button has a DOWN, UP, DBLCLK triplet. */
+        for (unsigned i = 0; i < 3; ++i) {
+            UINT8 bit = 1u << i;
+            if (!(changed & bit)) continue;
+            UINT32 msg = buttons & bit ? W32K_WM_LBUTTONDOWN : W32K_WM_LBUTTONUP;
+            W32kSendWindowMessage(target, msg + 3*i, W32kMouseWParam(buttons),
+                                  W32kMouseLParam(x - cx, y - cy));
+        }
     }
 
     W32kInputMouseMoved(x, y, buttons);
+    if (x != old_x || y != old_y) {
+        W32kPresentPointerArea(old_x, old_y);
+        W32kPresentPointerArea(x, y);
+    }
 }
 
 void W32kInputMouse(INT32 x, INT32 y, UINT8 buttons)
@@ -1470,9 +1518,9 @@ static UINT64 SvNtUserGetCursorPos(UINT64 *a)
     return 1;
 }
 
-static UINT64 SvNtUserChildWindowFromPoint(UINT64 *a)
+static UINT64 child_window_from_point(UINT64 *a, UINT32 options)
 {
-    if (!KiUserWindowValid(a[0], TRUE)) return 0;
+    if ((options & ~7u) || !KiUserWindowValid(a[0], TRUE)) return 0;
     UINT16 parent = (UINT16)a[0];
     INT32 x = (INT32)a[1], y = (INT32)a[2];
     UINT64 flags = KiIrqSave();
@@ -1485,6 +1533,10 @@ static UINT64 SvNtUserChildWindowFromPoint(UINT64 *a)
             const W32K_WINDOW_STATE *child = &g_w32k[slot];
             if (child->Parent != parent || child->Kind != W32K_KIND_CHILD)
                 continue;
+            if (((options & 1u) && !child->Visible) ||
+                ((options & 2u) && (child->Style & 0x08000000u)) ||
+                ((options & 4u) && (child->ExStyle & 0x00000020u)))
+                continue;
             INT64 dx = (INT64)x - child->X, dy = (INT64)y - child->Y;
             if (dx >= 0 && dy >= 0 && dx < child->W && dy < child->H) {
                 result = KiUserWindowHandle(slot);
@@ -1494,6 +1546,16 @@ static UINT64 SvNtUserChildWindowFromPoint(UINT64 *a)
     }
     KiIrqRestore(flags);
     return result;
+}
+
+static UINT64 SvNtUserChildWindowFromPoint(UINT64 *a)
+{
+    return child_window_from_point(a, 0);
+}
+
+static UINT64 SvNtUserChildWindowFromPointEx(UINT64 *a)
+{
+    return child_window_from_point(a, (UINT32)a[3]);
 }
 
 static UINT64 NtUserGetClientRect(UINT64 *a)

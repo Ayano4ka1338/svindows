@@ -64,6 +64,38 @@ __declspec(dllexport) BOOL SetFileTime(HANDLE file, const FILETIME *created,
     if (!created && !accessed && !written) return 1;
     SetLastError(50); return 0;
 }
+
+__declspec(dllexport) BOOL GetFileTime(HANDLE file, FILETIME *created,
+                                      FILETIME *accessed, FILETIME *written)
+{
+    struct {
+        FILETIME Created, Accessed, Written, Changed;
+        DWORD Attributes, Padding;
+    } basic;
+    if (!GetFileInformationByHandleEx(file, 0, &basic, sizeof(basic)))
+        return 0;
+    if (created) *created = basic.Created;
+    if (accessed) *accessed = basic.Accessed;
+    if (written) *written = basic.Written;
+    return 1;
+}
+
+__declspec(dllexport) HANDLE FindFirstStreamW(const WCHAR *path, DWORD level,
+                                             void *data, DWORD flags)
+{
+    (void)path; (void)level; (void)data; (void)flags;
+    /* FAT does not support named streams. */
+    SetLastError(87);
+    return NT_INVALID_HANDLE;
+}
+
+__declspec(dllexport) BOOL FindNextStreamW(HANDLE search, void *data)
+{
+    (void)search; (void)data;
+    /* FindFirstStreamW cannot create a stream search handle on FAT. */
+    SetLastError(6);
+    return 0;
+}
 __declspec(dllexport) BOOL LocalFileTimeToFileTime(const FILETIME *local, FILETIME *utc)
 {
     if (!local || !utc) { SetLastError(87); return 0; }

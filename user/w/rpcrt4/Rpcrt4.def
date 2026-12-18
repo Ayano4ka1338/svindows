@@ -3,3 +3,25 @@ EXPORTS
     UuidToStringW
     RpcStringFreeW
     UuidCreate
+    NdrOleAllocate
+    NdrOleFree
+    NdrStubCall3
+    NdrStubForwardingFunction
+    NdrCStdStubBuffer_Release
+    CStdStubBuffer_DebugServerRelease
+    CStdStubBuffer_Disconnect
+    CStdStubBuffer_IsIIDSupported
+    CStdStubBuffer_Invoke
+    CStdStubBuffer_Connect
+    CStdStubBuffer_QueryInterface
+    CStdStubBuffer_DebugServerQueryInterface
+    IUnknown_Release_Proxy
+    CStdStubBuffer_CountRefs
+    CStdStubBuffer_AddRef
+    NdrDllUnregisterProxy
+    NdrDllGetClassObject
+    NdrCStdStubBuffer2_Release
+    NdrDllCanUnloadNow
+    NdrDllRegisterProxy
+    IUnknown_AddRef_Proxy
+    IUnknown_QueryInterface_Proxy

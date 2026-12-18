@@ -191,6 +191,37 @@ __declspec(dllexport) DWORD GetProfileStringW(const WCHAR *section,
                                     capacity, filename);
 }
 
+__declspec(dllexport) UINT GetProfileIntW(const WCHAR *section,
+                                           const WCHAR *key, int fallback)
+{
+    WCHAR value[64];
+    if(!GetProfileStringW(section,key,L"",value,64))return (UINT)fallback;
+    DWORD i=0;while(value[i]==' '||value[i]=='\t')i++;
+    BOOL negative=0;if(value[i]=='+'||value[i]=='-'){negative=value[i]=='-';i++;}
+    unsigned base=10;if(value[i]=='0'&&(value[i+1]=='x'||value[i+1]=='X')){base=16;i+=2;}
+    UINT result=0;BOOL any=0;
+    for(;value[i];i++){
+        unsigned d=value[i]>='0'&&value[i]<='9'?value[i]-'0':
+                   value[i]>='a'&&value[i]<='f'?value[i]-'a'+10:
+                   value[i]>='A'&&value[i]<='F'?value[i]-'A'+10:base;
+        if(d>=base)break;result=result*base+d;any=1;
+    }
+    return any?(negative?(UINT)(-(int)result):result):(UINT)fallback;
+}
+__declspec(dllexport) UINT GetPrivateProfileIntW(const WCHAR *section,
+    const WCHAR *key,int fallback,const WCHAR *filename)
+{
+    WCHAR value[64];if(!GetPrivateProfileStringW(section,key,L"",value,64,filename))return (UINT)fallback;
+    DWORD i=0;while(value[i]==' '||value[i]=='\t')i++;BOOL neg=0;
+    if(value[i]=='+'||value[i]=='-'){neg=value[i]=='-';i++;}
+    unsigned base=10;if(value[i]=='0'&&(value[i+1]=='x'||value[i+1]=='X')){base=16;i+=2;}
+    UINT result=0;BOOL any=0;for(;value[i];i++){
+        unsigned d=value[i]>='0'&&value[i]<='9'?value[i]-'0':value[i]>='a'&&value[i]<='f'?value[i]-'a'+10:value[i]>='A'&&value[i]<='F'?value[i]-'A'+10:base;
+        if(d>=base)break;result=result*base+d;any=1;
+    }
+    return any?(neg?(UINT)(-(int)result):result):(UINT)fallback;
+}
+
 __declspec(dllexport) UINT GetTempFileNameW(const WCHAR *directory,
         const WCHAR *prefix, UINT unique, WCHAR *output)
 {

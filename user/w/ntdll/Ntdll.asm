@@ -441,11 +441,13 @@ SYSCALL_STUB NtReleaseMutant,        0x193
 ; actually calls are stubbed here; a service the kernel registers but this file
 ; omits is one no Svindows component issues.
 SYSCALL_STUB NtUserGetMessage,               0x1009
+SYSCALL_STUB NtUserWaitMessage,              0x100F
 SYSCALL_STUB NtUserPeekMessage,              0x1004
 SYSCALL_STUB NtUserGetDC,                    0x100D
 SYSCALL_STUB NtUserGetForegroundWindow,      0x103F
 SYSCALL_STUB NtUserGetAtomName,              0x10AB
 SYSCALL_STUB NtUserRegisterWindowMessage,    0x103A
+SYSCALL_STUB NtUserNotifyWinEvent,            0x1030
 SYSCALL_STUB NtUserFindExistingCursorIcon,   0x1041
 SYSCALL_STUB NtUserCreateWindowEx,           0x1078
 SYSCALL_STUB NtUserDestroyWindow,            0x109F
@@ -461,6 +463,9 @@ SYSCALL_STUB NtUserMoveWindow,               0x1060
 SYSCALL_STUB NtUserInvalidateRect,           0x1007
 SYSCALL_STUB NtUserValidateRect,             0x10CF
 SYSCALL_STUB NtUserUpdateWindow,             0x10E9
+SYSCALL_STUB NtUserGetUpdateRect,             0x1056
+SYSCALL_STUB NtUserGetWindowDC,               0x1066
+SYSCALL_STUB NtUserDestroyCursor,              0x109E
 SYSCALL_STUB NtUserRegisterClassExWOW,       0x10B2
 SYSCALL_STUB NtUserUnregisterClass,          0x10BD
 SYSCALL_STUB NtUserTranslateMessage,         0x1010
@@ -485,6 +490,7 @@ SYSCALL_STUB NtUserWindowFromPoint,          0x1037
 SYSCALL_STUB NtUserQueryWindow,              0x1013
 SYSCALL_STUB NtUserGetAncestor,              0x10B4
 SYSCALL_STUB NtUserSetWindowLongPtr,          0x1471
+SYSCALL_STUB NtUserGetWindowLongPtr,          0x1F21
 SYSCALL_STUB NtUserClassLong,                 0x1F02
 SYSCALL_STUB NtUserMapWindowPoints,           0x1F03
 SYSCALL_STUB NtGdiReadUserBuffer,             0x1F04
@@ -529,6 +535,7 @@ ntuser_pfn3: dq 0
 ; Keep syscall entry points in executable code, separate from callback data.
 section .text
 SYSCALL_STUB NtUserMenuBar,                  0x1F05
+SYSCALL_STUB NtUserRegisterHotKey,           0x1403
 
 SYSCALL_STUB NtUserWindowRelation,            0x1F06
 SYSCALL_STUB NtGdiCreatePatternBrush,         0x1F07
@@ -548,6 +555,14 @@ SYSCALL_STUB NtQueryTimerResolution, 0x1F1E
 SYSCALL_STUB NtTerminateProcess, 0x1F1F
 SYSCALL_STUB SvNtUserGetWindowStyle, 0x1F20
 SYSCALL_STUB SvNtProcessorCounterQuery, 0x1F21
+SYSCALL_STUB SvNtGdiGetPixel,                   0x1F22
+SYSCALL_STUB SvNtGdiFloodFill,                  0x1F23
+SYSCALL_STUB SvNtGdiSaveDC,                     0x1F24
+SYSCALL_STUB SvNtGdiRestoreDC,                  0x1F25
+SYSCALL_STUB SvNtGdiTransparentBlt,             0x1F26
+SYSCALL_STUB SvNtUserChildWindowFromPointEx,     0x1F27
+SYSCALL_STUB SvNtGdiAlphaBlend,                  0x1F28
+SYSCALL_STUB NtYieldExecution,                  0x1F29
 SYSCALL_STUB SvNtQueryThreadExitStatus, 0x1F19
 SYSCALL_STUB SvNtReadProcessMemory, 0x1F1A
 SYSCALL_STUB NtGdiGetDCObject, 0x1038

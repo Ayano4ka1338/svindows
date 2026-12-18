@@ -175,8 +175,24 @@ __declspec(dllexport) void *RtlVirtualUnwind(
                                                     &table_count);
     U64 table_start = (U64)table;
     U64 table_end = table_start + (U64)table_count * sizeof(*table);
+    if (image && image_base == (U64)image && table && function) {
+        /* Linker-split cold code can point to another RUNTIME_FUNCTION
+           instead of directly referencing an UNWIND_INFO record. */
+        for (unsigned links = 0; links < 16; ++links) {
+            U64 entry = (U64)function;
+            if (entry < table_start || entry >= table_end ||
+                (entry - table_start) % sizeof(*function) ||
+                !(function->UnwindData & 1u))
+                break;
+            DWORD target = function->UnwindData & ~1u;
+            if (target >= image_size) break;
+            function = (RUNTIME_FUNCTION64 *)(image + target);
+        }
+    }
     if (!image || image_base != (U64)image || !table || !function ||
-        (U64)function < table_start || (U64)function + sizeof(*function) > table_end ||
+        (U64)function < table_start || (U64)function >= table_end ||
+        ((U64)function - table_start) % sizeof(*function) ||
+        (function->UnwindData & 3u) ||
         function->UnwindData >= image_size || image_size - function->UnwindData < 4) {
         context->Rip = *(U64 *)context->Rsp;
         context->Rsp += 8;
@@ -188,7 +204,9 @@ __declspec(dllexport) void *RtlVirtualUnwind(
     BYTE flags = info[0] >> 3;
     BYTE count = info[2];
     DWORD aligned_count = ((DWORD)count + 1u) & ~1u;
-    if ((DWORD)function->UnwindData + 4u + aligned_count * 2u > image_size) {
+    DWORD trailing = flags & 4 ? sizeof(RUNTIME_FUNCTION64) :
+                     flags & 3 ? sizeof(DWORD) : 0;
+    if ((DWORD)function->UnwindData + 4u + aligned_count * 2u + trailing > image_size) {
         context->Rip = *(U64 *)context->Rsp;
         context->Rsp += 8;
         if (handler_data) *handler_data = 0;
@@ -260,7 +278,7 @@ __declspec(dllexport) void *RtlVirtualUnwind(
         RUNTIME_FUNCTION64 chained = *(RUNTIME_FUNCTION64 *)language;
         return RtlVirtualUnwind(handler_type, image_base, control_pc, &chained,
                                 context, handler_data, 0, context_pointers);
-    } else if (flags & 3) {
+    } else if ((flags & 3) && language[0] < image_size) {
         handler = (void *)(image_base + language[0]);
         if (handler_data) *handler_data = &language[1];
     } else if (handler_data) {
@@ -797,23 +815,30 @@ extern NTSTATUS NtTerminateThread(HANDLE thread, NTSTATUS status);
 
 __declspec(dllexport) void RtlRaiseException(NT_EXCEPTION_RECORD64 *record)
 {
+    NtDisplayString("[exc] RtlRaiseException entered\n");
     NT_CONTEXT64 context;
     memset(&context, 0, sizeof(context));
     RtlCaptureContext(&context);
+    NtDisplayString("[exc] context captured; dispatching\n");
     record->ExceptionAddress = context.Rip;
 
     NT_EXCEPTION_POINTERS64 pointers;
     pointers.ExceptionRecord = record;
     pointers.ContextRecord = &context;
-    if (RtlDispatchException(&pointers))
+    if (RtlDispatchException(&pointers)) {
+        NtDisplayString("[exc] exception handled; continue\n");
         NtContinue(&context, 0);
+    }
 
+    NtDisplayString("[exc] exception unhandled; terminate\n");
     NtTerminateThread(0, record->ExceptionCode);
 }
 
 /* vcruntime's throw entry point; the compiler emits a call here for `throw`. */
 __declspec(dllexport) void _CxxThrowException(void *object, void *throw_info)
 {
+    extern void NtDisplayString(const char *text);
+    NtDisplayString("[exc] C++ throw entered\n");
     NT_EXCEPTION_RECORD64 record;
     memset(&record, 0, sizeof(record));
     record.ExceptionCode = (NTSTATUS)CXX_EXCEPTION_CODE;
@@ -823,4 +848,5 @@ __declspec(dllexport) void _CxxThrowException(void *object, void *throw_info)
     record.ExceptionInformation[1] = (U64)object;
     record.ExceptionInformation[2] = (U64)throw_info;
     RtlRaiseException(&record);
+    NtDisplayString("[exc] C++ throw dispatch returned\n");
 }

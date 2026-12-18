@@ -86,9 +86,12 @@ static int ustr_eq_ascii(const UNICODE_STRING *u, const char *ascii)
 {
     unsigned n = u->Length / 2;
     unsigned i = 0;
-    for (; i < n && ascii[i]; i++)
-        if (!ascii_ieq((char)u->Buffer[i], ascii[i]))
+    for (; i < n && ascii[i]; i++) {
+        WCHAR wide = u->Buffer[i] == '/' ? '\\' : u->Buffer[i];
+        char narrow = ascii[i] == '/' ? '\\' : ascii[i];
+        if (wide > 0xff || !ascii_ieq((char)wide, narrow))
             return 0;
+    }
     return i == n && ascii[i] == 0;
 }
 
@@ -101,10 +104,16 @@ __declspec(dllexport) HANDLE GetModuleHandleA(const char *name)
     if (!ldr)
         return 0;
 
+    BOOL full_path = 0;
+    for (const char *p = name; *p; ++p)
+        if (*p == ':' || *p == '/' || *p == '\\') {
+            full_path = 1;
+            break;
+        }
     LIST_ENTRY *head = &ldr->InLoadOrderModuleList;
     for (LIST_ENTRY *p = head->Flink; p != head; p = p->Flink) {
         LDR_ENTRY *e = (LDR_ENTRY *)p; /* InLoadOrderLinks is at offset 0 */
-        if (ustr_eq_ascii(&e->BaseDllName, name))
+        if (ustr_eq_ascii(full_path ? &e->FullDllName : &e->BaseDllName, name))
             return (HANDLE)e->DllBase;
     }
     return 0;
@@ -306,7 +315,45 @@ __declspec(dllexport) FARPROC GetProcAddress(HANDLE module, const char *name)
         if (str_eq(base + names[i], name))
             return (FARPROC)(void *)(base + funcs[ords[i]]);
     }
+    extern long NtDisplayString(const char *text);
+    char trace[256] = "[missing export] ";
+    SIZE_T offset = 17;
+    const char *library = base + ed->Name;
+    while (*library && offset < 108) trace[offset++] = *library++;
+    trace[offset++] = '!';
+    while (*name && offset < sizeof(trace) - 2) trace[offset++] = *name++;
+    trace[offset++] = '\n';
+    trace[offset] = 0;
+    NtDisplayString(trace);
     return 0;
+}
+
+typedef struct { DWORD Attributes,DllNameRva,ModuleHandleRva,IatRva,IntRva,
+    BoundIatRva,UnloadIatRva,TimeDateStamp; } SV_DELAYLOAD_DESC;
+__declspec(dllexport) FARPROC ResolveDelayLoadedAPI(void *parent,
+    const SV_DELAYLOAD_DESC *desc,void *failure_dll,void *failure_system,
+    ULONGLONG *thunk,DWORD flags)
+{
+    if(!parent||!desc||!thunk||flags||desc->Attributes!=1){SetLastError(87);return 0;}
+    BYTE *base=(BYTE*)parent;
+    const char *dll=(const char*)(base+desc->DllNameRva);
+    ULONGLONG *iat=(ULONGLONG*)(base+desc->IatRva);
+    ULONGLONG *names=(ULONGLONG*)(base+desc->IntRva);
+    if((BYTE*)thunk<(BYTE*)iat||((BYTE*)thunk-(BYTE*)iat)%8){SetLastError(87);return 0;}
+    ULONGLONG index=((BYTE*)thunk-(BYTE*)iat)/8;
+    ULONGLONG name_thunk=names[index];if(!name_thunk){SetLastError(127);return 0;}
+    HANDLE module=0;
+    if(desc->ModuleHandleRva)module=*(HANDLE*)(base+desc->ModuleHandleRva);
+    if(!module){module=LoadLibraryA(dll);if(module&&desc->ModuleHandleRva)*(HANDLE*)(base+desc->ModuleHandleRva)=module;}
+    const char *symbol=(const char*)name_thunk;
+    if(name_thunk&0x8000000000000000ULL)symbol=(const char*)(ULONGLONG)(WORD)name_thunk;
+    else symbol=(const char*)(base+(DWORD)name_thunk+2);
+    FARPROC result=module?GetProcAddress(module,symbol):0;
+    if(!result&&failure_dll){HANDLE (*hook)(const char*,DWORD*)=(HANDLE(*)(const char*,DWORD*))failure_dll;module=hook(dll,0);if(module)result=GetProcAddress(module,symbol);}
+    if(!result&&failure_system){FARPROC (*hook)(HANDLE,const char*)=(FARPROC(*)(HANDLE,const char*))failure_system;result=hook(module,symbol);}
+    if(result)*thunk=(ULONGLONG)result;
+    else SetLastError(module?127:126);
+    return result;
 }
 
 __declspec(dllexport) HANDLE GetStdHandle(DWORD which)
@@ -624,6 +671,33 @@ __declspec(dllexport) BOOL GetFileInformationByHandle(
         fat_datetime_ticks(info.FatWriteDate, info.FatWriteTime));
     return 1;
 }
+
+typedef struct { HANDLE File; ULONGLONG Start, End; BOOL Used; } SV_FILE_RANGE_LOCK;
+static SV_FILE_RANGE_LOCK g_file_range_locks[128];
+static BOOL sv_lock_file_range(HANDLE file, DWORD lo, DWORD hi,
+                               DWORD length_lo, DWORD length_hi, BOOL unlock)
+{
+    ULONGLONG start=((ULONGLONG)hi<<32)|lo;
+    ULONGLONG length=((ULONGLONG)length_hi<<32)|length_lo;
+    if(!file||!length||start+length<start){SetLastError(87);return 0;}
+    SVINDOWS_FILE_INFO info;
+    if(!NT_SUCCESS(NtQueryFileInfo(file,&info))){SetLastError(6);return 0;}
+    ULONGLONG end=start+length;SV_FILE_RANGE_LOCK *free_slot=0;
+    for(unsigned i=0;i<128;i++){
+        SV_FILE_RANGE_LOCK *entry=&g_file_range_locks[i];
+        if(!entry->Used){if(!free_slot)free_slot=entry;continue;}
+        if(entry->File!=file)continue;
+        if(unlock){if(entry->Start==start&&entry->End==end){*entry=(SV_FILE_RANGE_LOCK){0};return 1;}continue;}
+        if(start<entry->End&&entry->Start<end){SetLastError(33);return 0;}
+    }
+    if(unlock){SetLastError(33);return 0;}
+    if(!free_slot){SetLastError(8);return 0;}
+    *free_slot=(SV_FILE_RANGE_LOCK){file,start,end,1};return 1;
+}
+__declspec(dllexport) BOOL LockFile(HANDLE file,DWORD lo,DWORD hi,DWORD nlo,DWORD nhi)
+{ return sv_lock_file_range(file,lo,hi,nlo,nhi,0); }
+__declspec(dllexport) BOOL UnlockFile(HANDLE file,DWORD lo,DWORD hi,DWORD nlo,DWORD nhi)
+{ return sv_lock_file_range(file,lo,hi,nlo,nhi,1); }
 
 __declspec(dllexport) BOOL SetFilePointerEx(HANDLE file, long long distance,
                                              long long *new_position,

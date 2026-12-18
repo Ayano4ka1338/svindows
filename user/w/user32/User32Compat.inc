@@ -18,12 +18,13 @@ __declspec(dllimport) UINT64 NtUserSetWindowLongPtr(HWND hwnd, int index, LONG_P
 __declspec(dllimport) int SvGdiDrawTextW(HDC dc, const WCHAR *text,
                                           int count, LPRECT rect, UINT format);
 
-typedef struct { int Min, Max, Position; UINT Page; } SV_SCROLL_STATE;
+typedef struct { int Min, Max, Position; UINT Page; BOOL Enabled; } SV_SCROLL_STATE;
 
 typedef struct {
     HWND Window, Parent;
     WCHAR ClassName[96], Title[160];
     DWORD Style, ExStyle, Id;
+    DWORD HelpId;
     HINSTANCE Instance;
     HMENU Menu, SystemMenu;
     LONG_PTR Longs[8], ExtraLongs[8];
@@ -35,6 +36,9 @@ typedef struct {
     struct { const WCHAR *Name; HANDLE Value; } Props[SV_USER_PROPS];
 } SV_USER_WINDOW_STATE;
 static SV_USER_WINDOW_STATE g_sv_windows[SV_USER_WINDOWS];
+
+__declspec(dllimport) HANDLE GetProcessHeap(void);
+__declspec(dllimport) BOOL HeapFree(HANDLE heap, DWORD flags, void *ptr);
 
 static HANDLE g_sv_clipboard[32];
 static BOOL g_sv_clipboard_open;
@@ -82,8 +86,9 @@ static void sv_user_record_window(HWND hwnd, const WCHAR *class_name,
     state->Id = (DWORD)(UINT_PTR)menu; state->Menu = menu;
     state->Instance = instance; state->Enabled = (style & WS_DISABLED) == 0;
     state->Scroll[0].Max = state->Scroll[1].Max = 100;
+    state->Scroll[0].Enabled = state->Scroll[1].Enabled = TRUE;
     state->Used = TRUE; state->ShowCmd = (style & WS_VISIBLE) ? SW_SHOW : SW_HIDE;
-    for (UINT i = 0; class_name && class_name[i] && i + 1 < 96; i++)
+    for (UINT i = 0; !IS_INTRESOURCE(class_name) && class_name[i] && i + 1 < 96; i++)
         state->ClassName[i] = class_name[i];
     for (UINT i = 0; title && title[i] && i + 1 < 160; i++)
         state->Title[i] = title[i];
@@ -92,7 +97,7 @@ static void sv_user_record_window(HWND hwnd, const WCHAR *class_name,
 
 static BOOL sv_user_wide_equal(const WCHAR *a, const WCHAR *b)
 {
-    if (!a || !b) return a == b;
+    if (IS_INTRESOURCE(a) || IS_INTRESOURCE(b)) return a == b;
     for (;;) {
         WCHAR x = *a++, y = *b++;
         if (x >= 'A' && x <= 'Z') x += 32;
@@ -122,6 +127,13 @@ USER32_API LONG_PTR GetWindowLongPtrW(HWND hwnd, int index)
     /* ShowWindow and window-manager actions can change these flags without
      * updating this process's creation-time metadata. Query the owning state. */
     if (index == GWL_STYLE) return (LONG_PTR)SvNtUserGetWindowStyle(hwnd);
+    /* The WNDPROC lives in win32k's shared window object. Windows created
+     * by COM callbacks can reach this getter before client bookkeeping has
+     * recorded their HWND, so always read the authoritative slot. */
+    if (index == GWLP_WNDPROC) {
+        extern UINT64 NtUserGetWindowLongPtr(HWND, int);
+        return (LONG_PTR)NtUserGetWindowLongPtr(hwnd, index);
+    }
     SV_USER_WINDOW_STATE *s = sv_user_state(hwnd);
     if(s && index>=0 && index<64 && !(index&7)) return s->ExtraLongs[index/8];
     int slot = sv_user_long_slot(index);
@@ -172,6 +184,20 @@ USER32_API BOOL EnableWindow(HWND hwnd, BOOL enable)
 }
 USER32_API BOOL IsWindowEnabled(HWND hwnd)
 { SV_USER_WINDOW_STATE *s = sv_user_state(hwnd); return s ? s->Enabled : FALSE; }
+USER32_API BOOL SetWindowContextHelpId(HWND hwnd,DWORD help_id)
+{ SV_USER_WINDOW_STATE *s=sv_user_state(hwnd);if(!s)return FALSE;s->HelpId=help_id;return TRUE; }
+USER32_API DWORD GetWindowContextHelpId(HWND hwnd)
+{ SV_USER_WINDOW_STATE *s=sv_user_state(hwnd);return s?s->HelpId:0; }
+USER32_API BOOL ShowOwnedPopups(HWND owner,BOOL show)
+{
+    if(!owner||!NtUserGetWindowRect(owner,0)){SetLastError(1400);return FALSE;}
+    for(UINT i=0;i<SV_USER_WINDOWS;i++){
+        SV_USER_WINDOW_STATE *s=&g_sv_windows[i];
+        if(s->Used&&s->Parent==owner&&(s->Style&WS_POPUP))
+            ShowWindow(s->Window,show?SW_SHOW:SW_HIDE);
+    }
+    return TRUE;
+}
 
 #include "User32Characters.inc"
 
@@ -192,6 +218,8 @@ USER32_API BOOL EmptyClipboard(void)
 { if (!g_sv_clipboard_open) return FALSE; for (UINT i=0;i<32;i++) g_sv_clipboard[i]=0; return TRUE; }
 USER32_API BOOL IsClipboardFormatAvailable(UINT format)
 { return format < 32 && g_sv_clipboard[format] != 0; }
+USER32_API int CountClipboardFormats(void)
+{ int count=0;for(UINT i=0;i<32;i++)if(g_sv_clipboard[i])count++;return count; }
 USER32_API HANDLE GetClipboardData(UINT format)
 { return g_sv_clipboard_open && format < 32 ? g_sv_clipboard[format] : 0; }
 USER32_API HANDLE SetClipboardData(UINT format, HANDLE data)
@@ -210,8 +238,15 @@ USER32_API BOOL BringWindowToTop(HWND hwnd)
 
 USER32_API BOOL SetForegroundWindow(HWND hwnd)
 { return SetActiveWindow(hwnd) != 0 || sv_user_state(hwnd) != 0; }
+USER32_API BOOL IsWindow(HWND window);
 USER32_API HWND GetAncestor(HWND hwnd, UINT flags)
-{ return (HWND)(UINT_PTR)NtUserGetAncestor(hwnd, flags); }
+{
+    HWND parent = (HWND)(UINT_PTR)NtUserGetAncestor(hwnd, flags);
+    if (parent || flags != 1 /* GA_PARENT */ || !IsWindow(hwnd))
+        return parent;
+    HWND desktop = GetDesktopWindow();
+    return hwnd == desktop ? NULL : desktop;
+}
 #include "User32WindowBatch.inc"
 
 USER32_API DWORD GetMessageExtraInfo(void) { return 0; }
@@ -233,12 +268,86 @@ USER32_API HWND FindWindowW(const WCHAR *class_name, const WCHAR *title)
            (!title || sv_user_wide_equal(title,s->Title))) return s->Window; }
     return 0;
 }
+USER32_API HWND GetTopWindow(HWND parent)
+{
+    return GetWindow(parent,5); /* GW_CHILD */
+}
+USER32_API HWND SetParent(HWND child,HWND parent)
+{
+    SV_USER_WINDOW_STATE *state=sv_user_state(child);if(!state)return 0;
+    HWND previous=state->Parent;state->Parent=parent;return previous;
+}
+static HWND g_sv_locked_window;
+USER32_API BOOL LockWindowUpdate(HWND window)
+{
+    if(!window){g_sv_locked_window=0;return TRUE;}
+    if(g_sv_locked_window&&g_sv_locked_window!=window)return FALSE;
+    g_sv_locked_window=window;return TRUE;
+}
+USER32_API LRESULT DefFrameProcW(HWND frame,HWND client,UINT message,WPARAM wp,LPARAM lp)
+{
+    (void)client;return DefWindowProcW(frame,message,wp,lp);
+}
+USER32_API LRESULT DefMDIChildProcW(HWND child,UINT message,WPARAM wp,LPARAM lp)
+{
+    return DefWindowProcW(child,message,wp,lp);
+}
+USER32_API BOOL TranslateMDISysAccel(HWND client,MSG *message)
+{
+    (void)client;(void)message;return FALSE;
+}
+USER32_API BOOL InvertRect(HDC dc,const RECT *rect)
+{
+    return dc&&rect&&PatBlt(dc,rect->left,rect->top,rect->right-rect->left,
+                            rect->bottom-rect->top,0x005a0049u);
+}
 USER32_API BOOL SetPropW(HWND hwnd, const WCHAR *name, HANDLE value)
 {
-    SV_USER_WINDOW_STATE *s=sv_user_state(hwnd); if(!s||!name)return FALSE;
-    for(UINT i=0;i<SV_USER_PROPS;i++) if(!s->Props[i].Name || sv_user_wide_equal(s->Props[i].Name,name)) {
-        s->Props[i].Name=name; s->Props[i].Value=value; return TRUE; }
-    return FALSE;
+    SV_USER_WINDOW_STATE *state = sv_user_state(hwnd);
+    if (!state || !name) return FALSE;
+    UINT slot = SV_USER_PROPS;
+    for (UINT i = 0; i < SV_USER_PROPS; ++i) {
+        if (!state->Props[i].Name) {
+            if (slot == SV_USER_PROPS) slot = i;
+        } else if (sv_user_wide_equal(state->Props[i].Name, name)) {
+            state->Props[i].Value = value;
+            return TRUE;
+        }
+    }
+    if (slot == SV_USER_PROPS) return FALSE;
+    if (!IS_INTRESOURCE(name)) {
+        UINT length = 0;
+        while (name[length]) ++length;
+        WCHAR *copy = HeapAlloc(GetProcessHeap(), 0,
+                                ((ULONG_PTR)length + 1) * sizeof(*copy));
+        if (!copy) return FALSE;
+        for (UINT i = 0; i <= length; ++i) copy[i] = name[i];
+        name = copy;
+    }
+    state->Props[slot].Name = name;
+    state->Props[slot].Value = value;
+    return TRUE;
+}
+USER32_API HANDLE GetPropW(HWND hwnd,const WCHAR *name)
+{
+    SV_USER_WINDOW_STATE *s=sv_user_state(hwnd);if(!s||!name)return 0;
+    for(UINT i=0;i<SV_USER_PROPS;i++)if(s->Props[i].Name&&sv_user_wide_equal(s->Props[i].Name,name))return s->Props[i].Value;
+    return 0;
+}
+USER32_API HANDLE RemovePropW(HWND hwnd,const WCHAR *name)
+{
+    SV_USER_WINDOW_STATE *state = sv_user_state(hwnd);
+    if (!state || !name) return 0;
+    for (UINT i = 0; i < SV_USER_PROPS; ++i) {
+        const WCHAR *stored = state->Props[i].Name;
+        if (!stored || !sv_user_wide_equal(stored, name)) continue;
+        HANDLE value = state->Props[i].Value;
+        state->Props[i].Name = 0;
+        state->Props[i].Value = 0;
+        if (!IS_INTRESOURCE(stored)) HeapFree(GetProcessHeap(), 0, (void *)stored);
+        return value;
+    }
+    return 0;
 }
 USER32_API WORD GetClassWord(HWND hwnd, int index)
 { SV_USER_WINDOW_STATE *s=sv_user_state(hwnd); return s&&index>=0&&index<8?s->ClassWords[index]:0; }
@@ -310,6 +419,71 @@ USER32_API BOOL IntersectRect(LPRECT dst, const RECT *a, const RECT *b)
     dst->bottom=a->bottom<b->bottom?a->bottom:b->bottom;
     if(dst->right<=dst->left||dst->bottom<=dst->top){*dst=(RECT){0};return FALSE;}return TRUE;
 }
+USER32_API BOOL InflateRect(LPRECT rect, int dx, int dy)
+{ if(!rect)return FALSE;rect->left-=dx;rect->right+=dx;rect->top-=dy;rect->bottom+=dy;return TRUE; }
+USER32_API BOOL SetRectEmpty(LPRECT rect)
+{ if(!rect)return FALSE;*rect=(RECT){0,0,0,0};return TRUE; }
+USER32_API BOOL PtInRect(const RECT *rect, POINT point)
+{ return rect&&!IsRectEmpty(rect)&&point.x>=rect->left&&point.x<rect->right&&point.y>=rect->top&&point.y<rect->bottom; }
+USER32_API DWORD GetTabbedTextExtentW(HDC dc,const WCHAR *text,int count,
+                                      int tab_count,const int *tabs)
+{
+    if(!dc||!text||count<0||tab_count<0||(tab_count&&!tabs))return 0;
+    TEXTMETRICW metrics={0};GetTextMetricsW(dc,&metrics);
+    int default_tab=metrics.tmAveCharWidth*8;if(default_tab<1)default_tab=8;
+    int x=0,max_x=0,lines=1,start=0,index=0;
+    for(int i=0;i<=count;i++){
+        WCHAR c=i<count?text[i]:0;
+        if(c!='\t'&&c!='\n'&&c!='\r'&&c!=0)continue;
+        if(i>start){SIZE extent={0,0};GetTextExtentPoint32W(dc,text+start,i-start,&extent);x+=extent.cx;}
+        if(c=='\t'){
+            int next=0;while(index<tab_count&&tabs[index]<=x)index++;
+            if(index<tab_count)next=tabs[index++];
+            if(next<=x)next=((x/default_tab)+1)*default_tab;
+            x=next;start=i+1;
+        }else if(c=='\n'||c==0){if(x>max_x)max_x=x;x=0;lines++;start=i+1;index=0;}
+        else start=i+1;
+    }
+    if(max_x>65535)max_x=65535;int height=metrics.tmHeight*lines;
+    if(height>65535)height=65535;
+    return (DWORD)((WORD)max_x)|((DWORD)(WORD)height<<16);
+}
+USER32_API DWORD GetTabbedTextExtentA(HDC dc,const char *text,int count,
+                                      int tab_count,const int *tabs)
+{
+    if(!text)return 0;if(count<0){count=0;while(text[count])count++;}
+    if(count>1023)return 0;WCHAR wide[1024];
+    for(int i=0;i<count;i++)wide[i]=(unsigned char)text[i];
+    return GetTabbedTextExtentW(dc,wide,count,tab_count,tabs);
+}
+USER32_API DWORD TabbedTextOutW(HDC dc,int x,int y,const WCHAR *text,int count,
+                                int tab_count,const int *tabs,int tab_origin)
+{
+    if(!dc||!text||count<0||tab_count<0||(tab_count&&!tabs))return 0;
+    TEXTMETRICW metrics={0};GetTextMetricsW(dc,&metrics);
+    int start=0,at=x,max_width=0,lines=1,tab_index=0;
+    for(int i=0;i<=count;i++){
+        WCHAR c=i<count?text[i]:0;
+        if(c!='\t'&&c!='\n'&&c!='\r'&&c!=0)continue;
+        if(i>start){SIZE extent={0,0};GetTextExtentPoint32W(dc,text+start,i-start,&extent);TextOutW(dc,at,y,text+start,i-start);at+=extent.cx;}
+        if(c=='\t'){
+            int relative=at-tab_origin,next=0;
+            while(tab_index<tab_count&&tabs[tab_index]<=relative)tab_index++;
+            if(tab_index<tab_count)next=tab_origin+tabs[tab_index++];
+            if(next<=at)next=tab_origin+((relative/(metrics.tmAveCharWidth*8+1))+1)*(metrics.tmAveCharWidth*8+1);
+            at=next;start=i+1;
+        }else if(c=='\n'||c==0){if(at-x>max_width)max_width=at-x;at=x;y+=metrics.tmHeight;lines++;start=i+1;tab_index=0;}
+        else start=i+1;
+    }
+    return (DWORD)(WORD)max_width|((DWORD)(WORD)(lines*metrics.tmHeight)<<16);
+}
+typedef BOOL (*SV_GRAYSTRINGPROC)(HDC,LPARAM,int);
+USER32_API BOOL GrayStringW(HDC dc,HBRUSH brush,SV_GRAYSTRINGPROC draw,
+                            LPARAM data,int count,int x,int y,int width,int height)
+{
+    (void)brush;(void)x;(void)y;(void)width;(void)height;
+    return draw?draw(dc,data,count):FALSE;
+}
 __declspec(dllimport) UINT64 NtUserMapWindowPoints(HWND,HWND,POINT*,UINT);
 USER32_API int MapWindowPoints(HWND from, HWND to, POINT *points, UINT count)
 { return (int)NtUserMapWindowPoints(from,to,points,count); }
@@ -343,6 +517,13 @@ USER32_API HWND ChildWindowFromPoint(HWND parent, POINT point)
     return (HWND)(UINT_PTR)SvNtUserChildWindowFromPoint(parent, point.x, point.y);
 }
 
+__declspec(dllimport) UINT64 SvNtUserChildWindowFromPointEx(HWND parent,
+                                                          LONG x, LONG y, UINT flags);
+USER32_API HWND ChildWindowFromPointEx(HWND parent, POINT point, UINT flags)
+{
+    return (HWND)(UINT_PTR)SvNtUserChildWindowFromPointEx(parent, point.x, point.y, flags);
+}
+
 typedef struct { DWORD Size; RECT Monitor, Work; DWORD Flags; } SV_MONITORINFO;
 USER32_API HANDLE MonitorFromWindow(HWND hwnd, DWORD flags)
 { (void)flags;return sv_user_state(hwnd)?(HANDLE)1:0; }
@@ -360,6 +541,44 @@ USER32_API BOOL SystemParametersInfoW(UINT action, UINT parameter,
     if(action==SPI_GETWORKAREA&&data){*(RECT*)data=(RECT){0,0,1200,800};return TRUE;}
     return FALSE;
 }
+USER32_API BOOL SystemParametersInfoA(UINT action, UINT parameter,
+                                      void *data, UINT update)
+{
+    return SystemParametersInfoW(action,parameter,data,update);
+}
+USER32_API BOOL AdjustWindowRectEx(LPRECT rect,DWORD style,BOOL has_menu,DWORD ex_style)
+{
+    if(!rect)return FALSE;
+    int border=(style&WS_THICKFRAME)?4:((style&WS_BORDER)?1:0);
+    if(ex_style&(WS_EX_CLIENTEDGE|0x00000100u))border+=2;
+    rect->left-=border;rect->right+=border;rect->top-=border;rect->bottom+=border;
+    if(style&WS_CAPTION)rect->top-=23;
+    if(has_menu)rect->top-=19;
+    return TRUE;
+}
+USER32_API LONG GetMessageTime(void)
+{
+    __declspec(dllimport) DWORD GetTickCount(void);
+    return (LONG)GetTickCount();
+}
+USER32_API LPARAM PackDDElParam(UINT message,UINT_PTR low,UINT_PTR high)
+{
+    (void)message;return (LPARAM)(((UINT64)(UINT16)high<<16)|(UINT16)low);
+}
+USER32_API BOOL UnpackDDElParam(UINT message,LPARAM packed,UINT_PTR *low,UINT_PTR *high)
+{
+    (void)message;UINT64 value=(UINT64)packed;
+    if(low)*low=(UINT16)value;if(high)*high=(UINT16)(value>>16);return TRUE;
+}
+USER32_API BOOL FreeDDElParam(UINT message,LPARAM packed)
+{ (void)message;(void)packed;return TRUE; }
+USER32_API LPARAM ReuseDDElParam(LPARAM packed,UINT old_message,UINT new_message,
+                                 UINT_PTR low,UINT_PTR high)
+{
+    (void)old_message;FreeDDElParam(old_message,packed);
+    return PackDDElParam(new_message,low,high);
+}
+
 USER32_API BOOL EnumDisplayMonitors(HDC dc, const RECT *clip,
         BOOL (*callback)(HANDLE,HDC,RECT*,LONG_PTR), LONG_PTR data)
 {
@@ -388,9 +607,27 @@ USER32_API HWND GetDlgItem(HWND dialog, int id)
 {
     for(UINT i=0;i<SV_USER_WINDOWS;i++)if(g_sv_windows[i].Used&&g_sv_windows[i].Parent==dialog&&g_sv_windows[i].Id==(DWORD)id)return g_sv_windows[i].Window;return 0;
 }
+USER32_API HWND GetNextDlgGroupItem(HWND dialog,HWND control,BOOL previous)
+{
+    HWND children[SV_USER_WINDOWS];UINT count=0,current=0;
+    for(UINT i=0;i<SV_USER_WINDOWS;i++)if(g_sv_windows[i].Used&&g_sv_windows[i].Parent==dialog){
+        children[count]=g_sv_windows[i].Window;if(children[count]==control)current=count;count++;
+    }
+    if(!count)return NULL;
+    if(!control){for(UINT i=0;i<count;i++){SV_USER_WINDOW_STATE *s=sv_user_state(children[i]);if(i==0||(s&&(s->Style&WS_GROUP)))return children[i];}return children[0];}
+    int starts[SV_USER_WINDOWS],groups=0;
+    for(UINT i=0;i<count;i++){SV_USER_WINDOW_STATE *s=sv_user_state(children[i]);if(i==0||(s&&(s->Style&WS_GROUP)))starts[groups++]=(int)i;}
+    if(groups<=1)return children[starts[0]];
+    int group=0;for(int i=0;i<groups;i++)if((UINT)starts[i]<=current)group=i;
+    group=previous?(group+groups-1)%groups:(group+1)%groups;
+    return children[starts[group]];
+}
 USER32_API LRESULT SendDlgItemMessageW(HWND dialog, int id, UINT message,
                                        WPARAM wparam, LPARAM lparam)
 { HWND child=GetDlgItem(dialog,id);return child?SendMessageW(child,message,wparam,lparam):0; }
+USER32_API LRESULT SendDlgItemMessageA(HWND dialog,int id,UINT message,
+                                       WPARAM wparam,LPARAM lparam)
+{ return SendDlgItemMessageW(dialog,id,message,wparam,lparam); }
 USER32_API UINT GetDlgItemTextW(HWND dialog, int id, WCHAR *text, int capacity)
 {
     if (!text || capacity <= 0) return 0;
@@ -507,6 +744,69 @@ USER32_API HBITMAP LoadImageW(HINSTANCE instance,const WCHAR *name,UINT type,
     }
     return bitmap;
 }
+USER32_API HBITMAP LoadBitmapW(HINSTANCE instance,const WCHAR *name)
+{ return LoadImageW(instance,name,0,0,0,0); }
+
+USER32_API HANDLE CopyImage(HANDLE source, UINT type, int width, int height,
+                            UINT flags)
+{
+    const UINT create_dib = 0x2000, return_original = 4, delete_original = 8;
+    if (!source || width < 0 || height < 0 ||
+        (flags & ~(create_dib | return_original | delete_original))) {
+        SetLastError(87);
+        return NULL;
+    }
+    if (type == 1 && !width && !height && !(flags & create_dib)) {
+        if (flags & return_original) return source;
+        HICON copy = copy_icon_handle(source);
+        if (copy && (flags & delete_original)) DestroyIcon(source);
+        return copy;
+    }
+    if (type != 0) {
+        SetLastError(50);
+        return NULL;
+    }
+    BITMAP original;
+    if (GetObjectW(source, sizeof(original), &original) != sizeof(original))
+        return NULL;
+    if (!width) width = original.bmWidth;
+    if (!height) height = original.bmHeight;
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192)
+        return NULL;
+    if ((flags & return_original) && width == original.bmWidth &&
+        height == original.bmHeight && (!(flags & create_dib) || original.bmBits))
+        return source;
+
+    HDC input = CreateCompatibleDC(NULL), output = CreateCompatibleDC(NULL);
+    HBITMAP copy = NULL;
+    if (input && output) {
+        if (flags & create_dib) {
+            struct { DWORD Size; LONG Width, Height; WORD Planes, Bits;
+                DWORD Compression, Bytes; LONG X, Y; DWORD Used, Important;
+            } info = {40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0};
+            void *pixels;
+            copy = CreateDIBSection(output, &info, 0, &pixels, NULL, 0);
+        } else {
+            copy = CreateCompatibleBitmap(output, width, height);
+        }
+        if (copy) {
+            SelectObject(input, source);
+            SelectObject(output, copy);
+            if (!StretchBlt(output, 0, 0, width, height, input, 0, 0,
+                            original.bmWidth, original.bmHeight, SRCCOPY)) {
+                DeleteDC(output);
+                output = NULL;
+                DeleteObject(copy);
+                copy = NULL;
+            }
+        }
+    }
+    if (input) DeleteDC(input);
+    if (output) DeleteDC(output);
+    if (copy && (flags & delete_original)) DeleteObject(source);
+    return copy;
+}
+
 USER32_API BOOL MessageBeep(UINT type) { (void)type; return TRUE; }
 USER32_API BOOL FillRect(HDC dc,const RECT *rect,HBRUSH brush)
 {
@@ -517,6 +817,16 @@ USER32_API BOOL FillRect(HDC dc,const RECT *rect,HBRUSH brush)
     BOOL ok=PatBlt(dc,rect->left,rect->top,rect->right-rect->left,
                    rect->bottom-rect->top,PATCOPY);
     if(old)SelectObject(dc,old);return ok;
+}
+USER32_API int FrameRect(HDC dc,const RECT *rect,HBRUSH brush)
+{
+    if(!dc||!rect||!brush||rect->right<=rect->left||rect->bottom<=rect->top)return 0;
+    HGDIOBJ old=SelectObject(dc,brush);
+    BOOL ok=PatBlt(dc,rect->left,rect->top,rect->right-rect->left,1,PATCOPY) &&
+        PatBlt(dc,rect->left,rect->bottom-1,rect->right-rect->left,1,PATCOPY) &&
+        PatBlt(dc,rect->left,rect->top+1,1,rect->bottom-rect->top-2,PATCOPY) &&
+        PatBlt(dc,rect->right-1,rect->top+1,1,rect->bottom-rect->top-2,PATCOPY);
+    if(old)SelectObject(dc,old);return ok?1:0;
 }
 USER32_API int DrawTextW(HDC dc,const WCHAR *text,int count,LPRECT rect,UINT format)
 { return SvGdiDrawTextW(dc,text,count,rect,format); }
@@ -714,6 +1024,15 @@ USER32_API DWORD GetDialogBaseUnits(void)
     /* The desktop currently uses the fixed 8x16 system raster font.  Windows
      * dialog units are based on the average character width and font height. */
     return (DWORD)8 | ((DWORD)16 << 16);
+}
+USER32_API BOOL MapDialogRect(HWND dialog,LPRECT rect)
+{
+    if(!rect)return FALSE;
+    DWORD base=GetDialogBaseUnits();int x=(int)(base&0xffff),y=(int)(base>>16);
+    (void)dialog;
+    rect->left=rect->left*x/4;rect->right=rect->right*x/4;
+    rect->top=rect->top*y/8;rect->bottom=rect->bottom*y/8;
+    return TRUE;
 }
 
 __declspec(dllimport) UINT64 NtUserGetThreadDesktop(DWORD thread_id);

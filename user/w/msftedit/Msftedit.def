@@ -1,0 +1,4 @@
+LIBRARY MSFTEDIT
+EXPORTS
+    CreateTextServices
+    DllGetClassObject

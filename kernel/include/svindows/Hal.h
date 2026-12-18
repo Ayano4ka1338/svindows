@@ -117,6 +117,7 @@ void HalConsolePutUserStreamChar(char character, UINT8 attribute);
 void HalConsoleUpdateCursor(UINT64 tick);
 void HalConsoleSetGraphicsMode(BOOLEAN enabled);
 void HalConsoleAcquireFramebuffer(void);
+BOOLEAN HalConsoleFramebufferInUse(void);
 BOOLEAN HalConsoleReleaseFramebuffer(void);
 void HalConsoleWrite(const char *s);
 

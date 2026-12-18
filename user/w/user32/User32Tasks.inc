@@ -5,6 +5,8 @@ __declspec(dllimport) BOOL CloseHandle(HANDLE handle);
 __declspec(dllimport) DWORD GetLastError(void);
 __declspec(dllimport) DWORD WaitForMultipleObjects(DWORD count,
     const HANDLE *handles, BOOL all, DWORD timeout);
+__declspec(dllimport) DWORD WaitForMultipleObjectsEx(DWORD count,
+    const HANDLE *handles, BOOL all, DWORD timeout, BOOL alertable);
 __declspec(dllimport) void Sleep(DWORD milliseconds);
 __declspec(dllimport) UINT64 NtUserCallOneParam(UINT64 value, UINT64 routine);
 __declspec(dllimport) UINT64 NtUserGetProcessWindowStation(void);
@@ -110,6 +112,22 @@ USER32_API HBRUSH GetSysColorBrush(int index)
     return brushes[index];
 }
 
+USER32_API BOOL DrawEdge(HDC dc,LPRECT rect,UINT edge,UINT flags)
+{
+    if(!dc||!rect||rect->left>=rect->right||rect->top>=rect->bottom)return FALSE;
+    const UINT left=1,top=2,right=4,bottom=8,middle=0x800,adjust=0x2000;
+    HBRUSH hi=GetSysColorBrush(COLOR_3DHIGHLIGHT),lo=GetSysColorBrush(COLOR_3DSHADOW);
+    if(edge==0xA||edge==0x6){HBRUSH t=hi;hi=lo;lo=t;}
+    if(flags&middle){RECT fill=*rect;if(!FillRect(dc,&fill,GetSysColorBrush(COLOR_3DFACE)))return FALSE;}
+    int width=(flags&0x1000)?1:2;RECT r=*rect;
+    if(flags&left){RECT q={r.left,r.top,r.left+width,r.bottom};if(!FillRect(dc,&q,hi))return FALSE;}
+    if(flags&top){RECT q={r.left,r.top,r.right,r.top+width};if(!FillRect(dc,&q,hi))return FALSE;}
+    if(flags&right){RECT q={r.right-width,r.top,r.right,r.bottom};if(!FillRect(dc,&q,lo))return FALSE;}
+    if(flags&bottom){RECT q={r.left,r.bottom-width,r.right,r.bottom};if(!FillRect(dc,&q,lo))return FALSE;}
+    if(flags&adjust){if(flags&left)rect->left+=width;if(flags&top)rect->top+=width;if(flags&right)rect->right-=width;if(flags&bottom)rect->bottom-=width;}
+    return TRUE;
+}
+
 USER32_API DWORD MsgWaitForMultipleObjects(DWORD count, const HANDLE *handles,
     BOOL all, DWORD timeout, DWORD mask)
 {
@@ -125,6 +143,27 @@ USER32_API DWORD MsgWaitForMultipleObjects(DWORD count, const HANDLE *handles,
     }
     if (!count) { Sleep(timeout); return 258; }
     return WaitForMultipleObjects(count, wait, all, timeout);
+}
+
+USER32_API DWORD MsgWaitForMultipleObjectsEx(DWORD count, const HANDLE *handles,
+    DWORD timeout, DWORD mask, DWORD flags)
+{
+    if (count > 63 || (count && !handles) || (flags & ~7u)) {
+        SetLastError(87); return (DWORD)-1;
+    }
+    HANDLE wait[64];
+    for (DWORD i=0;i<count;i++) wait[i]=handles[i];
+    BOOL has_input=(mask!=0);
+    if (has_input) {
+        HANDLE input=(HANDLE)(UINT_PTR)NtUserCallOneParam(mask,0x32);
+        if (!input) { SetLastError(8); return (DWORD)-1; }
+        wait[count++]=input;
+    }
+    DWORD result;
+    if (!count) { Sleep(timeout); result=258; }
+    else result=WaitForMultipleObjectsEx(count,wait,(flags&1)!=0,timeout,(flags&2)!=0);
+    if (has_input && result==0x80+count-1) return 0xC0+count-1;
+    return result;
 }
 
 USER32_API WORD TileWindows(HWND parent, UINT flags, const RECT *rect,

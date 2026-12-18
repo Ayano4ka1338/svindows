@@ -354,6 +354,12 @@ __declspec(dllexport) long long _get_osfhandle(int fd)
                                                     : STD_OUTPUT_HANDLE);
     return (long long)(ULONGLONG)GetStdHandle(which);
 }
+__declspec(dllexport) int _open_osfhandle(long long handle, int flags)
+{
+    (void)flags;if(!handle)return -1;
+    for(int fd=3;fd<64;fd++)if(!g_crt_fds[fd]){g_crt_fds[fd]=(HANDLE)(ULONGLONG)handle;return fd;}
+    return -1;
+}
 
 __declspec(dllexport) int _write(int fd, const void *buffer, unsigned count)
 {
@@ -378,9 +384,88 @@ __declspec(dllexport) int fputs(const char *s, FILE *stream)
     return _write(fd, s, n) == (int)n ? 0 : EOF;
 }
 
-/* MSVCRT's wide formatter is used by inbox tools for paths and resource keys.
- * This compact implementation covers strings, characters, signed/unsigned
- * integers, hexadecimal values, field width and zero padding. */
+/* Format fixed-point binary64 using its exact decimal digits before rounding.
+ * The longest significand occurs at scale 1074 and fits in 768 digits. */
+static SIZE_T wide_fixed(WCHAR *out, SIZE_T capacity, SIZE_T n, double number,
+                         int width, int precision, WCHAR pad, BOOL left,
+                         BOOL alternate, BOOL force_sign, BOOL space_sign,
+                         BOOL uppercase)
+{
+    union { double number; unsigned long long bits; } value = {number};
+    unsigned exponent = (unsigned)(value.bits >> 52) & 0x7ff;
+    unsigned long long significand = value.bits & ((1ULL << 52) - 1);
+    WCHAR sign = value.bits >> 63 ? '-' : force_sign ? '+' : space_sign ? ' ' : 0;
+    if (precision < 0) precision = 6;
+    unsigned char digits[768] = {0};
+    int used = 1, scale = 0;
+    const WCHAR *special = 0;
+    if (exponent == 0x7ff) {
+        special = significand ? (uppercase ? L"NAN" : L"nan")
+                              : (uppercase ? L"INF" : L"inf");
+        pad = ' ';
+    } else {
+        int power = exponent ? (int)exponent - 1075 : -1074;
+        if (exponent) significand |= 1ULL << 52;
+        if (significand) {
+            used = 0;
+            for (; significand; significand /= 10)
+                digits[used++] = (unsigned char)(significand % 10);
+            scale = power < 0 ? -power : 0;
+            int factor = power < 0 ? 5 : 2;
+            for (int i = 0; i < (power < 0 ? -power : power); ++i) {
+                int carry = 0;
+                for (int j = 0; j < used; ++j) {
+                    int product = digits[j] * factor + carry;
+                    digits[j] = (unsigned char)(product % 10);
+                    carry = product / 10;
+                }
+                if (carry) digits[used++] = (unsigned char)carry;
+            }
+        }
+        int drop = scale - precision;
+        if (drop > 0 && drop <= used) {
+            int round = digits[drop - 1];
+            BOOL any_lower = 0;
+            for (int i = 0; i < drop - 1; ++i) any_lower |= digits[i] != 0;
+            if (round > 5 || (round == 5 &&
+                (any_lower || (drop < used && (digits[drop] & 1))))) {
+                int i = drop;
+                while (i < used && digits[i] == 9) digits[i++] = 0;
+                if (i == used) digits[used++] = 0;
+                ++digits[i];
+            }
+        }
+    }
+
+    int whole = used > scale ? used - scale : 1;
+    SIZE_T text_size = special ? 3 : (SIZE_T)whole + precision + (precision || alternate);
+    SIZE_T field_size = text_size + (sign != 0);
+    int fill = width > 0 && (SIZE_T)width > field_size ? width - (int)field_size : 0;
+#define WIDE_FIXED_PUT(ch) do { if (n + 1 < capacity) out[n] = (ch); ++n; } while (0)
+    if (sign && !left && pad == '0') {
+        WIDE_FIXED_PUT(sign);
+        sign = 0;
+    }
+    if (!left) for (int i = 0; i < fill; ++i) WIDE_FIXED_PUT(pad);
+    if (sign) WIDE_FIXED_PUT(sign);
+    if (special) {
+        for (int i = 0; i < 3; ++i) WIDE_FIXED_PUT(special[i]);
+    } else {
+        for (int i = whole - 1; i >= 0; --i) {
+            int index = scale + i;
+            WIDE_FIXED_PUT((WCHAR)('0' + (index < used ? digits[index] : 0)));
+        }
+        if (precision || alternate) WIDE_FIXED_PUT('.');
+        for (int i = 0; i < precision; ++i) {
+            int index = scale - i - 1;
+            WIDE_FIXED_PUT((WCHAR)('0' + (index >= 0 && index < used ? digits[index] : 0)));
+        }
+    }
+    if (left) for (int i = 0; i < fill; ++i) WIDE_FIXED_PUT(' ');
+#undef WIDE_FIXED_PUT
+    return n;
+}
+
 __declspec(dllexport) int _vsnwprintf(WCHAR *out, SIZE_T count,
                                       const WCHAR *fmt,
                                       __builtin_va_list ap)
@@ -409,11 +494,12 @@ __declspec(dllexport) int _vsnwprintf(WCHAR *out, SIZE_T count,
         int left_align = 0;
         int force_sign = 0;
         int space_sign = 0;
+        int alternate = 0;
         for (;;) {
             if (*p == '-') { left_align = 1; p++; continue; }
             if (*p == '+') { force_sign = 1; p++; continue; }
             if (*p == ' ') { space_sign = 1; p++; continue; }
-            if (*p == '#') { p++; continue; }
+            if (*p == '#') { alternate = 1; p++; continue; }
             if (*p == '0') { pad = '0'; p++; continue; }
             break;
         }
@@ -475,6 +561,12 @@ __declspec(dllexport) int _vsnwprintf(WCHAR *out, SIZE_T count,
             WCHAR c = (WCHAR)__builtin_va_arg(ap, int);
             if (n + 1 < count) out[n] = c;
             n++;
+            continue;
+        }
+        if (*p == 'f' || *p == 'F') {
+            double number = __builtin_va_arg(ap, double);
+            n = wide_fixed(out, count, n, number, width, precision, pad,
+                           left_align, alternate, force_sign, space_sign, *p == 'F');
             continue;
         }
 

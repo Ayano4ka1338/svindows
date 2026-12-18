@@ -6,6 +6,8 @@
 
 #define USER_MAX_CLASSES 64
 
+static BOOLEAN W32kMessageOnly(UINT16 slot);
+
 static BOOLEAN W32kWindowLocalRect(UINT16 slot, INT32 *x, INT32 *y,
                                     UINT32 *width, UINT32 *height);
 
@@ -46,7 +48,6 @@ static UINT64 NtUserRegisterClassExWOW(UINT64 *a)
     PKTHREAD caller = KeGetCurrentThread();
     if (!caller || !caller->Process || !wcex ||
         !MmProbeForRead((UINT64)wcex, 80)) return 0;
-
     KeTrace("[user] RegisterClassExWOW(wcex=%p, name_ustr=%p, fnid=%lu, "
           "flags=%lx)\n", (void *)wcex, (void *)ustr,
           (unsigned long)(UINT32)a[3], (unsigned long)(UINT32)a[4]);
@@ -70,7 +71,6 @@ static UINT64 NtUserRegisterClassExWOW(UINT64 *a)
         KeLog("[user] RegisterClassExWOW: no usable class name\n");
         return 0;
     }
-
     /* Re-registration returns the existing class atom. */
     for (int i = 0; i < USER_MAX_CLASSES; i++)
         if (g_user_classes[i].Used && g_user_classes[i].Process == caller->Process &&
@@ -390,6 +390,15 @@ static UINT64 NtUserSetWindowLong(UINT64 *a)
         return (UINT64)old;
     return 0;
 }
+static UINT64 KiWindowProcOf(UINT64 hwnd);
+static UINT64 NtUserGetWindowLong(UINT64 *a)
+{
+    UINT16 slot = (UINT16)(a[0] & 0xffff);
+    if (!KiUserWindowValid(a[0], TRUE)) return 0;
+    if ((INT32)a[1] == -4) return KiWindowProcOf(a[0]);
+    if ((INT32)a[1] == -16) return W32kWindowStyle(slot);
+    return 0;
+}
 /* ------------------------------------------------------------------ */
 /* Screen composition lives in UserScreen.inc: z-order, frames, pointer */
 /* ------------------------------------------------------------------ */
@@ -401,9 +410,11 @@ static UINT64 NtUserSetWindowLong(UINT64 *a)
 
 #define WINPAINT_SLOTS    128
 
+
 static UINT64 NtUserShowWindow(UINT64 *a)
 {
     if (!KiUserWindowValid(a[0], TRUE)) return 0;
+    if (W32kMessageOnly((UINT16)a[0])) return 0;
     UINT16 slot = (UINT16)(a[0] & 0xFFFF);
     UINT32 cmd = (UINT32)a[1] & 0xF;
     if (slot && slot < WINPAINT_SLOTS) {
@@ -428,6 +439,25 @@ static UINT64 NtUserShowWindow(UINT64 *a)
     return 1;
 }
 
+static BOOLEAN W32kApplyWindowGeometry(UINT64 hwnd, INT32 x, INT32 y,
+                                       UINT32 width, UINT32 height);
+static void W32kSendWindowMessage(UINT16 slot, UINT32 message, UINT64 wparam,
+                                  INT64 lparam);
+static BOOLEAN KiSendResizeToWindowProc(UINT64 hwnd, INT64 size);
+typedef struct {
+    UINT64 Window, InsertAfter;
+    INT32 X, Y, Width, Height;
+    UINT32 Flags;
+} USER_WINDOW_POS;
+static BOOLEAN KiSendWindowPosition(const USER_WINDOW_POS *position, BOOLEAN resized);
+
+static INT64 KiWindowSizeParam(UINT16 slot)
+{
+    INT32 x, y, width, height;
+    W32kClientOrigin(slot, &x, &y, &width, &height);
+    return (UINT32)(((UINT32)(UINT16)height << 16) | (UINT16)width);
+}
+
 static UINT64 NtUserSetWindowPos(UINT64 *a)
 {
     if (!KiUserWindowValid(a[0], TRUE)) return 0;
@@ -435,6 +465,8 @@ static UINT64 NtUserSetWindowPos(UINT64 *a)
      * cx, cy, flags). SWP_NOSIZE=0x1, SWP_NOMOVE=0x2, SWP_NOZORDER=0x4,
      * SWP_NOREDRAW=0x8, SWP_SHOWWINDOW=0x40, SWP_HIDEWINDOW=0x80. */
     UINT32 flags = (UINT32)a[6];
+    if (W32kMessageOnly((UINT16)a[0]))
+        flags &= ~0xc0u; /* Message-only windows have no visibility state. */
     UINT16 slot = (UINT16)(a[0] & 0xFFFF);
 
     /* Visibility lives in the shared window record, which is what
@@ -456,16 +488,27 @@ static UINT64 NtUserSetWindowPos(UINT64 *a)
      * request only changes what it names, so the rest is read back first. */
     INT32 x = 0, y = 0;
     UINT32 w = 0, h = 0;
+    BOOLEAN notify_resize = FALSE, notify_position = FALSE;
     if (W32kWindowLocalRect(slot, &x, &y, &w, &h)) {
         /* W32kWindowRect is in screen coordinates for GetWindowRect. The
          * stored coordinates passed to W32kMoveWindow are parent-client
          * coordinates for child windows, so SWP_NOMOVE must preserve the
          * window record's local position instead of round-tripping screen
          * coordinates through it. */
-        if (!(flags & 0x2)) { x = (INT32)a[2]; y = (INT32)a[3]; }
-        if (!(flags & 0x1)) { w = (UINT32)a[4]; h = (UINT32)a[5]; }
-        W32kMoveWindow(a[0], x, y, w, h);
+        if (!(flags & 0x2)) {
+            notify_position |= x != (INT32)a[2] || y != (INT32)a[3];
+            x = (INT32)a[2];
+            y = (INT32)a[3];
+        }
+        if (!(flags & 0x1)) {
+            notify_position |= w != (UINT32)a[4] || h != (UINT32)a[5];
+            w = (UINT32)a[4];
+            h = (UINT32)a[5];
+        }
+        notify_resize = W32kApplyWindowGeometry(a[0], x, y, w, h);
     }
+    if (notify_resize && !(flags & 0x8))
+        KiUserInvalidateWindow(slot);
     /* Keep compositor visibility in step with the shared style bits. */
     if (flags & 0x80) W32kShowWindow(a[0], 0);
     else if (flags & 0x40) W32kShowWindow(a[0], 5);
@@ -475,10 +518,25 @@ static UINT64 NtUserSetWindowPos(UINT64 *a)
      * window has to repaint. SWP_NOREDRAW (0x8) is the caller opting out. */
     if (!(flags & 0x8) && (flags & 0x40 || !(flags & 0x3)))
         KiUserInvalidateWindow(slot);
-    KeTrace("[user] SetWindowPos(HWND %p after %p, %ld,%ld %lux%lu, flags 0x%lx)\n",
+    KeTrace("[wpos] hwnd=%p after=%p rect=%ld,%ld %lux%lu flags=0x%lx\n",
           (void *)a[0], (void *)a[1], (long)(INT32)a[2], (long)(INT32)a[3],
           (unsigned long)(UINT32)a[4], (unsigned long)(UINT32)a[5],
           (unsigned long)flags);
+    if (notify_position || (flags & 0xe0) || !(flags & 0x4)) {
+        USER_WINDOW_POS position = {a[0], a[1], x, y, (INT32)w, (INT32)h, flags};
+        /* Window procedures use the position notification to update cached
+         * layout before they handle the corresponding WM_SIZE. */
+        if (KiSendWindowPosition(&position, notify_resize))
+            return 1;
+    }
+    if (notify_resize) {
+        INT64 size = KiWindowSizeParam(slot);
+        /* A same-thread resize must be delivered before the caller can lay
+         * out the same child again. Queuing it exposes stale dimensions. */
+        if (KiSendResizeToWindowProc(a[0], size))
+            return 1;
+        W32kSendWindowMessage(slot, 0x0005, 0, size);
+    }
     return 1;
 }
 
@@ -558,6 +616,22 @@ static UINT64 NtUserUpdateWindow(UINT64 *a)
 }
 static UINT64 NtUserPostMessage(UINT64 *a)
 {
+    if ((UINT32)a[1] == 0x0012) {
+        const char *mod = 0;
+        UINT64 base = 0, ret = 0;
+        if (MmProbeForRead(g_service_user_rsp, sizeof(UINT64)))
+            ret = *(volatile UINT64 *)g_service_user_rsp;
+        if (ret && LdrDescribeUserAddress(ret, &mod, &base))
+            KeLog("[user] PostQuitMessage exit_code=%lu tid=%lu from %s+0x%lx\n",
+                  (unsigned long)a[2],
+                  (unsigned long)(KeGetCurrentThread() ? KeGetCurrentThread()->ThreadId : 0),
+                  mod, (unsigned long)(ret - base));
+        else
+            KeLog("[user] PostQuitMessage exit_code=%lu tid=%lu caller=%p\n",
+                  (unsigned long)a[2],
+                  (unsigned long)(KeGetCurrentThread() ? KeGetCurrentThread()->ThreadId : 0),
+                  (void *)(ULONG_PTR)ret);
+    }
     return KiUserEnqueueMessage(a[0], (UINT32)a[1], a[2], (INT64)a[3],
                                 0, 0);
 }
@@ -568,6 +642,8 @@ static UINT64 NtUserPostMessage(UINT64 *a)
 #define CB_CONT_DESTROY_CHILDREN 4
 #define CB_CONT_DESTROY_FINAL    5
 #define CB_CONT_SIMPLE          3 /* hand the WndProc result to the caller */
+#define CB_CONT_RESIZE          6 /* return success to SetWindowPos */
+#define CB_CONT_WINDOWPOS_SIZE  7 /* WM_WINDOWPOSCHANGED followed by WM_SIZE */
 
 /* The kernel->user callback machinery is defined further down (it needs the
  * loader's stub arena); the message services here are its first users. */
@@ -611,6 +687,17 @@ static BOOLEAN KiSendToWindowProc(UINT64 hwnd, UINT32 message, UINT64 wparam,
         return FALSE;
     return KiStartUserCallback(proc, hwnd, message, wparam, (UINT64)lparam,
                                CB_CONT_SIMPLE, hwnd, message, (UINT64)lparam);
+}
+
+static BOOLEAN KiSendResizeToWindowProc(UINT64 hwnd, INT64 size)
+{
+    PKTHREAD caller = KeGetCurrentThread();
+    if (!caller || g_window_owner[(UINT16)hwnd] != caller->ThreadId)
+        return FALSE;
+    UINT64 proc = KiWindowProcOf(hwnd);
+    return proc && KiStartUserCallback(proc, hwnd, 0x0005, 0, (UINT64)size,
+                                        CB_CONT_RESIZE, hwnd, 0x0005,
+                                        (UINT64)size);
 }
 
 static UINT64 NtUserMessageCall(UINT64 *a)
@@ -776,7 +863,7 @@ static UINT64 NtUserGetAncestor(UINT64 *a)
 static UINT64 NtUserWaitMessage(UINT64 *a)
 {
     USER_MSG_LOCAL msg;
-    while (!KiUserTakeMessage(&msg, FALSE))
+    while (!KiUserTakeMessage(&msg, FALSE, 0, 0, 0))
         if (!KiUserWaitForInput()) return 0;
     return 1;
 }

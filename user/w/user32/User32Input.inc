@@ -1,11 +1,17 @@
 /* USER cursor handles, independent activation/focus, capture and queued key
  * state. win32k routes pointer input to child HWNDs without drawing a cursor. */
+extern void SetLastError(DWORD error);
 
 __declspec(dllimport) UINT64 NtUserSetCursor(HCURSOR cursor);
+__declspec(dllimport) UINT64 NtUserDestroyCursor(HCURSOR cursor);
 __declspec(dllimport) UINT64 NtUserSetFocus(HWND hwnd);
 __declspec(dllimport) UINT64 NtUserGetFocus(void);
 __declspec(dllimport) UINT64 NtUserSetCapture(HWND hwnd);
 __declspec(dllimport) UINT64 NtUserReleaseCapture(void);
+static HWND g_sv_capture_window;
+static DWORD g_sv_capture_thread;
+static RECT g_sv_clip_cursor_rect;
+static BOOL g_sv_cursor_clipped;
 
 USER32_API HCURSOR LoadCursorW(HINSTANCE instance, const WCHAR *name)
 {
@@ -21,6 +27,8 @@ USER32_API HCURSOR LoadCursorW(HINSTANCE instance, const WCHAR *name)
     resource.buffer = name;
     return (HCURSOR)(UINT_PTR)NtUserFindExistingCursorIcon(instance, &resource, NULL);
 }
+USER32_API BOOL DestroyCursor(HCURSOR cursor)
+{ return cursor && NtUserDestroyCursor(cursor)!=0; }
 
 USER32_API HCURSOR SetCursor(HCURSOR cursor)
 {
@@ -76,19 +84,52 @@ USER32_API HWND SetCapture(HWND hwnd)
     /* The window manager records the capture window and routes mouse messages
      * to it; the return value is that previous window, or NULL when there was
      * none. */
-    return (HWND)(UINT_PTR)NtUserSetCapture(hwnd);
+    HWND previous=(HWND)(UINT_PTR)NtUserSetCapture(hwnd);
+    if (hwnd) { g_sv_capture_window=hwnd; g_sv_capture_thread=GetCurrentThreadId(); }
+    return previous;
 }
 
 USER32_API BOOL ReleaseCapture(void)
 {
     /* TRUE when this thread's window actually held the capture, which is what
      * the previous-capture return value tells us. */
-    return NtUserReleaseCapture() != 0;
+    BOOL released=NtUserReleaseCapture() != 0;
+    if (released) { g_sv_capture_window=NULL; g_sv_capture_thread=0; }
+    return released;
+}
+
+USER32_API HWND GetCapture(void)
+{ return g_sv_capture_thread==GetCurrentThreadId()?g_sv_capture_window:NULL; }
+USER32_API BOOL ClipCursor(const RECT *rect)
+{
+    if(!rect){g_sv_cursor_clipped=FALSE;return TRUE;}
+    if(rect->left>=rect->right||rect->top>=rect->bottom){SetLastError(87);return FALSE;}
+    g_sv_clip_cursor_rect=*rect;g_sv_cursor_clipped=TRUE;return TRUE;
+}
+USER32_API BOOL GetClipCursor(RECT *rect)
+{
+    if(!rect){SetLastError(87);return FALSE;}
+    if(g_sv_cursor_clipped)*rect=g_sv_clip_cursor_rect;
+    else *rect=(RECT){0,0,GetSystemMetrics(0),GetSystemMetrics(1)};
+    return TRUE;
 }
 
 USER32_API short GetKeyState(int key)
 {
     return (short)NtUserGetKeyState(key);
+}
+
+USER32_API BOOL GetKeyboardState(BYTE *keys)
+{
+    if (!keys) {
+        SetLastError(87);
+        return FALSE;
+    }
+    for (int key = 0; key < 256; ++key) {
+        unsigned short state = (unsigned short)GetKeyState(key);
+        keys[key] = (BYTE)(((state >> 8) & 0x80u) | (state & 1u));
+    }
+    return TRUE;
 }
 
 __declspec(dllimport) UINT64 SvNtUserIsIconic(HWND hwnd);
@@ -147,6 +188,103 @@ USER32_API BOOL UnhookWinEvent(HANDLE hook)
     return FALSE;
 }
 
+typedef LRESULT (*SV_CBT_PROC)(int, WPARAM, LPARAM);
+__declspec(dllimport) DWORD TlsAlloc(void);
+__declspec(dllimport) void *TlsGetValue(DWORD);
+__declspec(dllimport) BOOL TlsSetValue(DWORD, void *);
+
+enum { SV_WH_GETMESSAGE = 3, SV_WH_CALLWNDPROC, SV_WH_CBT };
+static struct { DWORD Slot; int State; } thread_hooks[3];
+/* MFC also installs a thread-local WH_MSGFILTER hook (id -1) while creating
+ * its main frame. Keep it separate from the three hooks dispatched by the
+ * message/window paths below. */
+static struct { DWORD Slot; int State; } msgfilter_hook;
+
+static SV_CBT_PROC sv_thread_hook(int type)
+{
+    if (type < SV_WH_GETMESSAGE || type > SV_WH_CBT) return NULL;
+    unsigned index = type - SV_WH_GETMESSAGE;
+    return __atomic_load_n(&thread_hooks[index].State, __ATOMIC_ACQUIRE) == 2
+        ? (SV_CBT_PROC)TlsGetValue(thread_hooks[index].Slot) : NULL;
+}
+
+static SV_CBT_PROC sv_cbt_proc(void)
+{
+    return sv_thread_hook(SV_WH_CBT);
+}
+
+USER32_API BOOL UnhookWindowsHookEx(HANDLE hook)
+{
+    if (hook && __atomic_load_n(&msgfilter_hook.State, __ATOMIC_ACQUIRE) == 2 &&
+        hook == TlsGetValue(msgfilter_hook.Slot))
+        return TlsSetValue(msgfilter_hook.Slot, NULL);
+    for (int type = SV_WH_GETMESSAGE; hook && type <= SV_WH_CBT; ++type)
+        if (hook == (HANDLE)sv_thread_hook(type))
+            return TlsSetValue(thread_hooks[type - SV_WH_GETMESSAGE].Slot, NULL);
+    SetLastError(6);
+    return FALSE;
+}
+USER32_API short GetAsyncKeyState(int virtual_key)
+{
+    (void)virtual_key;return 0;
+}
+USER32_API LRESULT CallNextHookEx(HANDLE hook,int code,WPARAM wparam,LPARAM lparam)
+{
+    (void)hook;(void)code;(void)wparam;(void)lparam;
+    return 0;
+}
+USER32_API HANDLE SetWindowsHookExW(int hook_id,void *procedure,HINSTANCE module,DWORD thread_id)
+{
+    (void)module; /* The procedure is called in the installing process. */
+    if (hook_id == -1) {
+        if (thread_id != GetCurrentThreadId() || !procedure) {
+            SetLastError(thread_id != GetCurrentThreadId() ? 50 : 87);
+            return NULL;
+        }
+        if (__sync_bool_compare_and_swap(&msgfilter_hook.State, 0, 1)) {
+            DWORD slot = TlsAlloc();
+            msgfilter_hook.Slot = slot;
+            __atomic_store_n(&msgfilter_hook.State,
+                             slot == 0xffffffffu ? 3 : 2, __ATOMIC_RELEASE);
+        }
+        int state;
+        while ((state = __atomic_load_n(&msgfilter_hook.State,
+                                        __ATOMIC_ACQUIRE)) == 1)
+            __asm__ volatile("pause");
+        if (state != 2 || TlsGetValue(msgfilter_hook.Slot) ||
+            !TlsSetValue(msgfilter_hook.Slot, procedure)) {
+            SetLastError(8);
+            return NULL;
+        }
+        return procedure;
+    }
+    if (hook_id < SV_WH_GETMESSAGE || hook_id > SV_WH_CBT ||
+        thread_id != GetCurrentThreadId()) {
+        SetLastError(50);
+        return NULL;
+    }
+    if (!procedure) {
+        SetLastError(87);
+        return NULL;
+    }
+    unsigned index = hook_id - SV_WH_GETMESSAGE;
+    if (__sync_bool_compare_and_swap(&thread_hooks[index].State, 0, 1)) {
+        DWORD slot = TlsAlloc();
+        thread_hooks[index].Slot = slot;
+        __atomic_store_n(&thread_hooks[index].State, slot == 0xffffffffu ? 3 : 2,
+                         __ATOMIC_RELEASE);
+    }
+    int state;
+    while ((state = __atomic_load_n(&thread_hooks[index].State, __ATOMIC_ACQUIRE)) == 1)
+        __asm__ volatile("pause");
+    if (state != 2 || sv_thread_hook(hook_id) ||
+        !TlsSetValue(thread_hooks[index].Slot, procedure)) {
+        SetLastError(8);
+        return NULL;
+    }
+    return procedure;
+}
+
 USER32_API BOOL IsWinEventHookInstalled(DWORD event)
 {
     (void)event;
@@ -201,3 +339,106 @@ USER32_API BOOL HideCaret(HWND window)
 { (void)window; SetLastError(50); return FALSE; }
 USER32_API BOOL SetCaretPos(int x, int y)
 { (void)x; (void)y; SetLastError(50); return FALSE; }
+USER32_API BOOL GetCaretPos(POINT *point)
+{ (void)point; SetLastError(50); return FALSE; }
+
+/* Gesture configuration is per HWND. Touch input delivery itself is not
+ * implemented yet; retaining the documented configuration still lets apps
+ * query their own settings and keeps invalid requests from appearing to work. */
+typedef struct { DWORD dwID, dwWant, dwBlock; } SV_GESTURECONFIG;
+typedef struct { HWND Window; DWORD Want[8], Block[8]; BOOL Used; } SV_GESTURE_STATE;
+static SV_GESTURE_STATE g_sv_gestures[128];
+
+static SV_GESTURE_STATE *sv_gesture_state(HWND hwnd, BOOL create)
+{
+    SV_GESTURE_STATE *empty = 0;
+    for (UINT i=0;i<128;i++) {
+        if (g_sv_gestures[i].Used && g_sv_gestures[i].Window == hwnd)
+            return &g_sv_gestures[i];
+        if (!g_sv_gestures[i].Used && !empty) empty=&g_sv_gestures[i];
+    }
+    if (create && hwnd && empty) {
+        *empty=(SV_GESTURE_STATE){0}; empty->Window=hwnd; empty->Used=TRUE;
+        return empty;
+    }
+    return 0;
+}
+
+USER32_API BOOL SetGestureConfig(HWND hwnd, DWORD reserved, UINT count,
+                                 SV_GESTURECONFIG *config, UINT cbSize)
+{
+    if (reserved || !hwnd || (count && !config) ||
+        cbSize != sizeof(SV_GESTURECONFIG) || count > 8) {
+        SetLastError(87); return FALSE;
+    }
+    SV_GESTURE_STATE *state=sv_gesture_state(hwnd,TRUE);
+    if (!state) { SetLastError(8); return FALSE; }
+    for (UINT i=0;i<count;i++) {
+        DWORD id=config[i].dwID, valid=0;
+        if (id==0) valid=1;
+        else if (id==3 || id==5 || id==6 || id==7) valid=1;
+        else if (id==4) valid=0x1f;
+        else { SetLastError(87); return FALSE; }
+        if ((config[i].dwWant|config[i].dwBlock)&~valid ||
+            (config[i].dwWant&config[i].dwBlock)) {
+            SetLastError(87); return FALSE;
+        }
+    }
+    for (UINT i=0;i<count;i++) {
+        DWORD id=config[i].dwID;
+        if (!id) { for(UINT j=1;j<8;j++){state->Want[j]=config[i].dwWant;state->Block[j]=config[i].dwBlock;} }
+        else {state->Want[id]=config[i].dwWant;state->Block[id]=config[i].dwBlock;}
+    }
+    return TRUE;
+}
+
+typedef struct { HWND Window; DWORD Flags; BOOL Used; } SV_TOUCH_WINDOW;
+static SV_TOUCH_WINDOW g_sv_touch_windows[128];
+
+USER32_API BOOL RegisterTouchWindow(HWND hwnd, ULONG flags)
+{
+    if (!hwnd || (flags & ~3u)) { SetLastError(87); return FALSE; }
+    SV_TOUCH_WINDOW *free_slot=0;
+    for (UINT i=0;i<128;i++) {
+        if (g_sv_touch_windows[i].Used && g_sv_touch_windows[i].Window==hwnd) {
+            SetLastError(1419); return FALSE; /* ERROR_ALREADY_REGISTERED */
+        }
+        if (!g_sv_touch_windows[i].Used && !free_slot) free_slot=&g_sv_touch_windows[i];
+    }
+    if (!free_slot) { SetLastError(8); return FALSE; }
+    free_slot->Window=hwnd; free_slot->Flags=flags; free_slot->Used=TRUE;
+    return TRUE;
+}
+
+USER32_API BOOL UnregisterTouchWindow(HWND hwnd)
+{
+    for (UINT i=0;i<128;i++) if (g_sv_touch_windows[i].Used &&
+        g_sv_touch_windows[i].Window==hwnd) {
+        g_sv_touch_windows[i]=(SV_TOUCH_WINDOW){0}; return TRUE;
+    }
+    SetLastError(87); return FALSE;
+}
+
+USER32_API BOOL IsTouchWindow(HWND hwnd, ULONG *flags)
+{
+    for (UINT i=0;i<128;i++) if (g_sv_touch_windows[i].Used &&
+        g_sv_touch_windows[i].Window==hwnd) {
+        if (flags) *flags=g_sv_touch_windows[i].Flags;
+        return TRUE;
+    }
+    if (flags) *flags=0;
+    return FALSE;
+}
+
+USER32_API BOOL CloseTouchInputHandle(HANDLE input)
+{ (void)input; SetLastError(6); return FALSE; }
+
+typedef struct { LONG x, y; HANDLE hSource; DWORD dwID, dwFlags, dwMask;
+    DWORD dwTime; ULONG_PTR dwExtraInfo; DWORD cxContact, cyContact;
+} SV_TOUCHINPUT;
+USER32_API BOOL GetTouchInputInfo(HANDLE input, UINT count,
+                                  SV_TOUCHINPUT *contacts, int size)
+{
+    (void)count; (void)contacts; (void)size; (void)input;
+    SetLastError(6); return FALSE;
+}

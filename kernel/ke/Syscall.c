@@ -373,6 +373,14 @@ static UINT64 NtContinue(UINT64 *a)
 {
     if (!MmProbeForRead(a[0], 256))
         return (UINT64)STATUS_ACCESS_VIOLATION;
+    UINT64 *resume = (UINT64 *)a[0];
+    static UINT32 continue_trace_count;
+    UINT32 trace_index = __sync_fetch_and_add(&continue_trace_count, 1);
+    if (trace_index < 32 || (trace_index & 0x3ffu) == 0)
+        KeLog("[exc] NtContinue #%lu RIP=%p RSP=%p R13=%p\n",
+              (unsigned long)trace_index,
+              (void *)(ULONG_PTR)resume[31], (void *)(ULONG_PTR)resume[19],
+              (void *)(ULONG_PTR)resume[28]);
     PKTHREAD thread = KeGetCurrentThread();
     if (thread) {
         thread->ExceptionActive = FALSE;
@@ -465,6 +473,8 @@ static UINT64 NtAllocateVirtualMemory(UINT64 *a)
         return (UINT64)STATUS_INVALID_PARAMETER;
 
     UINT64 requested = (UINT64)*base_ptr;
+    if (!requested && allocation_type == MEM_COMMIT)
+        allocation_type |= MEM_RESERVE;
     UINT64 base = requested ? PAGE_ALIGN(requested) : 0;
     /* The unaligned prefix belongs to the requested interval as well. */
     if (requested && *size_ptr > MM_USER_MAX - (requested & PAGE_MASK) - PAGE_MASK)
@@ -476,22 +486,26 @@ static UINT64 NtAllocateVirtualMemory(UINT64 *a)
             base = (process->UserAllocationNext + 0xffff) & ~0xffffULL;
         if (base >= MM_USER_MAX || size > MM_USER_MAX - base)
             return (UINT64)STATUS_INVALID_PARAMETER;
-        if (MiFindRegion(process, base, size))
+        if (MiFindRegion(process, base, size)) {
             return (UINT64)STATUS_CONFLICTING_ADDRESSES;
+        }
         for (ULONG i = 0; i < MM_MAX_PROCESS_REGIONS; i++) {
             PMM_PROCESS_REGION other = &process->VmRegions[i];
             if (other->InUse && base < other->Base + other->ReserveSize &&
-                other->Base < base + size)
+                other->Base < base + size) {
                 return (UINT64)STATUS_CONFLICTING_ADDRESSES;
+            }
         }
         /* Loader images, PEB/TEB and stacks are not yet VAD-backed. Their
          * mapped frames still must never be overwritten by a new reservation. */
         for (UINT64 va = base; va < base + size; va += PAGE_SIZE)
-            if (MmGetPhysicalAddress(va) != MM_INVALID_PHYS)
+            if (MmGetPhysicalAddress(va) != MM_INVALID_PHYS) {
                 return (UINT64)STATUS_CONFLICTING_ADDRESSES;
+            }
         region = MiAllocateRegionSlot(process);
-        if (!region)
+        if (!region) {
             return (UINT64)STATUS_NO_MEMORY;
+        }
         memset(region, 0, sizeof(*region));
         region->Base = base;
         region->ReserveSize = size;
@@ -503,8 +517,9 @@ static UINT64 NtAllocateVirtualMemory(UINT64 *a)
             process->UserAllocationNext = base + size;
     } else {
         region = MiFindRegion(process, base, size);
-        if (!region)
+        if (!region) {
             return (UINT64)STATUS_CONFLICTING_ADDRESSES;
+        }
     }
 
     if (allocation_type & MEM_COMMIT) {
@@ -512,14 +527,16 @@ static UINT64 NtAllocateVirtualMemory(UINT64 *a)
         for (UINT64 va = base; va < base + size; va += PAGE_SIZE)
             if (MmGetPhysicalAddress(va) == MM_INVALID_PHYS)
                 missing++;
-        if (missing > MmFreePageCount())
+        if (missing > MmFreePageCount()) {
             return (UINT64)STATUS_NO_MEMORY;
+        }
         for (UINT64 va = base; va < base + size; va += PAGE_SIZE) {
             if (MmGetPhysicalAddress(va) != MM_INVALID_PHYS)
                 continue;
             UINT64 pa = MmAllocatePage();
-            if (pa == MM_INVALID_PHYS)
+            if (pa == MM_INVALID_PHYS) {
                 return (UINT64)STATUS_NO_MEMORY;
+            }
             if (!MmMapPage(va, pa, MiProtectionFlags(protect))) {
                 MmFreePages(pa, 1);
                 return (UINT64)STATUS_NO_MEMORY;
@@ -607,6 +624,16 @@ static UINT64 NtDelayExecution(UINT64 *a)
         &timer.Header, ~(UINT64)0, (BOOLEAN)(a[0] != 0));
     KeCancelTimer(&timer);
     return (UINT64)status;
+}
+
+static UINT64 NtYieldExecution(UINT64 *a)
+{
+    (void)a;
+    PKTHREAD thread = KeGetCurrentThread();
+    if (!thread) return 0x40000024u; /* STATUS_NO_YIELD_PERFORMED */
+    ULONG previous = thread->ContextSwitches;
+    KeYield();
+    return thread->ContextSwitches != previous ? STATUS_SUCCESS : 0x40000024u;
 }
 
 /*
@@ -1100,6 +1127,7 @@ static KI_SERVICE KiServiceTable[SVINDOWS_MAX_SYSCALL];
 #define SN_NtUserCallTwoParam           0x102D
 #define SN_NtUserSetWindowLong          0x105E
 #define SN_NtUserSetWindowLongPtr       0x1471
+#define SN_NtUserGetWindowLongPtr       0x1F21
 #define SN_NtUserChangeWindowMessageFilterEx 0x134A
 #define SN_NtUserGetObjectInformation     0x106E
 #define SN_NtUserRegisterHotKey           0x1403
@@ -1333,6 +1361,7 @@ void KiInitializeServiceTable(void)
     KiServiceTable[0x1F21] = SvNtProcessorCounterQuery;
     KiServiceTable[SN_NtUserSetWindowLong] = NtUserSetWindowLong;
     KiServiceTable[SN_NtUserSetWindowLongPtr] = NtUserSetWindowLong;
+    KiServiceTable[SN_NtUserGetWindowLongPtr] = NtUserGetWindowLong;
     KiServiceTable[SN_NtUserChangeWindowMessageFilterEx] =
         NtUserChangeWindowMessageFilterEx;
     KiServiceTable[SN_NtUserValidateRect] = NtUserValidateRect;
@@ -1365,6 +1394,14 @@ void KiInitializeServiceTable(void)
     KiServiceTable[SN_NtGdiGetTextExtent] = NtGdiGetTextExtent;
     KiServiceTable[SN_NtGdiGetTextExtentExW] = NtGdiGetTextExtentExW;
     KiServiceTable[SN_NtGdiSetPixel] = NtGdiSetPixel;
+    KiServiceTable[0x1F22] = SvNtGdiGetPixel;
+    KiServiceTable[0x1F23] = SvNtGdiFloodFill;
+    KiServiceTable[0x1F24] = SvNtGdiSaveDC;
+    KiServiceTable[0x1F25] = SvNtGdiRestoreDC;
+    KiServiceTable[0x1F26] = SvNtGdiTransparentBlt;
+    KiServiceTable[0x1F27] = SvNtUserChildWindowFromPointEx;
+    KiServiceTable[0x1F28] = SvNtGdiAlphaBlend;
+    KiServiceTable[0x1F29] = NtYieldExecution;
     KiServiceTable[SN_NtGdiRectangle] = NtGdiRectangle;
     KiServiceTable[SN_NtGdiMoveTo] = NtGdiMoveTo;
     KiServiceTable[SN_NtGdiLineTo] = NtGdiLineTo;
