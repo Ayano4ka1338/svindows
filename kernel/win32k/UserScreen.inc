@@ -91,6 +91,58 @@ static UINT16 g_w32k_active;     /* foreground window slot, 0 = none       */
 static INT32 g_w32k_pointer_x, g_w32k_pointer_y;
 static UINT8 g_w32k_pointer_buttons;
 static BOOLEAN g_w32k_pointer_valid;
+static UINT32 g_w32k_double_click_time = 500;
+static struct {
+    UINT64 Window, Time, WParam;
+    UINT32 Message;
+    INT32 X, Y;
+} g_w32k_last_click;
+
+static UINT64 SvNtUserDoubleClickTime(UINT64 *a)
+{
+    if (!a[0]) return __atomic_load_n(&g_w32k_double_click_time, __ATOMIC_RELAXED);
+    UINT32 ms = (UINT32)a[1];
+    if (ms > 5000) ms = 5000;
+    __atomic_store_n(&g_w32k_double_click_time, ms ? ms : 500, __ATOMIC_RELAXED);
+    return 1;
+}
+
+/* Match Wine win32u/message.c's double-click translation using the desktop
+ * input stream and the registered window class. The desktop's double-click
+ * rectangle is four pixels wide and high (Serverinfo.c). */
+static UINT32 W32kMouseDownMessage(UINT16 slot, UINT32 message,
+                                  UINT64 wparam, INT32 x, INT32 y)
+{
+    UINT64 hwnd = KiUserWindowHandle(slot);
+    UINT64 now = KeGetTickCount() * 10;
+    USER_CLASS_LOCAL *cls = g_window_classes[slot];
+    if (cls && (cls->Style & 8 /* CS_DBLCLKS */) &&
+        g_w32k_last_click.Window == hwnd &&
+        g_w32k_last_click.Message == message &&
+        g_w32k_last_click.WParam == wparam &&
+        now - g_w32k_last_click.Time <
+            __atomic_load_n(&g_w32k_double_click_time, __ATOMIC_RELAXED) &&
+        x - g_w32k_last_click.X > -2 && x - g_w32k_last_click.X < 2 &&
+        y - g_w32k_last_click.Y > -2 && y - g_w32k_last_click.Y < 2) {
+        g_w32k_last_click.Message = 0;
+        return message + 2;
+    }
+    g_w32k_last_click.Window = hwnd;
+    g_w32k_last_click.Message = message;
+    g_w32k_last_click.WParam = wparam;
+    g_w32k_last_click.Time = now;
+    g_w32k_last_click.X = x;
+    g_w32k_last_click.Y = y;
+    return message;
+}
+
+static UINT8 g_w32k_async_keys[256];
+static struct {
+    UINT64 Window, Due;
+    INT32 X, Y;
+    UINT32 Milliseconds;
+} g_w32k_hover;
+
 static UINT16 g_w32k_input_root; /* explicit X11 event destination during dispatch */
 static UINT16 g_w32k_capture;    /* window holding the mouse capture       */
 static UINT16 g_w32k_drag;       /* caption drag keeps its owner across hit tests */
@@ -133,6 +185,16 @@ UINT32 W32kWindowStyle(UINT16 slot)
     if (g_w32k[slot].Minimized) style |= 0x20000000u;
     if (g_w32k[slot].Maximized) style |= 0x01000000u;
     return style;
+}
+
+static UINT32 W32kWindowExStyle(UINT16 slot)
+{
+    return W32kWindowExists(slot) ? g_w32k[slot].ExStyle : 0;
+}
+
+static void W32kSetExStyle(UINT16 slot, UINT32 style)
+{
+    if (W32kWindowExists(slot)) g_w32k[slot].ExStyle = style;
 }
 
 static UINT64 SvNtUserGetWindowStyle(UINT64 *arguments)
@@ -426,7 +488,7 @@ void W32kSetFocus(UINT64 hwnd)
     if (!W32kWindowExists(slot))
         slot = 0;
     UINT16 previous = W32kFocusWindow();
-    if (previous == slot)
+    if (previous == slot && g_w32k_active == W32kRootSlot(slot))
         return;
     W32kSetActive(W32kRootSlot(slot));
     g_w32k_focus = slot;
@@ -909,16 +971,15 @@ static BOOLEAN W32kApplyWindowGeometry(UINT64 hwnd, INT32 x, INT32 y,
     W32kComposeRect(damage_left - W32K_SHADOW_MARGIN, damage_top - W32K_SHADOW_MARGIN,
                     damage_right - damage_left + 2 * W32K_SHADOW_MARGIN,
                     damage_bottom - damage_top + 2 * W32K_SHADOW_MARGIN);
-    BOOLEAN notify_resize = resized && window->Visible;
     KiIrqRestore(flags);
-    return notify_resize;
+    return resized;
 }
 
 void W32kMoveWindow(UINT64 hwnd, INT32 x, INT32 y, UINT32 width, UINT32 height)
 {
     UINT16 slot = (UINT16)hwnd;
     if (W32kApplyWindowGeometry(hwnd, x, y, width, height)) {
-        W32kInvalidateWindow(slot);
+        if (g_w32k[slot].Visible) W32kInvalidateWindow(slot);
         INT32 cx, cy, cw, ch;
         W32kClientOrigin(slot, &cx, &cy, &cw, &ch);
         W32kSendWindowMessage(slot, W32K_WM_SIZE, 0,
@@ -967,7 +1028,7 @@ static void W32kShowWindowLocked(UINT64 hwnd, UINT32 command)
         g_w32k[slot].Minimized = FALSE;
         W32kInvalidateWindow(slot);
         W32kRaise(slot);
-        if (command != 4 && command != 8) {
+        if (command != 4 && command != 8 && !(g_w32k[slot].ExStyle & 0x08000000u)) {
             UINT16 focus = W32kWindowExists(g_w32k_focus) &&
                            W32kRootSlot(g_w32k_focus) == slot ? g_w32k_focus : slot;
             W32kSetFocus(KiUserWindowHandle(focus));
@@ -1131,7 +1192,48 @@ static void W32kHandleCaptionDrag(UINT16 slot)
     W32kMoveWindow(KiUserWindowHandle(slot), x, y, window->W, window->H);
 }
 
-static void W32kInputMouseMoved(INT32 x, INT32 y, UINT8 buttons)
+static UINT64 W32kHoverTicks(UINT32 milliseconds)
+{
+    return ((UINT64)milliseconds + 9) / 10;
+}
+
+static void W32kPollMouseHover(UINT64 now)
+{
+    if (!g_w32k_hover.Window || now < g_w32k_hover.Due) return;
+    UINT16 slot = W32kWindowAt(g_w32k_pointer_x, g_w32k_pointer_y);
+    UINT64 hwnd = g_w32k_hover.Window;
+    g_w32k_hover.Window = 0;
+    if (!slot || KiUserWindowHandle(slot) != hwnd) return;
+    BOOLEAN client = FALSE;
+    if (W32kHitTest(slot, g_w32k_pointer_x, g_w32k_pointer_y, &client) != W32K_PART_CLIENT)
+        return;
+    INT32 x, y, width, height;
+    W32kClientOrigin(slot, &x, &y, &width, &height);
+    W32kSendWindowMessage(slot, 0x02A1 /* WM_MOUSEHOVER */,
+                          W32kMouseWParam(g_w32k_pointer_buttons),
+                          W32kMouseLParam(g_w32k_pointer_x - x, g_w32k_pointer_y - y));
+}
+
+static void W32kUpdateAsyncKey(UINT8 key, BOOLEAN pressed)
+{
+    if (pressed) {
+        UINT8 state = __atomic_load_n(&g_w32k_async_keys[key], __ATOMIC_RELAXED);
+        while (!(state & 0x80) &&
+               !__atomic_compare_exchange_n(&g_w32k_async_keys[key], &state,
+                   0xc0, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    } else {
+        __atomic_fetch_and(&g_w32k_async_keys[key], 0x40, __ATOMIC_RELAXED);
+    }
+}
+
+static UINT64 SvNtUserGetAsyncKeyState(UINT64 *a)
+{
+    if (a[0] >= 256) return 0;
+    UINT8 state = __atomic_fetch_and(&g_w32k_async_keys[a[0]], 0x80, __ATOMIC_RELAXED);
+    return ((UINT32)(state & 0x80) << 8) | ((state & 0x40) >> 6);
+}
+
+static void W32kUpdatePointer(INT32 x, INT32 y, UINT8 buttons, BOOLEAN moved)
 {
     UINT16 slot = g_w32k_drag ? g_w32k_drag :
                   g_w32k_capture ? g_w32k_capture : W32kWindowAt(x, y);
@@ -1139,6 +1241,16 @@ static void W32kInputMouseMoved(INT32 x, INT32 y, UINT8 buttons)
     UINT8 part = slot ? W32kHitTest(slot, x, y, &in_client) : W32K_PART_NONE;
 
     UINT16 hovered = W32kWindowAt(x, y);
+    if (g_w32k_hover.Window) {
+        if (KiUserWindowHandle(hovered) != g_w32k_hover.Window) {
+            g_w32k_hover.Window = 0;
+        } else if (x < g_w32k_hover.X - 2 || x > g_w32k_hover.X + 2 ||
+                   y < g_w32k_hover.Y - 2 || y > g_w32k_hover.Y + 2) {
+            g_w32k_hover.X = x;
+            g_w32k_hover.Y = y;
+            g_w32k_hover.Due = KeGetTickCount() + W32kHoverTicks(g_w32k_hover.Milliseconds);
+        }
+    }
     for (UINT16 other = 1; other < W32K_SLOTS; ++other) {
         if (g_w32k[other].TrackLeave && hovered != other) {
             g_w32k[other].TrackLeave = FALSE;
@@ -1159,11 +1271,11 @@ static void W32kInputMouseMoved(INT32 x, INT32 y, UINT8 buttons)
         }
     }
 
-    if (slot && g_w32k[slot].Dragging) {
+    if (moved && slot && g_w32k[slot].Dragging) {
         W32kHandleCaptionDrag(slot);
         part = W32K_PART_CAPTION;
     }
-    if (slot && (part == W32K_PART_CLIENT || g_w32k_capture == slot)) {
+    if (moved && slot && (part == W32K_PART_CLIENT || g_w32k_capture == slot)) {
         INT32 cx, cy, cw, ch;
         W32kClientOrigin(slot, &cx, &cy, &cw, &ch);
         W32kSendWindowMessage(slot, W32K_WM_MOUSEMOVE, W32kMouseWParam(buttons),
@@ -1173,6 +1285,12 @@ static void W32kInputMouseMoved(INT32 x, INT32 y, UINT8 buttons)
 
 static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
 {
+    static const UINT8 mouse_keys[] = {1, 2, 4};
+    UINT8 transitions = buttons ^ g_w32k_pointer_buttons;
+    for (unsigned i = 0; i < sizeof(mouse_keys); ++i) {
+        UINT8 bit = 1u << i;
+        if (transitions & bit) W32kUpdateAsyncKey(mouse_keys[i], (buttons & bit) != 0);
+    }
     BOOLEAN pressed = (buttons & 1) && !(g_w32k_pointer_buttons & 1);
     BOOLEAN released = !(buttons & 1) && (g_w32k_pointer_buttons & 1);
     if (!g_w32k_pointer_valid) {
@@ -1185,6 +1303,7 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
     }
 
     INT32 old_x = g_w32k_pointer_x, old_y = g_w32k_pointer_y;
+    UINT8 changed = g_w32k_pointer_buttons ^ buttons;
     g_w32k_pointer_x = x;
     g_w32k_pointer_y = y;
 
@@ -1193,12 +1312,22 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
     BOOLEAN in_client = FALSE;
     UINT8 part = target ? W32kHitTest(target, x, y, &in_client)
                         : W32K_PART_NONE;
-
     if (pressed && target) {
+        UINT16 root = W32kRootSlot(target);
+        /* Wine's win32u sends WM_MOUSEACTIVATE before the button-down when
+         * the hit window belongs to an inactive top-level window. */
+        if (root && g_w32k_active != root &&
+            !(g_w32k[root].ExStyle & 0x08000000u)) {
+            UINT64 activate = ((UINT64)W32K_WM_LBUTTONDOWN << 16) |
+                              W32K_PART_CLIENT;
+            W32kSendWindowMessage(target, 0x0021 /* WM_MOUSEACTIVATE */,
+                                  KiUserWindowHandle(root), (INT64)activate);
+        }
         if (g_w32k[target].Kind == W32K_KIND_TOPLEVEL &&
             part != W32K_PART_NONE && part != W32K_PART_CLIENT) {
             W32kRaise(target);
-            if (g_w32k_active != target) W32kSetFocus(KiUserWindowHandle(target));
+            if (g_w32k_active != target && !(g_w32k[target].ExStyle & 0x08000000u))
+                W32kSetFocus(KiUserWindowHandle(target));
             if(part==W32K_PART_MENU){
                 W32kSendWindowMessage(target,W32K_WM_SYSCOMMAND,0xf090,W32kMouseLParam(x,y));
             } else if (part == W32K_PART_CAPTION) {
@@ -1230,9 +1359,14 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
              * its siblings paints its retained frame over every control it
              * contains; ordinary child activation must preserve sibling order. */
             UINT16 root = W32kRootSlot(target);
-            if (root && root != target) W32kRaise(root);
-            else W32kRaise(target);
-            W32kSetFocus(KiUserWindowHandle(target));
+            if (!g_w32k_capture) {
+                if (root) W32kRaise(root);
+                /* A mouse click activates the top-level window. Controls
+                 * decide whether to take keyboard focus in their own press
+                 * handler, so existing focus is preserved within the root. */
+                if (root && g_w32k_active != root && !(g_w32k[root].ExStyle & 0x08000000u))
+                    W32kSetFocus(KiUserWindowHandle(root));
+            }
         }
     }
 
@@ -1242,7 +1376,6 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
         g_w32k_drag = 0;
     }
 
-    UINT8 changed = g_w32k_pointer_buttons ^ buttons;
     g_w32k_pointer_buttons = buttons;
 
     if (target && (changed & 7) &&
@@ -1254,13 +1387,19 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
             UINT8 bit = 1u << i;
             if (!(changed & bit)) continue;
             UINT32 msg = buttons & bit ? W32K_WM_LBUTTONDOWN : W32K_WM_LBUTTONUP;
-            W32kSendWindowMessage(target, msg + 3*i, W32kMouseWParam(buttons),
+            msg += 3*i;
+            UINT64 wparam = W32kMouseWParam(buttons);
+            if (buttons & bit) msg = W32kMouseDownMessage(target, msg, wparam, x, y);
+            W32kSendWindowMessage(target, msg, wparam,
                                   W32kMouseLParam(x - cx, y - cy));
         }
     }
 
-    W32kInputMouseMoved(x, y, buttons);
-    if (x != old_x || y != old_y) {
+    /* Button-only packets still update hover and chrome, but do not move
+     * the pointer or enqueue a second input event after the click. */
+    BOOLEAN moved = x != old_x || y != old_y;
+    W32kUpdatePointer(x, y, buttons, moved);
+    if (moved) {
         W32kPresentPointerArea(old_x, old_y);
         W32kPresentPointerArea(x, y);
     }
@@ -1349,6 +1488,7 @@ void W32kInputKey(UINT16 event, UINT16 character)
     else if (vk == 0x12) g_w32k_alt = !release;
     if (!vk)
         return;
+    W32kUpdateAsyncKey(vk, !release);
     UINT16 target = W32kFocusWindow();
     if (!target)
         return;
@@ -1375,14 +1515,26 @@ BOOLEAN W32kKeyboardOwner(void)
 
 /* --- services ------------------------------------------------------------ */
 
+static BOOLEAN W32kNotifyCaptureChanged(UINT64 previous, UINT64 next, UINT64 result)
+{
+    if (!previous || previous == next) return FALSE;
+    PKTHREAD caller = KeGetCurrentThread();
+    UINT16 slot = (UINT16)previous;
+    UINT64 proc = KiWindowProcOf(previous);
+    if (caller && proc && g_window_owner[slot] == caller->ThreadId &&
+        KiStartUserCallback(proc, previous, 0x0215 /* WM_CAPTURECHANGED */, 0,
+                            next, CB_CONT_CAPTURE, previous, 0x0215, result))
+        return TRUE;
+    W32kSendWindowMessage(slot, 0x0215, 0, (INT64)next);
+    return FALSE;
+}
+
 static UINT64 NtUserSetCapture(UINT64 *a)
 {
-    UINT64 previous = KiUserWindowHandle(g_w32k_capture);
-    g_w32k_capture = 0;
-    if (a[0] && KiUserWindowValid(a[0], TRUE))
-        g_w32k_capture = (UINT16)(a[0] & 0xFFFF);
-    if ((UINT16)previous && (UINT16)previous != g_w32k_capture)
-        W32kSendWindowMessage((UINT16)previous, 0x0215, 0, (INT64)KiUserWindowHandle(g_w32k_capture));
+    UINT64 next = a[0], previous = KiUserWindowHandle(g_w32k_capture);
+    if (next && !KiUserWindowValid(next, TRUE)) return 0;
+    g_w32k_capture = (UINT16)next;
+    if (W32kNotifyCaptureChanged(previous, next, previous)) return 0;
     return previous;
 }
 
@@ -1390,9 +1542,21 @@ static UINT64 NtUserReleaseCapture(UINT64 *a)
 {
     (void)a;
     UINT64 previous = KiUserWindowHandle(g_w32k_capture);
+    PKTHREAD caller = KeGetCurrentThread();
+    if (!previous || !caller || g_window_owner[(UINT16)previous] != caller->ThreadId)
+        return 0;
     g_w32k_capture = 0;
-    if ((UINT16)previous) W32kSendWindowMessage((UINT16)previous, 0x0215, 0, 0);
-    return previous;
+    if (W32kNotifyCaptureChanged(previous, 0, 1)) return 0;
+    return 1;
+}
+
+static UINT64 SvNtUserGetCapture(UINT64 *a)
+{
+    (void)a;
+    PKTHREAD caller = KeGetCurrentThread();
+    UINT16 slot = g_w32k_capture;
+    return caller && slot && g_window_owner[slot] == caller->ThreadId
+        ? KiUserWindowHandle(slot) : 0;
 }
 
 static UINT64 NtUserSetFocus(UINT64 *a)
@@ -1425,6 +1589,72 @@ static void W32kSetStyle(UINT16 slot, UINT32 style)
     BOOLEAN was_visible=g_w32k[slot].Visible;
     g_w32k[slot].Style=style;
     if(was_visible!=((style&WS_VISIBLE_)!=0))W32kShowWindow(KiUserWindowHandle(slot),(style&WS_VISIBLE_)?5:0);
+}
+
+/* SetParent changes containment, not WS_CHILD/WS_POPUP. Preserve the window's
+ * screen position by converting its origin into the new parent's client space,
+ * matching win32u's SetParent/SetWindowPos coordinate handling. */
+static UINT64 SvNtUserSetParent(UINT64 *a)
+{
+    UINT64 child = a[0], parent = a[1];
+    if (parent == SV_DESKTOP_HWND) parent = 0;
+    if (!KiUserWindowValid(child, TRUE) ||
+        (parent && !KiUserWindowValid(parent, FALSE)) ||
+        !MmProbeForWrite(a[2], sizeof(UINT64)))
+        return 1400; /* ERROR_INVALID_WINDOW_HANDLE */
+
+    UINT16 slot = (UINT16)child, parent_slot = (UINT16)parent;
+    UINT64 flags = KiIrqSave();
+    W32K_WINDOW_STATE *window = &g_w32k[slot];
+    if ((window->Kind != W32K_KIND_CHILD && window->Kind != W32K_KIND_TOPLEVEL) ||
+        W32kMessageOnly(parent_slot)) {
+        KiIrqRestore(flags);
+        return 50; /* ERROR_NOT_SUPPORTED */
+    }
+    for (UINT16 ancestor = parent_slot; ancestor; ancestor = W32kWindowParent(ancestor)) {
+        if (ancestor == slot) {
+            KiIrqRestore(flags);
+            return 87; /* ERROR_INVALID_PARAMETER */
+        }
+    }
+
+    UINT64 record = PROCESS_USER_OBJECT_ARENA_VA + (UINT64)slot * 0x200;
+    if (!MmProbeForWrite(record + WND_PARENT_OFF, sizeof(UINT64))) {
+        KiIrqRestore(flags);
+        return 1400;
+    }
+    UINT16 old_parent = window->Parent;
+    *(UINT64 *)a[2] = old_parent ? KiUserWindowHandle(old_parent) : SV_DESKTOP_HWND;
+    if (old_parent != parent_slot) {
+        INT32 screen_x, screen_y, parent_x = 0, parent_y = 0;
+        W32kScreenPosition(slot, &screen_x, &screen_y);
+        if (parent_slot) {
+            INT32 client_width, client_height;
+            W32kClientOrigin(parent_slot, &parent_x, &parent_y,
+                             &client_width, &client_height);
+        }
+        window->Parent = parent_slot;
+        window->Kind = parent_slot ? W32K_KIND_CHILD : W32K_KIND_TOPLEVEL;
+        window->X = screen_x - parent_x;
+        window->Y = screen_y - parent_y;
+        *(UINT64 *)(record + WND_PARENT_OFF) = parent;
+        W32kRaise(slot);
+        /* Descendants may have validated their initial paint while the old
+         * parent was hidden. Redraw every visible member of the moved tree. */
+        for (UINT16 candidate = 1; candidate < W32K_SLOTS; ++candidate) {
+            for (UINT16 ancestor = candidate;
+                 W32kWindowExists(ancestor) && g_w32k[ancestor].Visible;
+                 ancestor = g_w32k[ancestor].Parent) {
+                if (ancestor == slot) {
+                    W32kInvalidateWindow(candidate);
+                    break;
+                }
+            }
+        }
+        W32kScreenCompose();
+    }
+    KiIrqRestore(flags);
+    return 0;
 }
 
 static UINT64 SvNtUserGetDesktopWindow(UINT64 *a)
@@ -1608,22 +1838,53 @@ static UINT64 NtUserGetWindowText(UINT64 *a)
  * leave tracking belongs to each HWND and is armed again after delivery. */
 static UINT64 NtUserTrackMouseEvent(UINT64 *a)
 {
+    enum { Hover = 1, Leave = 2, Query = 0x40000000u, Cancel = 0x80000000u };
     UINT8 *event = (UINT8 *)a[0];
     if (!event || !MmProbeForRead(a[0], 24) || *(UINT32 *)event != 24) return 0;
-    UINT32 flags = *(UINT32 *)(event + 4);
+    UINT32 requested = *(UINT32 *)(event + 4);
     UINT64 hwnd = *(UINT64 *)(event + 8);
-    if (!KiUserWindowValid(hwnd, TRUE)) return 0;
-    UINT16 slot = (UINT16)hwnd;
-    if (flags & 0x40000000u) {
+    UINT32 milliseconds = *(UINT32 *)(event + 16);
+    if (requested & Query) {
         if (!MmProbeForWrite(a[0], 24)) return 0;
-        *(UINT32 *)(event + 4) = g_w32k[slot].TrackLeave ? 2 : 0;
+        UINT32 state = 0;
+        PKTHREAD thread = KeGetCurrentThread();
+        UINT64 flags = KiIrqSave();
+        UINT16 slot = g_w32k_hover.Window ? (UINT16)g_w32k_hover.Window :
+                      W32kWindowAt(g_w32k_pointer_x, g_w32k_pointer_y);
+        if (slot && thread && g_window_owner[slot] == thread->ThreadId) {
+            if (g_w32k[slot].TrackLeave) state |= Leave;
+            if (g_w32k_hover.Window == KiUserWindowHandle(slot)) state |= Hover;
+        }
+        *(UINT32 *)(event + 4) = state;
+        *(UINT64 *)(event + 8) = state ? KiUserWindowHandle(slot) : 0;
+        *(UINT32 *)(event + 16) = state & Hover ? g_w32k_hover.Milliseconds : 0;
+        KiIrqRestore(flags);
         return 1;
     }
-    if ((flags & ~(0x80000000u | 2u)) || !(flags & 2)) return 0;
-    g_w32k[slot].TrackLeave = !(flags & 0x80000000u);
+    if (!KiUserWindowValid(hwnd, TRUE) || !(requested & (Hover | Leave)) ||
+        (requested & ~(Cancel | Hover | Leave)))
+        return 0;
+    UINT16 slot = (UINT16)hwnd;
+    UINT64 flags = KiIrqSave();
+    if (requested & Cancel) {
+        if (requested & Leave) g_w32k[slot].TrackLeave = FALSE;
+        if ((requested & Hover) && g_w32k_hover.Window == hwnd) g_w32k_hover.Window = 0;
+    } else if (W32kWindowAt(g_w32k_pointer_x, g_w32k_pointer_y) != slot) {
+        if (requested & Leave) W32kSendWindowMessage(slot, 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
+    } else {
+        if (requested & Leave) g_w32k[slot].TrackLeave = TRUE;
+        if (requested & Hover) {
+            if (!milliseconds || milliseconds == 0xffffffffu) milliseconds = 400;
+            g_w32k_hover.Window = hwnd;
+            g_w32k_hover.Milliseconds = milliseconds;
+            g_w32k_hover.X = g_w32k_pointer_x;
+            g_w32k_hover.Y = g_w32k_pointer_y;
+            g_w32k_hover.Due = KeGetTickCount() + W32kHoverTicks(milliseconds);
+        }
+    }
+    KiIrqRestore(flags);
     return 1;
 }
-
 
 void W32kSetMenuBar(UINT16 slot,const WCHAR *labels,UINT32 count,BOOLEAN present)
 {

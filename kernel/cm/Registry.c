@@ -559,6 +559,30 @@ void CmInitialize(void)
      * HKCU\\Software to exist even when their own settings do not. */
     cm_walk(g_cm_root, "\\Registry\\User\\Software", TRUE, NULL);
 
+    /* Windows 7 Paint persists Ribbon state as the QatItems REG_SZ value
+     * under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Paint\\Ribbon.
+     * Its first-run default is an expanded Ribbon. Seed the same framework
+     * settings stream so the native UIRibbon implementation restores that
+     * state on a clean Svindows registry, instead of starting minimized. */
+    static const UINT16 paint_ribbon_qat[] =
+        u"<siq:customUI xmlns:siq=\"http://schemas.microsoft.com/windows/2009/ribbon/qat\">"
+        u"<siq:ribbon minimized=\"false\"><siq:qat position=\"0\"><siq:sharedControls>"
+        u"<siq:control idQ=\"siq:20002\" visible=\"false\" argument=\"0\"/>"
+        u"<siq:control idQ=\"siq:20003\" visible=\"false\" argument=\"0\"/>"
+        u"<siq:control idQ=\"siq:20004\" visible=\"true\" argument=\"0\"/>"
+        u"<siq:control idQ=\"siq:20014\" visible=\"false\" argument=\"0\"/>"
+        u"<siq:control idQ=\"siq:20017\" visible=\"false\" argument=\"0\"/>"
+        u"<siq:control idQ=\"siq:20019\" visible=\"false\" argument=\"0\"/>"
+        u"<siq:control idQ=\"siq:31001\" visible=\"true\" argument=\"0\"/>"
+        u"<siq:control idQ=\"siq:31002\" visible=\"true\" argument=\"0\"/>"
+        u"</siq:sharedControls></siq:qat></siq:ribbon></siq:customUI>";
+    CM_KEY *paint_ribbon = cm_walk(g_cm_root,
+        "\\Registry\\User\\Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Paint\\Ribbon",
+        TRUE, NULL);
+    if (paint_ribbon)
+        cm_set_value(paint_ribbon, "QatItems", REG_SZ, paint_ribbon_qat,
+                     sizeof(paint_ribbon_qat));
+
     static const char *const ribbon_classes[] = {
         "{926749FA-2615-4987-8845-C33E65F2B957}",
         "{0F7434B6-59B6-4250-999E-D168D6AE4293}",

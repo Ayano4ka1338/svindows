@@ -746,37 +746,6 @@ __declspec(dllexport) char *CharPrevExA(WORD code_page, const char *start,
  * resource id is id/16 + 1, and inside it each string is a 16-bit length
  * followed by that many UTF-16 code units, with empty entries for unused ids.
  */
-/* Bring-up trace: the first few string loads, with the values that decide
- * whether a program that demands its whole string table starts at all. */
-static void res_trace(UINT id, const void *info, const void *data, int len)
-{
-    extern long NtDisplayString(const char *text);
-    static int traced;
-    if (traced >= 16)
-        return;
-    traced++;
-    static const char hex[] = "0123456789abcdef";
-    char m[96];
-    int n = 0;
-    const char *p = "[k32] LoadString id=";
-    while (*p) m[n++] = *p++;
-    for (int i = 0; i < 4; i++) m[n++] = hex[(id >> (12 - 4 * i)) & 0xF];
-    p = " info=0x";
-    while (*p) m[n++] = *p++;
-    for (int i = 0; i < 12; i++)
-        m[n++] = hex[((ULONGLONG)info >> (44 - 4 * i)) & 0xF];
-    p = " data=0x";
-    while (*p) m[n++] = *p++;
-    for (int i = 0; i < 12; i++)
-        m[n++] = hex[((ULONGLONG)data >> (44 - 4 * i)) & 0xF];
-    p = " len=";
-    while (*p) m[n++] = *p++;
-    for (int i = 0; i < 4; i++) m[n++] = hex[((UINT)len >> (12 - 4 * i)) & 0xF];
-    m[n++] = '\n';
-    m[n] = 0;
-    NtDisplayString(m);
-}
-
 static int res_load_string(HANDLE module, UINT id, WCHAR *buf, int cch,
                            WORD lang)
 {
@@ -784,18 +753,15 @@ static int res_load_string(HANDLE module, UINT id, WCHAR *buf, int cch,
                                   (const WCHAR *)(ULONGLONG)(id / 16 + 1),
                                   lang);
     if (!info) {
-        res_trace(id, 0, 0, -1);
         return 0;
     }
     const WCHAR *p = (const WCHAR *)LoadResource(module, info);
     if (!p) {
-        res_trace(id, info, 0, -2);
         return 0;
     }
     for (UINT i = 0; i < (id % 16); i++)
         p += 1 + *p;
     int len = (int)*p++;
-    res_trace(id, info, p, len);
 
     /* cch == 0 is the documented "give me a pointer into the resource" form. */
     if (cch == 0) {

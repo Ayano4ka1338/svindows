@@ -6,7 +6,7 @@ HOSTCC  ?= clang
 
 CONFIG ?= release
 FAT_FAULT_AFTER ?= -1
-INITRD_SIZE_MB ?= 320
+INITRD_SIZE_MB ?= 500
 # Use the multiprocessor scheduler by default. `make SMP=0` keeps a UP build
 # Use the multiprocessor scheduler by default. `make SMP=0` keeps a UP build
 # available for firmware and hardware where AP startup is unavailable.
@@ -583,7 +583,7 @@ $(TASK_SERVICES): $(BUILD)/%.dll: Makefile user/w/taskservices/%.c $(KERNEL32)
 	$(CLANGWIN) -c user/w/taskservices/$*.c -o $(BUILD)/$*.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:$(TASK_SERVICE_BASE_$*) /out:$@ $(BUILD)/$*.obj $(KERNEL32LIB) $(NTDLLLIB)
 
-$(WINDOWSCODECS): user/w/windowscodecs/WindowsCodecs.c user/w/windowscodecs/WindowsCodecs.def user/w/windowscodecs/third_party/stb_image.h $(wildcard user/w/windowscodecs/include/*.h) $(KERNEL32)
+$(WINDOWSCODECS): user/w/windowscodecs/WindowsCodecs.c user/w/windowscodecs/WindowsCodecs.def user/w/windowscodecs/third_party/stb_image.h user/w/windowscodecs/third_party/stb_image_write.h $(wildcard user/w/windowscodecs/include/*.h) $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -mno-stack-arg-probe -Iuser/w/windowscodecs/include -c user/w/windowscodecs/WindowsCodecs.c -o $(BUILD)/windowscodecs.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x330000000 \

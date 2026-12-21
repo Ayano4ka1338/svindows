@@ -8,8 +8,7 @@ __declspec(dllimport) UINT64 NtUserSetFocus(HWND hwnd);
 __declspec(dllimport) UINT64 NtUserGetFocus(void);
 __declspec(dllimport) UINT64 NtUserSetCapture(HWND hwnd);
 __declspec(dllimport) UINT64 NtUserReleaseCapture(void);
-static HWND g_sv_capture_window;
-static DWORD g_sv_capture_thread;
+__declspec(dllimport) UINT64 SvNtUserGetCapture(void);
 static RECT g_sv_clip_cursor_rect;
 static BOOL g_sv_cursor_clipped;
 
@@ -81,25 +80,19 @@ USER32_API BOOL TrackMouseEvent(TRACKMOUSEEVENT *event) { return NtUserTrackMous
 
 USER32_API HWND SetCapture(HWND hwnd)
 {
-    /* The window manager records the capture window and routes mouse messages
-     * to it; the return value is that previous window, or NULL when there was
-     * none. */
-    HWND previous=(HWND)(UINT_PTR)NtUserSetCapture(hwnd);
-    if (hwnd) { g_sv_capture_window=hwnd; g_sv_capture_thread=GetCurrentThreadId(); }
-    return previous;
+    return (HWND)(UINT_PTR)NtUserSetCapture(hwnd);
 }
 
 USER32_API BOOL ReleaseCapture(void)
 {
-    /* TRUE when this thread's window actually held the capture, which is what
-     * the previous-capture return value tells us. */
-    BOOL released=NtUserReleaseCapture() != 0;
-    if (released) { g_sv_capture_window=NULL; g_sv_capture_thread=0; }
-    return released;
+    return NtUserReleaseCapture() != 0;
 }
 
 USER32_API HWND GetCapture(void)
-{ return g_sv_capture_thread==GetCurrentThreadId()?g_sv_capture_window:NULL; }
+{
+    return (HWND)(UINT_PTR)SvNtUserGetCapture();
+}
+
 USER32_API BOOL ClipCursor(const RECT *rect)
 {
     if(!rect){g_sv_cursor_clipped=FALSE;return TRUE;}
@@ -119,17 +112,15 @@ USER32_API short GetKeyState(int key)
     return (short)NtUserGetKeyState(key);
 }
 
+__declspec(dllimport) UINT64 SvNtUserGetKeyboardState(BYTE *keys);
+
 USER32_API BOOL GetKeyboardState(BYTE *keys)
 {
     if (!keys) {
         SetLastError(87);
         return FALSE;
     }
-    for (int key = 0; key < 256; ++key) {
-        unsigned short state = (unsigned short)GetKeyState(key);
-        keys[key] = (BYTE)(((state >> 8) & 0x80u) | (state & 1u));
-    }
-    return TRUE;
+    return SvNtUserGetKeyboardState(keys) != 0;
 }
 
 __declspec(dllimport) UINT64 SvNtUserIsIconic(HWND hwnd);
@@ -224,9 +215,11 @@ USER32_API BOOL UnhookWindowsHookEx(HANDLE hook)
     SetLastError(6);
     return FALSE;
 }
+__declspec(dllimport) UINT64 SvNtUserGetAsyncKeyState(int virtual_key);
+
 USER32_API short GetAsyncKeyState(int virtual_key)
 {
-    (void)virtual_key;return 0;
+    return (short)SvNtUserGetAsyncKeyState(virtual_key);
 }
 USER32_API LRESULT CallNextHookEx(HANDLE hook,int code,WPARAM wparam,LPARAM lparam)
 {

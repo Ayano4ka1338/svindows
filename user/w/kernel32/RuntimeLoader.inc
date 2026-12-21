@@ -356,6 +356,13 @@ __declspec(dllexport) FARPROC ResolveDelayLoadedAPI(void *parent,
     return result;
 }
 
+/* NT-family Windows retains this DOS compatibility API without resizing
+ * the process handle table. Wine supplies the same return value. */
+__declspec(dllexport) unsigned SetHandleCount(unsigned count)
+{
+    return count;
+}
+
 __declspec(dllexport) HANDLE GetStdHandle(DWORD which)
 {
     PEB *peb = NtCurrentPeb();

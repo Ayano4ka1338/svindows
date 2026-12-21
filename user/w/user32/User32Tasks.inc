@@ -65,8 +65,10 @@ USER32_API BOOL AllowSetForegroundWindow(DWORD pid)
 USER32_API BOOL ShowWindowAsync(HWND window, int command)
 {
     if (!IsWindow(window)) { SetLastError(1400); return FALSE; }
-    if (GetWindowThreadProcessId(window, NULL) == GetCurrentThreadId())
-        return ShowWindow(window, command);
+    if (GetWindowThreadProcessId(window, NULL) == GetCurrentThreadId()) {
+        ShowWindow(window, command);
+        return TRUE;
+    }
     /* Restore/minimize/maximize are already routed to the owner queue. */
     UINT action = command == SW_RESTORE || command == SW_SHOW ? 0xf120 :
                   command == SW_MINIMIZE ? 0xf020 :

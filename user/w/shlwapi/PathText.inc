@@ -1,6 +1,27 @@
 static unsigned shell_text_length(const WCHAR *text)
 { unsigned n = 0; if (text) while (n < 260 && text[n]) ++n; return n; }
 
+__declspec(dllimport) unsigned long SearchPathW(const WCHAR *, const WCHAR *,
+    const WCHAR *, unsigned long, WCHAR *, WCHAR **);
+__declspec(dllimport) unsigned long GetFullPathNameW(const WCHAR *, unsigned long,
+    WCHAR *, WCHAR **);
+
+__declspec(dllexport) int PathIsRelativeW(const WCHAR *path)
+{
+    /* A drive-relative path (C:foo) still carries a drive specification. */
+    return !path || !*path || (path[0] != '\\' && path[1] != ':');
+}
+
+__declspec(dllexport) int PathSearchAndQualifyW(const WCHAR *path, WCHAR *buffer,
+                                              unsigned capacity)
+{
+    if (!path || !buffer || !capacity) return 0;
+    unsigned long length = SearchPathW(0, path, 0, capacity, buffer, 0);
+    if (!length)
+        length = GetFullPathNameW(path, capacity, buffer, 0);
+    return length && length < capacity;
+}
+
 __declspec(dllexport) const WCHAR *StrStrW(const WCHAR *text, const WCHAR *find)
 {
     if (!text || !find) return 0;

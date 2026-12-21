@@ -19,6 +19,9 @@ int _fltused=0;
 #define STBI_NO_THREAD_LOCALS
 #define STBI_MAX_DIMENSIONS 8192
 #define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
 #define STBI_NO_STDIO
 #define STBI_NO_SIMD
 #define STBI_NO_LINEAR
@@ -26,6 +29,30 @@ int _fltused=0;
 #define STBI_ASSERT(x) ((void)0)
 #define STB_IMAGE_IMPLEMENTATION
 #include "third_party/stb_image.h"
+/* JPEG output shares the freestanding allocation backend with the decoder. */
+static void *wic_memmove(void *dst, const void *src, size_t count)
+{
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    if (d < s) for (size_t i = 0; i < count; ++i) d[i] = s[i];
+    else while (count) { --count; d[count] = s[count]; }
+    return dst;
+}
+#define STBI_WRITE_NO_STDIO
+#define STB_IMAGE_WRITE_STATIC
+#define STBIW_ASSERT(x) ((void)0)
+#define STBIW_MEMMOVE wic_memmove
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "third_party/stb_image_write.h"
+
+__declspec(dllexport) int SvWicEncodeJpeg(void (*write)(void *, void *, int),
+    void *context, int width, int height, const void *rgba, int quality)
+{
+    if (!write || !rgba || width <= 0 || height <= 0 || width > 4096 || height > 4096)
+        return 0;
+    return stbi_write_jpg_to_func(write, context, width, height, 4, rgba, quality);
+}
+
 #define E_FAIL ((HRESULT)0x80004005u)
 #define E_NOTIMPL ((HRESULT)0x80004001u)
 #define E_INVALIDARG ((HRESULT)0x80070057u)

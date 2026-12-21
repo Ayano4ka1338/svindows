@@ -563,6 +563,12 @@ SYSCALL_STUB SvNtGdiTransparentBlt,             0x1F26
 SYSCALL_STUB SvNtUserChildWindowFromPointEx,     0x1F27
 SYSCALL_STUB SvNtGdiAlphaBlend,                  0x1F28
 SYSCALL_STUB NtYieldExecution,                  0x1F29
+SYSCALL_STUB SvNtUserSetParent,                0x1F2A
+SYSCALL_STUB SvNtUserGetAsyncKeyState,          0x1F2B
+SYSCALL_STUB SvNtUserGetKeyboardState,          0x1F2C
+SYSCALL_STUB SvNtUserGetMessageTime,            0x1F2D
+SYSCALL_STUB SvNtUserGetCapture,                0x1F2E
+SYSCALL_STUB SvNtUserDoubleClickTime,           0x1F2F
 SYSCALL_STUB SvNtQueryThreadExitStatus, 0x1F19
 SYSCALL_STUB SvNtReadProcessMemory, 0x1F1A
 SYSCALL_STUB NtGdiGetDCObject, 0x1038

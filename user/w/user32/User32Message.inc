@@ -113,10 +113,43 @@ USER32_API LRESULT CallWindowProcW(WNDPROC proc, HWND hwnd, UINT message,
     return proc ? proc(hwnd, message, wparam, lparam) : 0;
 }
 
+USER32_API BOOL ClientToScreen(HWND hwnd, POINT *point);
+USER32_API LONG GetWindowLongW(HWND hwnd, int index);
+
 USER32_API LRESULT DefWindowProcW(HWND hwnd, UINT message, WPARAM wparam,
                                   LPARAM lparam)
 {
+    /* Wine's DefWindowProc forwards WM_MOUSEACTIVATE from a child to its
+     * parent before applying the standard MA_ACTIVATE result. Ribbon hosts
+     * use this path to activate their owning frame on the first click. */
+    if (message == WM_MOUSEACTIVATE &&
+        (GetWindowLongW(hwnd, -16 /* GWL_STYLE */) & WS_CHILD)) {
+        HWND parent = GetParent(hwnd);
+        if (parent) {
+            LRESULT result = SendMessageW(parent, message, wparam, lparam);
+            if (result) return result;
+        }
+    }
     if(message==WM_SYSCOMMAND&&((wparam&0xfff0)==0xf090||(wparam&0xfff0)==0xf100)&&sv_user_menu_command(hwnd,wparam,lparam))return 0;
+    /* As in Wine's DefWindowProc, the default right-button release produces
+     * a context-menu message in screen coordinates. Child windows forward
+     * unhandled context menus to their parent. */
+    if (message == WM_RBUTTONUP) {
+        POINT pt = {(short)LOWORD(lparam), (short)HIWORD(lparam)};
+        if (ClientToScreen(hwnd, &pt))
+            SendMessageW(hwnd, 0x007b /* WM_CONTEXTMENU */, (WPARAM)hwnd,
+                         (LPARAM)((WORD)pt.x | ((DWORD)(WORD)pt.y << 16)));
+        return 0;
+    }
+    if (message == 0x007b /* WM_CONTEXTMENU */ &&
+        (GetWindowLongW(hwnd, -16 /* GWL_STYLE */) & WS_CHILD)) {
+        HWND parent = GetParent(hwnd);
+        return parent ? SendMessageW(parent, message, (WPARAM)hwnd, lparam) : 0;
+    }
+    if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
+        wparam == 0x79 /* VK_F10 */ && GetKeyState(VK_SHIFT) < 0) {
+        return SendMessageW(hwnd, 0x007b /* WM_CONTEXTMENU */, (WPARAM)hwnd, -1);
+    }
     if (message == WM_CLOSE) { DestroyWindow(hwnd); return 0; }
     if (message == WM_SYSCOMMAND) {
         switch (wparam & 0xfff0) {

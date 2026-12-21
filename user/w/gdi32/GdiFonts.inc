@@ -148,9 +148,15 @@ GDI32_API int SetROP2(HDC dc, int mode)
 }
 GDI32_API UINT SetTextAlign(HDC dc, UINT alignment)
 {
-    if (!dc_attr(dc)) { RtlSetLastWin32Error(6); return (UINT)-1; }
-    if (alignment) { RtlSetLastWin32Error(50); return (UINT)-1; }
-    return 0; /* TA_LEFT | TA_TOP | TA_NOUPDATECP */
+    ULONG *attr = dc_attr(dc);
+    if (!attr) { RtlSetLastWin32Error(6); return (UINT)-1; }
+    if (alignment & ~0x11fu || (alignment & 6) == 4 || (alignment & 24) == 16) {
+        RtlSetLastWin32Error(87);
+        return (UINT)-1;
+    }
+    UINT previous = attr[DCATTR_TEXT_ALIGN / sizeof(ULONG)];
+    attr[DCATTR_TEXT_ALIGN / sizeof(ULONG)] = alignment;
+    return previous;
 }
 typedef struct {
     BYTE Fields[__builtin_offsetof(LOGFONTW, lfFaceName)];

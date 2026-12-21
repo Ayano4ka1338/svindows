@@ -9,6 +9,12 @@ __declspec(dllimport) DWORD GetFullPathNameW(const WCHAR *, DWORD, WCHAR *, WCHA
 __declspec(dllimport) DWORD GetFileAttributesW(const WCHAR *);
 
 #define OFN_OVERWRITEPROMPT 0x00000002u
+#define OFN_EXTENSIONDIFFERENT 0x00000400u
+#define CB_ADDSTRING 0x0143u
+#define CB_GETCURSEL 0x0147u
+#define CB_SETCURSEL 0x014eu
+#define CB_GETITEMDATA 0x0150u
+#define CB_SETITEMDATA 0x0151u
 #define OFN_PATHMUSTEXIST   0x00000800u
 #define OFN_FILEMUSTEXIST   0x00001000u
 #define CDERR_STRUCTSIZE   1u
@@ -43,7 +49,7 @@ typedef struct {
 _Static_assert(sizeof(SV_OPENFILENAMEW) == 152, "OPENFILENAMEW x64");
 
 typedef struct {
-    HWND Edit, Status, Confirm;
+    HWND Edit, Type, Status, Confirm;
     int Choice;
     WCHAR Replace[MAX_PATH];
 } SV_PATH_DIALOG;
@@ -149,8 +155,60 @@ static BOOL same_path(const WCHAR *a, const WCHAR *b)
     return *a == *b;
 }
 
+/* Wine's filedlg selects the first concrete extension from the active filter,
+ * falling back to lpstrDefExt when the pattern contains a wildcard. */
+static const WCHAR *selected_extension(const SV_OPENFILENAMEW *info, HWND type,
+                                       WCHAR extension[MAX_PATH])
+{
+    if (!info->DefaultExt || !type) return info->DefaultExt;
+    LRESULT index = SendMessageW(type, CB_GETCURSEL, 0, 0);
+    if (index < 0) return info->DefaultExt;
+    LRESULT data = SendMessageW(type, CB_GETITEMDATA, index, 0);
+    if (!data || data == -1) return info->DefaultExt;
+    const WCHAR *pattern = (const WCHAR *)data;
+    while (*pattern && *pattern != ';' && *pattern != '.') ++pattern;
+    if (*pattern != '.') return info->DefaultExt;
+    DWORD n = 0;
+    for (++pattern; *pattern && *pattern != ';'; ++pattern) {
+        if (*pattern == '*' || *pattern == '?' || n + 1 >= MAX_PATH)
+            return info->DefaultExt;
+        extension[n++] = *pattern;
+    }
+    extension[n] = 0;
+    return extension;
+}
+
+static BOOL add_filter(HWND combo, const WCHAR *name, const WCHAR *pattern)
+{
+    LRESULT index = SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)name);
+    return index >= 0 && SendMessageW(combo, CB_SETITEMDATA, index, (LPARAM)pattern) >= 0;
+}
+
+static BOOL initialize_filters(HWND combo, const SV_OPENFILENAMEW *info)
+{
+    UINT count = 0;
+    if (info->CustomFilter && info->CustomFilter[0]) {
+        if (!add_filter(combo, info->CustomFilter,
+                        info->CustomFilter + wide_length(info->CustomFilter) + 1)) return FALSE;
+        ++count;
+    }
+    for (const WCHAR *p = info->Filter; p && *p; ) {
+        const WCHAR *name = p;
+        p += wide_length(p) + 1;
+        if (!*p || !add_filter(combo, name, p)) return FALSE;
+        ++count;
+        p += wide_length(p) + 1;
+    }
+    if (!count) return TRUE;
+    UINT offset = info->CustomFilter && info->CustomFilter[0] ? 0 : 1;
+    UINT selected = info->FilterIndex >= offset ? info->FilterIndex - offset : 0;
+    if (selected >= count) selected = 0;
+    return SendMessageW(combo, CB_SETCURSEL, selected, 0) >= 0;
+}
+
 static const WCHAR *validate_path(SV_OPENFILENAMEW *info, BOOL save,
-    WCHAR *typed, WCHAR *full, WCHAR **name, DWORD *length, BOOL *exists)
+    WCHAR *typed, WCHAR *full, WCHAR **name, DWORD *length, BOOL *exists,
+    const WCHAR *default_ext)
 {
     if (!*typed) return L"Enter a file path.";
     for (const WCHAR *p = typed; *p; p++)
@@ -160,12 +218,12 @@ static const WCHAR *validate_path(SV_OPENFILENAMEW *info, BOOL save,
     BOOL extension = FALSE;
     for (const WCHAR *p = base; *p; p++)
         if (*p == '.') extension = TRUE;
-    if (save && !extension && info->DefaultExt && *info->DefaultExt) {
+    if (save && !extension && default_ext && *default_ext) {
         DWORD n = wide_length(typed);
-        DWORD ext = wide_length(info->DefaultExt);
+        DWORD ext = wide_length(default_ext);
         if (n + ext + 2 > MAX_PATH) return L"The file path is too long.";
         typed[n++] = '.';
-        copy_text(typed + n, MAX_PATH - n, info->DefaultExt);
+        copy_text(typed + n, MAX_PATH - n, default_ext);
     }
 
     WCHAR combined[MAX_PATH];
@@ -224,10 +282,13 @@ static BOOL file_dialog(SV_OPENFILENAMEW *info, BOOL save)
 
     SV_PATH_DIALOG state = {0};
     const WCHAR *title = info->Title ? info->Title : (save ? L"Save As" : L"Open");
+    BOOL has_filters = (info->Filter && *info->Filter) ||
+                       (info->CustomFilter && *info->CustomFilter);
+    int height = has_filters ? 202 : 166;
     HWND window = CreateWindowExW(0, window_class.lpszClassName, title,
         WS_CAPTION | WS_SYSMENU | WS_POPUP,
         (GetSystemMetrics(SM_CXSCREEN) - 490) / 2,
-        (GetSystemMetrics(SM_CYSCREEN) - 166) / 2, 490, 166,
+        (GetSystemMetrics(SM_CYSCREEN) - height) / 2, 490, height,
         info->Owner, 0, 0, &state);
     if (!window) {
         set_dialog_error(CDERR_DIALOGFAILURE);
@@ -239,12 +300,19 @@ static BOOL file_dialog(SV_OPENFILENAMEW *info, BOOL save)
     path_control(window, L"STATIC", L"File name", 0, 12, 12, 74, 23, 0);
     state.Edit = path_control(window, L"EDIT", initial,
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 88, 12, 376, 25, 10);
-    state.Status = path_control(window, L"STATIC", L"", 0, 12, 47, 452, 24, 0);
+    if (has_filters) {
+        path_control(window, L"STATIC", L"File type", 0, 12, 47, 74, 23, 0);
+        state.Type = path_control(window, L"COMBOBOX", L"", WS_TABSTOP | 3 /* CBS_DROPDOWNLIST */,
+                                  88, 47, 376, 25, 11);
+    }
+    int extra = has_filters ? 36 : 0;
+    state.Status = path_control(window, L"STATIC", L"", 0, 12, 47 + extra, 452, 24, 0);
     state.Confirm = path_control(window, L"BUTTON", save ? L"Save" : L"Open",
-        WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 82, 82, 30, IDOK);
+        WS_TABSTOP | BS_DEFPUSHBUTTON, 288, 82 + extra, 82, 30, IDOK);
     HWND cancel = path_control(window, L"BUTTON", L"Cancel", WS_TABSTOP,
-        382, 82, 82, 30, IDCANCEL);
-    if (!state.Edit || !state.Status || !state.Confirm || !cancel) {
+        382, 82 + extra, 82, 30, IDCANCEL);
+    if (!state.Edit || !state.Status || !state.Confirm || !cancel ||
+        (has_filters && (!state.Type || !initialize_filters(state.Type, info)))) {
         set_dialog_error(CDERR_DIALOGFAILURE);
         DestroyWindow(window);
         return FALSE;
@@ -275,7 +343,9 @@ static BOOL file_dialog(SV_OPENFILENAMEW *info, BOOL save)
         DWORD length = 0;
         BOOL exists = FALSE;
         GetWindowTextW(state.Edit, typed, MAX_PATH);
-        const WCHAR *error = validate_path(info, save, typed, full, &name, &length, &exists);
+        WCHAR extension[MAX_PATH];
+        const WCHAR *default_ext = selected_extension(info, state.Type, extension);
+        const WCHAR *error = validate_path(info, save, typed, full, &name, &length, &exists, default_ext);
         if (!error && save && exists && (info->Flags & OFN_OVERWRITEPROMPT) &&
             !same_path(state.Replace, full)) {
             copy_text(state.Replace, MAX_PATH, full);
@@ -300,6 +370,24 @@ static BOOL file_dialog(SV_OPENFILENAMEW *info, BOOL save)
         info->FileExtension = 0;
         for (const WCHAR *p = name; *p; p++)
             if (*p == '.' && p[1]) info->FileExtension = (WORD)(p + 1 - full);
+        if (state.Type) {
+            LRESULT index = SendMessageW(state.Type, CB_GETCURSEL, 0, 0);
+            if (index >= 0) info->FilterIndex = (DWORD)index +
+                (info->CustomFilter && info->CustomFilter[0] ? 0 : 1);
+        }
+        if (info->DefaultExt) {
+            const WCHAR *a = info->DefaultExt;
+            const WCHAR *b = info->FileExtension ? full + info->FileExtension : L"";
+            while (*a && *b) {
+                WCHAR ca = *a, cb = *b;
+                if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+                if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+                if (ca != cb) break;
+                ++a; ++b;
+            }
+            if (*a || *b) info->Flags |= OFN_EXTENSIONDIFFERENT;
+            else info->Flags &= ~OFN_EXTENSIONDIFFERENT;
+        }
         ok = TRUE;
         break;
     }

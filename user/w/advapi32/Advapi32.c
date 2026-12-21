@@ -309,14 +309,14 @@ static void build_key_name_w(HKEY hKey, const WCHAR *subKey, WCHAR *wbuf,
 __declspec(dllexport) LONG RegOpenKeyExA(HKEY hKey, const char *subKey,
                                          DWORD options, DWORD sam, HKEY *result)
 {
-    (void)options; (void)sam;
+    (void)options;
     WCHAR wbuf[256];
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     HANDLE root, out = 0;
     build_key_name(hKey, subKey, wbuf, &name, &root);
     init_oa(&oa, &name, root);
-    NTSTATUS st = NtOpenKey(&out, KEY_READ, &oa);
+    NTSTATUS st = NtOpenKey(&out, sam, &oa);
     *result = (HKEY)out;
     return NT_SUCCESS(st) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
@@ -324,14 +324,14 @@ __declspec(dllexport) LONG RegOpenKeyExA(HKEY hKey, const char *subKey,
 __declspec(dllexport) LONG RegOpenKeyExW(HKEY hKey, const WCHAR *subKey,
                                          DWORD options, DWORD sam, HKEY *result)
 {
-    (void)options; (void)sam;
+    (void)options;
     WCHAR wbuf[256];
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     HANDLE root, out = 0;
     build_key_name_w(hKey, subKey, wbuf, &name, &root);
     init_oa(&oa, &name, root);
-    NTSTATUS st = NtOpenKey(&out, KEY_READ, &oa);
+    NTSTATUS st = NtOpenKey(&out, sam, &oa);
     *result = (HKEY)out;
     return NT_SUCCESS(st) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
@@ -348,14 +348,14 @@ __declspec(dllexport) LONG RegCreateKeyExA(HKEY hKey, const char *subKey,
                                            DWORD sam, void *sa, HKEY *result,
                                            DWORD *disposition)
 {
-    (void)res; (void)cls; (void)options; (void)sam; (void)sa;
+    (void)res; (void)cls; (void)options; (void)sa;
     WCHAR wbuf[256];
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     HANDLE root, out = 0;
     build_key_name(hKey, subKey, wbuf, &name, &root);
     init_oa(&oa, &name, root);
-    NTSTATUS st = NtCreateKey(&out, KEY_READ, &oa, 0, 0, 0, disposition);
+    NTSTATUS st = NtCreateKey(&out, sam, &oa, 0, 0, 0, disposition);
     *result = (HKEY)out;
     return NT_SUCCESS(st) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
@@ -381,14 +381,14 @@ __declspec(dllexport) LONG RegCreateKeyExW(HKEY hKey, const WCHAR *subKey,
                                            DWORD sam, void *sa, HKEY *result,
                                            DWORD *disposition)
 {
-    (void)res; (void)cls; (void)options; (void)sam; (void)sa;
+    (void)res; (void)cls; (void)options; (void)sa;
     WCHAR wbuf[256];
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     HANDLE root, out = 0;
     build_key_name_w(hKey, subKey, wbuf, &name, &root);
     init_oa(&oa, &name, root);
-    NTSTATUS st = NtCreateKey(&out, KEY_READ, &oa, 0, 0, 0, disposition);
+    NTSTATUS st = NtCreateKey(&out, sam, &oa, 0, 0, 0, disposition);
     *result = (HKEY)out;
     return NT_SUCCESS(st) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
@@ -602,7 +602,7 @@ __declspec(dllexport) LONG RegOpenCurrentUser(DWORD desired_access, HKEY *key)
 __declspec(dllexport) LONG RegCreateKeyW(HKEY hKey, const WCHAR *subKey,
                                          HKEY *result)
 {
-    return RegCreateKeyExW(hKey, subKey, 0, 0, 0, 0, 0, result, 0);
+    return RegCreateKeyExW(hKey, subKey, 0, 0, 0, KEY_READ, 0, result, 0);
 }
 
 __declspec(dllexport) LONG RegSetValueW(HKEY key, const WCHAR *subkey,

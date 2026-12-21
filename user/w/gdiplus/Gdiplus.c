@@ -34,6 +34,7 @@ struct GP_SAVED_STATE {
 typedef struct {
     HDC hdc;
     BOOL owns_dc, borrowed_dc;
+    BOOL alpha_target;
     GP_DRAW_STATE state;
     GP_SAVED_STATE *saved;
     UINT next_state;
@@ -137,7 +138,7 @@ __declspec(dllexport) GpStatus GdipGetImageGraphicsContext(HANDLE image,
                                                            HANDLE *out)
 {
     GP_IMAGE *im = gp_image(image);
-    if (!im || !out) {gp_trace("[gp] graphics input invalid");return GP_INVALID_PARAMETER;}
+    if (!im || !out) return GP_INVALID_PARAMETER;
     HDC dc = CreateCompatibleDC(0);
     if (!dc) return GP_OUT_OF_MEMORY;
     (void)SelectObject(dc, im->bitmap);
@@ -145,8 +146,8 @@ __declspec(dllexport) GpStatus GdipGetImageGraphicsContext(HANDLE image,
     if (!g) { (void)DeleteDC(dc); return GP_OUT_OF_MEMORY; }
     g->hdc = dc;
     g->owns_dc = 1;
+    g->alpha_target = im->alpha;
     gp_initialize_graphics(g);
-    gp_trace("[gp] graphics ready");
     *out = g;
     return GP_OK;
 }
@@ -184,54 +185,105 @@ __declspec(dllexport) GpStatus GdipSetInterpolationMode(HANDLE graphics, int mod
     return GP_OK;
 }
 
+typedef struct {
+    SV_BITMAP bitmap;
+    DWORD header_size;
+    LONG width, signed_height;
+    WORD planes, bits;
+    DWORD rest[6], masks[3];
+    HANDLE section;
+    DWORD offset;
+} GP_DIB_SECTION;
+
+static BOOL gp_get_dib32(const GP_IMAGE *image, GP_DIB_SECTION *dib)
+{
+    return GetObjectW(image->bitmap, sizeof(*dib), dib) == sizeof(*dib) &&
+           dib->bits == 32 && dib->bitmap.bmBits && !dib->rest[0];
+}
+
+static DWORD *gp_dib32_row(const GP_DIB_SECTION *dib, int y)
+{
+    if (dib->signed_height > 0) y = dib->signed_height - 1 - y;
+    return (DWORD *)((BYTE *)dib->bitmap.bmBits + (SIZE_T)y * dib->bitmap.bmWidthBytes);
+}
+
+static HBITMAP gp_create_dib(int width, int height, void **pixels);
+
 __declspec(dllexport) GpStatus GdipCreateBitmapFromScan0(int width, int height,
         int stride, int pixel_format, const void *scan0, HANDLE *out)
 {
-    (void)stride; (void)pixel_format;
-    char trace[]="[gp] scan width=00000000 height=00000000";
-    const char *hex="0123456789abcdef";
-    for(int i=0;i<8;i++){trace[16+i]=hex[((unsigned)width>>(28-4*i))&15];trace[32+i]=hex[((unsigned)height>>(28-4*i))&15];}
-    gp_trace(trace);
-    if (width <= 0 || height <= 0 || !out) return GP_INVALID_PARAMETER;
-    HBITMAP bitmap = CreateCompatibleBitmap(0, width, height);
-    if (!bitmap) {gp_trace("[gp] scan bitmap allocation failed");return GP_OUT_OF_MEMORY;}
+    if (!out) return GP_INVALID_PARAMETER;
+    *out = NULL;
+    if (width <= 0 || height <= 0) return GP_INVALID_PARAMETER;
+
+    const int rgb24 = 0x00021808, rgb32 = 0x00022009;
+    const int argb32 = 0x0026200a, pargb32 = 0x000e200b;
+    BOOL alpha = pixel_format == argb32 || pixel_format == pargb32;
+    int bytes_per_pixel = pixel_format == rgb24 ? 3 : 4;
     if (scan0) {
-        HDC dc = CreateCompatibleDC(0);
-        if (!dc) { (void)DeleteObject(bitmap); return GP_OUT_OF_MEMORY; }
-        HGDIOBJ old = SelectObject(dc, bitmap);
-        const unsigned int *pixels = (const unsigned int *)scan0;
-        for (int y = 0; y < height; y++)
-            for (int x = 0; x < width; x++)
-                (void)SetPixel(dc, x, y, gp_color(pixels[y * width + x]));
-        if (old) (void)SelectObject(dc, old);
-        (void)DeleteDC(dc);
+        if (pixel_format != rgb24 && pixel_format != rgb32 && !alpha)
+            return GP_NOT_IMPLEMENTED;
+        /* As in Wine, stride is signed and scan0 points to the first row. */
+        long long pitch = stride < 0 ? -(long long)stride : stride;
+        if (stride % 4 || pitch < (long long)width * bytes_per_pixel)
+            return GP_INVALID_PARAMETER;
     }
-    GP_IMAGE *im = (GP_IMAGE *)gp_alloc(sizeof(*im));
-    if (!im) {gp_trace("[gp] scan wrapper allocation failed"); (void)DeleteObject(bitmap); return GP_OUT_OF_MEMORY; }
-    im->type = GP_IMAGE_BITMAP; im->bitmap = bitmap;
-    im->width = width; im->height = height; im->owns_bitmap = 1;
-    gp_trace("[gp] scan created");
+
+    void *bits = NULL;
+    HBITMAP bitmap = scan0 || alpha ? gp_create_dib(width, height, &bits)
+                                    : CreateCompatibleBitmap(NULL, width, height);
+    if (!bitmap) return GP_OUT_OF_MEMORY;
+
+    if (scan0) {
+        DWORD *destination = bits;
+        for (int y = 0; y < height; ++y) {
+            const BYTE *source = (const BYTE *)scan0 + (long long)y * stride;
+            for (int x = 0; x < width; ++x, source += bytes_per_pixel) {
+                unsigned opacity = alpha ? source[3] : 255;
+                DWORD pixel = opacity << 24;
+                for (unsigned channel = 0; channel < 3; ++channel) {
+                    unsigned value = source[channel];
+                    if (pixel_format == pargb32) {
+                        value = opacity ? (value * 255 + opacity / 2) / opacity : 0;
+                        if (value > 255) value = 255;
+                    }
+                    pixel |= value << (channel * 8);
+                }
+                *destination++ = pixel;
+            }
+        }
+    }
+
+    GP_IMAGE *im = gp_alloc(sizeof(*im));
+    if (!im) {
+        DeleteObject(bitmap);
+        return GP_OUT_OF_MEMORY;
+    }
+    *im = (GP_IMAGE){.type = GP_IMAGE_BITMAP, .bitmap = bitmap,
+                    .width = width, .height = height, .owns_bitmap = 1,
+                    .alpha = alpha};
     *out = im;
     return GP_OK;
 }
+
+static GP_IMAGE *gp_copy_image(const GP_IMAGE *source, int x, int y,
+                               int width, int height);
 
 __declspec(dllexport) GpStatus GdipCreateBitmapFromHBITMAP(HBITMAP bitmap,
         HANDLE palette, HANDLE *out)
 {
     (void)palette;
-    if (!bitmap || !out) {gp_trace(!bitmap?"[gp] from HBITMAP NULL":"[gp] from HBITMAP output NULL");return GP_INVALID_PARAMETER;}
+    if (!out) return GP_INVALID_PARAMETER;
+    *out = NULL;
     SV_BITMAP info;
-    if (GetObjectW(bitmap, sizeof(info), &info) != sizeof(info)) {
-        gp_trace("[gp] from HBITMAP GetObject failed");return GP_INVALID_PARAMETER;
-    }
-    gp_trace("[gp] from HBITMAP ready");
-    GP_IMAGE *im = (GP_IMAGE *)gp_alloc(sizeof(*im));
-    if (!im) return GP_OUT_OF_MEMORY;
-    im->type = GP_IMAGE_BITMAP; im->bitmap = bitmap;
-    im->width = info.bmWidth; im->height = info.bmHeight;
-    im->owns_bitmap = 0;
-    *out = im;
-    return GP_OK;
+    if (GetObjectW(bitmap, sizeof(info), &info) != sizeof(info))
+        return GP_INVALID_PARAMETER;
+
+    /* Wine imports HBITMAP pixels as RGB into storage owned by GDI+. */
+    GP_IMAGE source = {.type = GP_IMAGE_BITMAP, .bitmap = bitmap,
+                       .width = info.bmWidth, .height = info.bmHeight};
+    *out = gp_copy_image(&source, 0, 0, source.width, source.height);
+    return *out ? GP_OK : GP_OUT_OF_MEMORY;
 }
 
 static GP_IMAGE *gp_copy_image(const GP_IMAGE *source, int x, int y,
@@ -254,9 +306,14 @@ static GP_IMAGE *gp_copy_image(const GP_IMAGE *source, int x, int y,
     int copy_height = height;
     if (x + copy_width > source->width) copy_width = source->width - x;
     if (y + copy_height > source->height) copy_height = source->height - y;
-    if (copy_width > 0 && copy_height > 0)
-        (void)BitBlt(dst, 0, 0, copy_width, copy_height, src, x, y, 0x00CC0020);
-    (void)DeleteDC(src); (void)DeleteDC(dst);
+    BOOL copied = copy_width <= 0 || copy_height <= 0 ||
+                  BitBlt(dst, 0, 0, copy_width, copy_height, src, x, y, SRCCOPY);
+    DeleteDC(src);
+    DeleteDC(dst);
+    if (!copied) {
+        DeleteObject(bitmap);
+        return NULL;
+    }
     GP_IMAGE *copy = (GP_IMAGE *)gp_alloc(sizeof(*copy));
     if (!copy) { (void)DeleteObject(bitmap); return 0; }
     copy->type = GP_IMAGE_BITMAP; copy->bitmap = bitmap;
@@ -307,7 +364,13 @@ __declspec(dllexport) GpStatus GdipCreateHBITMAPFromBitmap(HANDLE image,
     if (!im || !out) return GP_INVALID_PARAMETER;
     *out = NULL;
     void *bits;
-    HBITMAP bitmap = gp_create_dib(im->width, im->height, &bits);
+    const struct {
+        DWORD size;
+        LONG width, height;
+        WORD planes, bits;
+        DWORD rest[6];
+    } info = {40, im->width, im->height, 1, 32, {0}};
+    HBITMAP bitmap = CreateDIBSection(NULL, &info, 0, &bits, NULL, 0);
     HDC src = bitmap ? CreateCompatibleDC(NULL) : NULL;
     HDC dst = src ? CreateCompatibleDC(NULL) : NULL;
     BOOL copied = FALSE;
@@ -321,12 +384,13 @@ __declspec(dllexport) GpStatus GdipCreateHBITMAPFromBitmap(HANDLE image,
             for (SIZE_T i = 0; i < count; ++i) {
                 DWORD rgb = pixels[i];
                 UINT alpha = im->alpha ? rgb >> 24 : 255;
-                DWORD result = 0xff000000u;
+                DWORD result = alpha << 24;
                 for (UINT shift = 0; shift < 24; shift += 8) {
                     UINT foreground = (rgb >> shift) & 255;
                     UINT behind = (background >> shift) & 255;
-                    result |= ((foreground * alpha + behind * (255 - alpha) + 127)
-                               / 255) << shift;
+                    unsigned channel = (foreground * alpha + 127) / 255;
+                    channel += (behind * (255 - alpha) + 127) / 255;
+                    result |= channel << shift;
                 }
                 pixels[i] = result;
             }
@@ -543,24 +607,6 @@ __declspec(dllexport) GpStatus GdipDrawArcI(HANDLE graphics, HANDLE pen,
     return GP_OK;
 }
 
-__declspec(dllexport) GpStatus GdipDrawImageRectI(HANDLE graphics,
-        HANDLE image, int x, int y, int width, int height)
-{
-    GP_GRAPHICS *g = gp_graphics(graphics); GP_IMAGE *im = gp_image(image);
-    if (!g || !im || width <= 0 || height <= 0 ||
-        width > 4096 || height > 4096 || (unsigned long long)width * height > 4194304) {
-        gp_trace(!g?"[gp] draw graphics invalid":!im?"[gp] draw image invalid":"[gp] draw size invalid");
-        return GP_INVALID_PARAMETER;
-    }
-    HDC src = CreateCompatibleDC(0);
-    if (!src) return GP_OUT_OF_MEMORY;
-    (void)SelectObject(src, im->bitmap);
-    (void)StretchBlt(g->hdc, x, y, width, height, src, 0, 0,
-                     im->width, im->height, 0x00CC0020);
-    (void)DeleteDC(src);
-    return GP_OK;
-}
-
 #define GP_DRAW_MODE(Name, field, limit) \
 __declspec(dllexport) GpStatus GdipSet##Name(HANDLE graphics, int value) \
 { \
@@ -714,7 +760,7 @@ __declspec(dllexport) GpStatus GdipGetImagePixelFormat(HANDLE image, int *format
 {
     GP_IMAGE *im = gp_image(image);
     if (!im || !format) return GP_INVALID_PARAMETER;
-    *format = 0x00022009; /* PixelFormat32bppRGB for the current raster backend. */
+    *format = im->alpha ? 0x0026200a : 0x00022009; /* 32bpp ARGB or RGB */
     return GP_OK;
 }
 
@@ -723,6 +769,12 @@ __declspec(dllexport) GpStatus GdipBitmapGetPixel(HANDLE image, int x, int y, UI
     GP_IMAGE *im = gp_image(image);
     if (!im || !argb || x < 0 || y < 0 || x >= im->width || y >= im->height)
         return GP_INVALID_PARAMETER;
+    GP_DIB_SECTION dib;
+    if (gp_get_dib32(im, &dib)) {
+        DWORD pixel = gp_dib32_row(&dib, y)[x];
+        *argb = im->alpha ? pixel : pixel | 0xff000000u;
+        return GP_OK;
+    }
     HDC dc = CreateCompatibleDC(NULL);
     if (!dc) return GP_OUT_OF_MEMORY;
     SelectObject(dc, im->bitmap);
@@ -769,31 +821,74 @@ static const GP_CODEC_INFO gp_png_codec = {
     .signature_mask = gp_png_signature_mask,
 };
 
+static const BYTE gp_bmp_signature[] = {'B', 'M'};
+static const BYTE gp_jpeg_signature[] = {0xff, 0xd8};
+static const BYTE gp_gif_signature[12] = "GIF87aGIF89a";
+static const BYTE gp_codec_mask[] = {255, 255, 255, 255, 255, 255,
+                                    255, 255, 255, 255, 255, 255};
+/* Codec metadata follows Wine dlls/gdiplus/image.c. */
+static const GP_CODEC_INFO gp_bmp_codec = {
+    .clsid = {0x557cf400, 0x1a04, 0x11d3, {0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}},
+    .format = {0xb96b3cab, 0x0728, 0x11d3, {0x9d,0x7b,0,0,0xf8,0x1e,0xf3,0x2e}},
+    .codec_name = L"Built-in BMP", .description = L"BMP", .extensions = L"*.BMP;*.DIB;*.RLE",
+    .mime_type = L"image/bmp", .flags = 0x00010007, .version = 1,
+    .signature_count = 1, .signature_size = sizeof(gp_bmp_signature),
+    .signature = gp_bmp_signature, .signature_mask = gp_codec_mask,
+};
+static const GP_CODEC_INFO gp_jpeg_codec = {
+    .clsid = {0x557cf401, 0x1a04, 0x11d3, {0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}},
+    .format = {0xb96b3cae, 0x0728, 0x11d3, {0x9d,0x7b,0,0,0xf8,0x1e,0xf3,0x2e}},
+    .codec_name = L"Built-in JPEG", .description = L"JPEG", .extensions = L"*.JPG;*.JPEG;*.JPE;*.JFIF",
+    .mime_type = L"image/jpeg", .flags = 0x00010007, .version = 1,
+    .signature_count = 1, .signature_size = sizeof(gp_jpeg_signature),
+    .signature = gp_jpeg_signature, .signature_mask = gp_codec_mask,
+};
+static const GP_CODEC_INFO gp_gif_codec = {
+    .clsid = {0x557cf402, 0x1a04, 0x11d3, {0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}},
+    .format = {0xb96b3cb0, 0x0728, 0x11d3, {0x9d,0x7b,0,0,0xf8,0x1e,0xf3,0x2e}},
+    .codec_name = L"Built-in GIF", .description = L"GIF", .extensions = L"*.GIF",
+    .mime_type = L"image/gif", .flags = 0x00010006, .version = 1,
+    .signature_count = 2, .signature_size = 6,
+    .signature = gp_gif_signature, .signature_mask = gp_codec_mask,
+};
+static const GP_CODEC_INFO *const gp_codecs[] = {
+    &gp_bmp_codec, &gp_jpeg_codec, &gp_gif_codec, &gp_png_codec
+};
+
 __declspec(dllexport) GpStatus GdipGetImageDecodersSize(UINT *count, UINT *size)
 {
     if (!count || !size) return GP_INVALID_PARAMETER;
-    *count = 1;
-    *size = sizeof(gp_png_codec);
+    *count = sizeof(gp_codecs) / sizeof(gp_codecs[0]);
+    *size = *count * sizeof(GP_CODEC_INFO);
     return GP_OK;
 }
 
 __declspec(dllexport) GpStatus GdipGetImageDecoders(UINT count, UINT size,
                                                    GP_CODEC_INFO *out)
 {
-    if (!count || size < sizeof(gp_png_codec) || !out) return GP_INVALID_PARAMETER;
-    *out = gp_png_codec;
+    UINT expected, required;
+    GdipGetImageDecodersSize(&expected, &required);
+    if (count != expected || size != required || !out) return GP_GENERIC_ERROR;
+    for (UINT i = 0; i < expected; ++i) out[i] = *gp_codecs[i];
     return GP_OK;
 }
 
 __declspec(dllexport) GpStatus GdipGetImageEncodersSize(UINT *count, UINT *size)
 {
-    return GdipGetImageDecodersSize(count, size);
+    if (!count || !size) return GP_INVALID_PARAMETER;
+    *count = 3;
+    *size = *count * sizeof(GP_CODEC_INFO);
+    return GP_OK;
 }
 
 __declspec(dllexport) GpStatus GdipGetImageEncoders(UINT count, UINT size,
                                                    GP_CODEC_INFO *out)
 {
-    return GdipGetImageDecoders(count, size, out);
+    if (count != 3 || size != 3 * sizeof(GP_CODEC_INFO) || !out) return GP_GENERIC_ERROR;
+    out[0] = gp_bmp_codec;
+    out[1] = gp_jpeg_codec;
+    out[2] = gp_png_codec;
+    return GP_OK;
 }
 
 __declspec(dllexport) GpStatus GdipGetImageRawFormat(HANDLE image, GP_GUID *format)
@@ -823,21 +918,35 @@ __declspec(dllexport) GpStatus GdipGetAllPropertyItems(HANDLE image, UINT size,
 typedef struct {
     GP_COM *factory, *stream, *decoder, *frame;
     void *pixels;
-} GP_PNG_DECODE;
+} GP_IMAGE_DECODE;
 
 static void gp_release_com(GP_COM *object)
 {
     if (object) ((UINT (*)(GP_COM *))object->methods[2])(object);
 }
 
-static GpStatus gp_decode_png(const BYTE *bytes, UINT size, HANDLE *out)
+static GpStatus gp_decode_image(const BYTE *bytes, UINT size, HANDLE *out)
 {
+    const GP_CODEC_INFO *codec = NULL;
+    for (UINT i = 0; i < sizeof(gp_codecs) / sizeof(gp_codecs[0]); ++i) {
+        const GP_CODEC_INFO *candidate = gp_codecs[i];
+        if (size < candidate->signature_size) continue;
+        for (UINT j = 0; j < candidate->signature_count; ++j) {
+            UINT offset = j * candidate->signature_size, n = 0;
+            while (n < candidate->signature_size &&
+                   (bytes[n] & candidate->signature_mask[offset + n]) ==
+                    candidate->signature[offset + n]) ++n;
+            if (n == candidate->signature_size) { codec = candidate; break; }
+        }
+        if (codec) break;
+    }
+    if (!codec) return 13;
     HANDLE module = LoadLibraryA("windowscodecs.dll");
     if (!module) return GP_NOT_IMPLEMENTED;
     LONG (*create_factory)(UINT, GP_COM **) =
         (LONG (*)(UINT, GP_COM **))GetProcAddress(module, "WICCreateImagingFactory_Proxy");
     if (!create_factory) return GP_NOT_IMPLEMENTED;
-    GP_PNG_DECODE decode = {0};
+    GP_IMAGE_DECODE decode = {0};
     GpStatus status = 13; /* UnknownImageFormat */
     if (create_factory(0x236, &decode.factory) < 0 ||
         ((LONG (*)(GP_COM *, GP_COM **))decode.factory->methods[14])
@@ -882,8 +991,8 @@ static GpStatus gp_decode_png(const BYTE *bytes, UINT size, HANDLE *out)
     }
     *image = (GP_IMAGE){.type = GP_IMAGE_BITMAP, .bitmap = bitmap,
                         .width = (int)width, .height = (int)height,
-                        .owns_bitmap = 1, .file_format = &gp_png_codec.format,
-                        .alpha = TRUE};
+                        .owns_bitmap = 1, .file_format = &codec->format,
+                        .alpha = codec != &gp_jpeg_codec && codec != &gp_bmp_codec};
     *out = image;
     status = GP_OK;
 
@@ -908,7 +1017,7 @@ __declspec(dllexport) GpStatus GdipCreateBitmapFromFile(const WCHAR *path, HANDL
         if (data) {
             DWORD read = 0;
             if (ReadFile(file, data, size, &read, NULL) && read == size)
-                result = gp_decode_png(data, size, out);
+                result = gp_decode_image(data, size, out);
             GlobalFree(data);
         } else result = GP_OUT_OF_MEMORY;
     }
@@ -1034,14 +1143,152 @@ static GpStatus gp_write_png(const GP_IMAGE *bitmap, GP_WRITE_BYTES write,
     return ok ? GP_OK : GP_GENERIC_ERROR;
 }
 
-static BOOL gp_png_encoder(const GP_GUID *encoder)
+static BOOL gp_encoder_matches(const GP_GUID *encoder, const GP_CODEC_INFO *codec)
 {
-    const GP_GUID *png = &gp_png_codec.clsid;
-    if (!encoder || encoder->data1 != png->data1 ||
-        encoder->data2 != png->data2 || encoder->data3 != png->data3) return FALSE;
-    for (UINT i = 0; i < sizeof(png->data4); ++i)
-        if (encoder->data4[i] != png->data4[i]) return FALSE;
+    const GP_GUID *id = &codec->clsid;
+    if (!encoder || encoder->data1 != id->data1 ||
+        encoder->data2 != id->data2 || encoder->data3 != id->data3) return FALSE;
+    for (UINT i = 0; i < sizeof(id->data4); ++i)
+        if (encoder->data4[i] != id->data4[i]) return FALSE;
     return TRUE;
+}
+
+static GpStatus gp_write_bmp(const GP_IMAGE *bitmap, GP_WRITE_BYTES write, HANDLE target)
+{
+    UINT w = bitmap->width, h = bitmap->height;
+    if (!w || !h || w > 4096 || h > 4096) return GP_INVALID_PARAMETER;
+    UINT stride = (w * 3 + 3) & ~3u;
+    BYTE *pixels = gp_alloc((SIZE_T)stride * h);
+    if (!pixels) return GP_OUT_OF_MEMORY;
+    struct {
+        DWORD size;
+        LONG width, height;
+        WORD planes, bits;
+        DWORD rest[6];
+    } info = {40, (LONG)w, (LONG)h, 1, 24, {0}};
+    HDC dc = CreateCompatibleDC(NULL);
+    BOOL read = dc && GetDIBits(dc, bitmap->bitmap, 0, h, pixels, &info, 0) == (int)h;
+    if (dc) DeleteDC(dc);
+    if (!read) { GdipFree(pixels); return GP_GENERIC_ERROR; }
+    BYTE header[14] = {'B', 'M'};
+    UINT size = 54 + stride * h;
+    for (UINT i = 0; i < 4; ++i) header[2 + i] = (BYTE)(size >> (8 * i));
+    header[10] = 54;
+    BOOL ok = write(target, header, sizeof(header)) &&
+              write(target, &info, 40) && write(target, pixels, stride * h);
+    GdipFree(pixels);
+    return ok ? GP_OK : GP_GENERIC_ERROR;
+}
+
+typedef struct {
+    GP_WRITE_BYTES write;
+    HANDLE target;
+    BYTE buffer[4096];
+    UINT used;
+    BOOL failed;
+} GP_JPEG_OUTPUT;
+
+static void gp_jpeg_flush(GP_JPEG_OUTPUT *out)
+{
+    if (out->used && !out->failed)
+        out->failed = !out->write(out->target, out->buffer, out->used);
+    out->used = 0;
+}
+
+static void gp_jpeg_write(void *context, void *data, int size)
+{
+    GP_JPEG_OUTPUT *out = context;
+    const BYTE *source = data;
+    while (size > 0 && !out->failed) {
+        UINT count = sizeof(out->buffer) - out->used;
+        if (count > (UINT)size) count = (UINT)size;
+        for (UINT i = 0; i < count; ++i) out->buffer[out->used + i] = source[i];
+        out->used += count;
+        source += count;
+        size -= count;
+        if (out->used == sizeof(out->buffer)) gp_jpeg_flush(out);
+    }
+}
+
+typedef struct {
+    GP_GUID guid;
+    ULONG count, type;
+    const void *value;
+} GP_ENCODER_PARAMETER;
+
+typedef struct {
+    UINT count;
+    GP_ENCODER_PARAMETER values[];
+} GP_ENCODER_PARAMETERS;
+
+static int gp_jpeg_quality(const GP_ENCODER_PARAMETERS *parameters)
+{
+    static const GP_GUID quality = {0x1d5be4b5, 0xfa4a, 0x452d,
+                                    {0x9c,0xdd,0x5d,0xb3,0x51,0x05,0xe7,0xeb}};
+    if (parameters) for (UINT i = 0; i < parameters->count; ++i) {
+        const GP_ENCODER_PARAMETER *p = &parameters->values[i];
+        if (p->guid.data1 != quality.data1 || p->guid.data2 != quality.data2 ||
+            p->guid.data3 != quality.data3 || p->count != 1 || p->type != 4 || !p->value)
+            continue;
+        UINT n = 0;
+        while (n < 8 && p->guid.data4[n] == quality.data4[n]) ++n;
+        if (n != 8) continue;
+        ULONG value = *(const ULONG *)p->value;
+        return value > 100 ? 100 : value ? (int)value : 1;
+    }
+    return 75;
+}
+
+static GpStatus gp_write_jpeg(const GP_IMAGE *bitmap, GP_WRITE_BYTES write,
+                              HANDLE target, const void *parameters)
+{
+    UINT w = bitmap->width, h = bitmap->height;
+    if (!w || !h || w > 4096 || h > 4096) return GP_INVALID_PARAMETER;
+    HANDLE module = LoadLibraryA("windowscodecs.dll");
+    if (!module) return GP_NOT_IMPLEMENTED;
+    int (*encode)(void (*)(void *, void *, int), void *, int, int, const void *, int) =
+        (void *)GetProcAddress(module, "SvWicEncodeJpeg");
+    if (!encode) return GP_NOT_IMPLEMENTED;
+    DWORD *pixels = gp_alloc((SIZE_T)w * h * 4);
+    if (!pixels) return GP_OUT_OF_MEMORY;
+    struct {
+        DWORD size;
+        LONG width, height;
+        WORD planes, bits;
+        DWORD rest[6];
+    } info = {40, (LONG)w, -(LONG)h, 1, 32, {0}};
+    HDC dc = CreateCompatibleDC(NULL);
+    BOOL read = dc && GetDIBits(dc, bitmap->bitmap, 0, h, pixels, &info, 0) == (int)h;
+    if (dc) DeleteDC(dc);
+    if (!read) { GdipFree(pixels); return GP_GENERIC_ERROR; }
+    for (SIZE_T i = 0; i < (SIZE_T)w * h; ++i) {
+        DWORD p = pixels[i];
+        pixels[i] = (p & 0xff00ff00u) | ((p & 255) << 16) | ((p >> 16) & 255);
+    }
+    GP_JPEG_OUTPUT *output = gp_alloc(sizeof(*output));
+    if (!output) { GdipFree(pixels); return GP_OUT_OF_MEMORY; }
+    output->write = write;
+    output->target = target;
+    BOOL ok = encode(gp_jpeg_write, output, w, h, pixels, gp_jpeg_quality(parameters));
+    gp_jpeg_flush(output);
+    ok = ok && !output->failed;
+    GdipFree(output);
+    GdipFree(pixels);
+    return ok ? GP_OK : GP_GENERIC_ERROR;
+}
+
+static BOOL gp_supported_encoder(const GP_GUID *encoder)
+{
+    return gp_encoder_matches(encoder, &gp_png_codec) ||
+           gp_encoder_matches(encoder, &gp_bmp_codec) || gp_encoder_matches(encoder, &gp_jpeg_codec);
+}
+
+static GpStatus gp_encode_image(const GP_IMAGE *bitmap, const GP_GUID *encoder,
+                               GP_WRITE_BYTES write, HANDLE target, const void *parameters)
+{
+    if (gp_encoder_matches(encoder, &gp_bmp_codec)) return gp_write_bmp(bitmap, write, target);
+    if (gp_encoder_matches(encoder, &gp_jpeg_codec)) return gp_write_jpeg(bitmap, write, target, parameters);
+    return gp_write_png(bitmap, write, target);
 }
 
 static BOOL gp_write_file(HANDLE file, const void *data, UINT size)
@@ -1062,21 +1309,19 @@ static BOOL gp_write_stream(HANDLE target, const void *data, UINT size)
 __declspec(dllexport) GpStatus GdipSaveImageToStream(HANDLE image, GP_COM *stream,
                                        const GP_GUID *encoder, const void *parameters)
 {
-    (void)parameters;
     GP_IMAGE *bitmap = gp_image(image);
-    if (!bitmap || !stream || !gp_png_encoder(encoder)) return GP_INVALID_PARAMETER;
-    return gp_write_png(bitmap, gp_write_stream, stream);
+    if (!bitmap || !stream || !gp_supported_encoder(encoder)) return GP_INVALID_PARAMETER;
+    return gp_encode_image(bitmap, encoder, gp_write_stream, stream, parameters);
 }
 
 __declspec(dllexport) GpStatus GdipSaveImageToFile(HANDLE image, const WCHAR *path,
                                      const GP_GUID *encoder, const void *parameters)
 {
-    (void)parameters;
     GP_IMAGE *bitmap = gp_image(image);
-    if (!bitmap || !path || !gp_png_encoder(encoder)) return GP_INVALID_PARAMETER;
+    if (!bitmap || !path || !gp_supported_encoder(encoder)) return GP_INVALID_PARAMETER;
     HANDLE file = CreateFileW(path, 0x40000000u, 0, NULL, 2, 0x80, NULL);
     if (file == (HANDLE)(ULONG_PTR)-1) return GP_GENERIC_ERROR;
-    GpStatus result = gp_write_png(bitmap, gp_write_file, file);
+    GpStatus result = gp_encode_image(bitmap, encoder, gp_write_file, file, parameters);
     CloseHandle(file);
     return result;
 }
@@ -1099,7 +1344,7 @@ __declspec(dllexport) GpStatus GdipCreateBitmapFromStream(GP_COM *stream, HANDLE
     if (!data) return GP_OUT_OF_MEMORY;
     GpStatus result = 13;
     if (read(stream, data, size, &done) >= 0 && done == size)
-        result = gp_decode_png(data, size, out);
+        result = gp_decode_image(data, size, out);
     GlobalFree(data);
     return result;
 }
@@ -1175,6 +1420,127 @@ __declspec(dllexport) GpStatus GdipFillRectangle(HANDLE graphics, HANDLE brush,
                              target.right - target.left, target.bottom - target.top);
 }
 
+static DWORD gp_argb_over(DWORD foreground, DWORD background)
+{
+    unsigned alpha = foreground >> 24;
+    unsigned behind = ((background >> 24) * (255 - alpha) + 127) / 255;
+    unsigned total = alpha + behind;
+    if (!total) return 0;
+    DWORD result = total << 24;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        unsigned src = (foreground >> shift) & 255, dst = (background >> shift) & 255;
+        result |= ((src * alpha + dst * behind + total / 2) / total) << shift;
+    }
+    return result;
+}
+
+static GpStatus gp_draw_device_image(GP_GRAPHICS *g, GP_IMAGE *im, RECT target,
+        int sx, int sy, int sw, int sh, const GP_IMAGE_ATTRIBUTES *attribute)
+{
+    int width = target.right - target.left;
+    int height = target.bottom - target.top;
+    if (!width || !height) return GP_OK;
+    int key = attribute && attribute->enabled[1] ? 1 :
+              attribute && attribute->enabled[0] ? 0 : -1;
+    if (key >= 0 && attribute->low[key] != attribute->high[key])
+        return GP_NOT_IMPLEMENTED;
+    HDC dc = CreateCompatibleDC(NULL);
+    if (!dc) return GP_OUT_OF_MEMORY;
+    SelectObject(dc, im->bitmap);
+    int adjustment = attribute && attribute->use_matrix[1] ? 1 :
+                     attribute && attribute->use_matrix[0] ? 0 : -1;
+    BOOL ok;
+    BOOL alpha_target = g->alpha_target;
+    if (adjustment < 0 && !im->alpha && !alpha_target) {
+        ok = key < 0
+            ? StretchBlt(g->hdc, target.left, target.top, width, height,
+                         dc, sx, sy, sw, sh, SRCCOPY)
+            : GdiTransparentBlt(g->hdc, target.left, target.top, width, height,
+                                dc, sx, sy, sw, sh, gp_color(attribute->low[key]));
+    } else {
+        /* Wine stages premultiplied pixels in a DIB and blends them in one
+         * GDI operation. Clip before allocating and keep the original sampling origin. */
+        RECT clip;
+        if (!GetClipBox(g->hdc, &clip)) {
+            DeleteDC(dc);
+            return GP_GENERIC_ERROR;
+        }
+        int left = target.left > clip.left ? target.left : clip.left;
+        int top = target.top > clip.top ? target.top : clip.top;
+        int right = target.right < clip.right ? target.right : clip.right;
+        int bottom = target.bottom < clip.bottom ? target.bottom : clip.bottom;
+        if (left >= right || top >= bottom) {
+            DeleteDC(dc);
+            return GP_OK;
+        }
+        int draw_width = right - left, draw_height = bottom - top;
+        DWORD *pixels = NULL;
+        HBITMAP buffer = gp_create_dib(draw_width, draw_height, (void **)&pixels);
+        HDC staging = buffer ? CreateCompatibleDC(NULL) : NULL;
+        if (!staging) {
+            if (buffer) DeleteObject(buffer);
+            DeleteDC(dc);
+            return GP_OUT_OF_MEMORY;
+        }
+        SelectObject(staging, buffer);
+        BOOL copy = g->state.compositing == 1;
+        if (alpha_target && !copy &&
+            !BitBlt(staging, 0, 0, draw_width, draw_height, g->hdc, left, top, SRCCOPY)) {
+            DeleteDC(staging);
+            DeleteObject(buffer);
+            DeleteDC(dc);
+            return GP_GENERIC_ERROR;
+        }
+        GP_DIB_SECTION dib;
+        BOOL direct = gp_get_dib32(im, &dib);
+        const float *matrix = adjustment >= 0 ? attribute->matrix[adjustment] : NULL;
+        DWORD color_key = key >= 0 ? attribute->low[key] & 0x00ffffffu : 0;
+        for (int j = top; j < bottom; ++j) {
+            long long py = sy + (long long)(j - target.top) * sh / height;
+            if (py < 0 || py >= im->height) continue;
+            const DWORD *row = direct ? gp_dib32_row(&dib, (int)py) : NULL;
+            for (int i = left; i < right; ++i) {
+                long long px = sx + (long long)(i - target.left) * sw / width;
+                if (px < 0 || px >= im->width) continue;
+                DWORD pixel = row ? row[px] : GetPixel(dc, (int)px, (int)py);
+                if (!row) {
+                    if (pixel == CLR_INVALID) continue;
+                    pixel = gp_color(pixel) | 0xff000000u;
+                }
+                if (key >= 0 && (pixel & 0x00ffffffu) == color_key) continue;
+                unsigned channels[] = {(pixel >> 16) & 255, (pixel >> 8) & 255,
+                                       pixel & 255, im->alpha ? pixel >> 24 : 255};
+                if (matrix) {
+                    unsigned input[] = {channels[0], channels[1], channels[2], channels[3]};
+                    for (int k = 0; k < 4; ++k) {
+                        float c = input[0] * matrix[k] + input[1] * matrix[5 + k] +
+                                  input[2] * matrix[10 + k] + input[3] * matrix[15 + k] +
+                                  255 * matrix[20 + k];
+                        channels[k] = !(c > 0) ? 0 : c >= 255 ? 255 : (unsigned)(c + 0.5f);
+                    }
+                }
+                unsigned alpha = channels[3];
+                DWORD result = alpha << 24;
+                for (int k = 0; k < 3; ++k) {
+                    unsigned channel = channels[k];
+                    if (!copy && !alpha_target) channel = (channel * alpha + 127) / 255;
+                    result |= channel << (16 - 8 * k);
+                }
+                DWORD *pixel_out = pixels + (SIZE_T)(j - top) * draw_width + (i - left);
+                *pixel_out = alpha_target && !copy ? gp_argb_over(result, *pixel_out) : result;
+            }
+        }
+        ok = copy || alpha_target
+            ? BitBlt(g->hdc, left, top, draw_width, draw_height, staging, 0, 0, SRCCOPY)
+            : GdiAlphaBlend(g->hdc, left, top, draw_width, draw_height, staging, 0, 0,
+                            draw_width, draw_height, 0x01ff0000u);
+        DeleteDC(staging);
+        DeleteObject(buffer);
+    }
+    DeleteDC(dc);
+    return ok ? GP_OK : 1; /* GenericError */
+}
+
 __declspec(dllexport) GpStatus GdipDrawImageRectRectI(HANDLE graphics, HANDLE image,
     int x, int y, int width, int height, int sx, int sy, int sw, int sh,
     int unit, const GP_IMAGE_ATTRIBUTES *attribute, void *abort, void *abort_data)
@@ -1189,56 +1555,16 @@ __declspec(dllexport) GpStatus GdipDrawImageRectRectI(HANDLE graphics, HANDLE im
     GpStatus status = gp_transform_rect(g, (float)x, (float)y, (float)width,
                                         (float)height, &target);
     if (status != GP_OK) return status;
-    width = target.right - target.left;
-    height = target.bottom - target.top;
-    if (!width || !height) return GP_OK;
-    int key = attribute && attribute->enabled[1] ? 1 :
-              attribute && attribute->enabled[0] ? 0 : -1;
-    if (key >= 0 && attribute->low[key] != attribute->high[key])
-        return GP_NOT_IMPLEMENTED;
-    HDC dc = CreateCompatibleDC(NULL);
-    if (!dc) return GP_OUT_OF_MEMORY;
-    SelectObject(dc, im->bitmap);
-    int adjustment = attribute && attribute->use_matrix[1] ? 1 :
-                     attribute && attribute->use_matrix[0] ? 0 : -1;
-    if (adjustment >= 0) {
-        const float *m = attribute->matrix[adjustment];
-        RECT clip;
-        if (!GetClipBox(g->hdc,&clip)) { DeleteDC(dc); return GP_GENERIC_ERROR; }
-        int left = target.left > clip.left ? target.left : clip.left;
-        int top = target.top > clip.top ? target.top : clip.top;
-        for (int j=top; j<target.bottom && j<clip.bottom; ++j) {
-            long long py=sy+(long long)(j-target.top)*sh/height;
-            if (py<0 || py>=im->height) continue;
-            for (int i=left; i<target.right && i<clip.right; ++i) {
-                long long px=sx+(long long)(i-target.left)*sw/width;
-                if (px<0 || px>=im->width) continue;
-                COLORREF src=GetPixel(dc,px,py);
-                if (src==CLR_INVALID || (key>=0 && src==gp_color(attribute->low[key]))) continue;
-                unsigned channels[4];
-                for (int k=0;k<4;k++) {
-                    float c=(src&255)*m[k]+((src>>8)&255)*m[5+k]+
-                            ((src>>16)&255)*m[10+k]+255*(m[15+k]+m[20+k]);
-                    channels[k]=!(c>0)?0:c>=255?255:(unsigned)(c+0.5f);
-                }
-                unsigned alpha=channels[3];
-                if (!alpha) continue;
-                COLORREF dst=alpha==255?0:GetPixel(g->hdc,i,j), result=0;
-                for (int k=0;k<3;k++)
-                    result|=((channels[k]*alpha+((dst>>(8*k))&255)*(255-alpha)+127)/255)<<(8*k);
-                SetPixel(g->hdc,i,j,result);
-            }
-        }
-        DeleteDC(dc);
-        return GP_OK;
-    }
-    BOOL ok = key < 0
-        ? StretchBlt(g->hdc, target.left, target.top, width, height,
-                     dc, sx, sy, sw, sh, SRCCOPY)
-        : GdiTransparentBlt(g->hdc, target.left, target.top, width, height,
-                            dc, sx, sy, sw, sh, gp_color(attribute->low[key]));
-    DeleteDC(dc);
-    return ok ? GP_OK : 1; /* GenericError */
+    return gp_draw_device_image(g, im, target, sx, sy, sw, sh, attribute);
+}
+
+__declspec(dllexport) GpStatus GdipDrawImageRectI(HANDLE graphics,
+        HANDLE image, int x, int y, int width, int height)
+{
+    GP_IMAGE *im = gp_image(image);
+    if (!im) return GP_INVALID_PARAMETER;
+    return GdipDrawImageRectRectI(graphics, image, x, y, width, height,
+                                 0, 0, im->width, im->height, 2, NULL, NULL, NULL);
 }
 
 __declspec(dllexport) GpStatus GdipDrawImagePointRectI(HANDLE graphics, HANDLE image,
@@ -1400,7 +1726,15 @@ __declspec(dllexport) GpStatus GdipBitmapLockBits(HANDLE image, const GP_RECT_I 
     GP_BITMAP_LOCK *lock = gp_alloc(sizeof(*lock) +
         (SIZE_T)area.width * area.height * sizeof(UINT));
     if (!lock) return GP_OUT_OF_MEMORY;
-    if (flags & 1) {
+    GP_DIB_SECTION dib;
+    if ((flags & 1) && gp_get_dib32(bitmap, &dib)) {
+        for (int y = 0; y < area.height; ++y) {
+            const DWORD *source = gp_dib32_row(&dib, area.y + y) + area.x;
+            for (int x = 0; x < area.width; ++x)
+                lock->pixels[(SIZE_T)y * area.width + x] =
+                    bitmap->alpha ? source[x] : source[x] | 0xff000000u;
+        }
+    } else if (flags & 1) {
         HDC dc = CreateCompatibleDC(NULL);
         if (!dc) {
             GlobalFree(lock);
@@ -1429,7 +1763,17 @@ __declspec(dllexport) GpStatus GdipBitmapUnlockBits(HANDLE image, GP_BITMAP_DATA
     GP_BITMAP_LOCK *lock = bitmap->lock;
     if (lock->output != data || data->reserved != (ULONG_PTR)lock)
         return GP_INVALID_PARAMETER;
-    if (lock->flags & 2) {
+    GP_DIB_SECTION dib;
+    if ((lock->flags & 2) && gp_get_dib32(bitmap, &dib)) {
+        for (int y = 0; y < lock->rect.height; ++y) {
+            DWORD *destination = gp_dib32_row(&dib, lock->rect.y + y) + lock->rect.x;
+            for (int x = 0; x < lock->rect.width; ++x) {
+                DWORD pixel = lock->pixels[(SIZE_T)y * lock->rect.width + x];
+                destination[x] = data->format == 0x0026200a ? pixel : pixel | 0xff000000u;
+            }
+        }
+        if (data->format == 0x0026200a) bitmap->alpha = TRUE;
+    } else if (lock->flags & 2) {
         HDC dc = CreateCompatibleDC(NULL);
         if (!dc) return GP_OUT_OF_MEMORY;
         SelectObject(dc, bitmap->bitmap);
@@ -1496,19 +1840,48 @@ GP_ENTRY GdipSetClipRectI(HANDLE g,int x,int y,int w,int h,int mode)
     return GdipSetClipRect(g,x,y,w,h,mode);
 }
 
-GP_ENTRY GdipCreateBitmapFromGdiDib(const int *info,const void *bits,HANDLE *out)
+__declspec(dllimport) HBITMAP CreateDIBitmap(HDC dc, const void *header,
+    DWORD flags, const void *bits, const void *info, UINT usage);
+
+GP_ENTRY GdipCreateBitmapFromGdiDib(const void *info, const void *bits, HANDLE *out)
 {
-    if (!info || !bits || !out || info[0]<40 || info[1]<=0 ||
-        !info[2] || info[2]==(-2147483647-1)) return GP_INVALID_PARAMETER;
-    int h=info[2]<0 ? -info[2] : info[2];
-    HANDLE image=NULL;
-    int status=GdipCreateBitmapFromScan0(info[1],h,0,0,NULL,&image);
-    if(status) return status;
-    if(SetDIBits(NULL,gp_image(image)->bitmap,0,h,bits,info,0)!=h){
-        GdipDisposeImage(image);
-        return GP_GENERIC_ERROR;
+    if (!out) return GP_INVALID_PARAMETER;
+    *out = NULL;
+    const struct {
+        DWORD size;
+        LONG width, height;
+        WORD planes, depth;
+        DWORD compression;
+    } *header = info;
+    if (!header || !bits || header->size < 40 || header->width <= 0 ||
+        !header->height || header->height == (-2147483647 - 1) ||
+        header->planes != 1 || header->compression)
+        return GP_INVALID_PARAMETER;
+    int height = header->height < 0 ? -header->height : header->height;
+    if (header->depth == 24 || header->depth == 32) {
+        /* Wine passes a signed stride to Scan0 to normalize DIB orientation. */
+        long long pitch = ((long long)header->width * (header->depth / 8) + 3) & ~3LL;
+        if (pitch > 2147483647) return GP_INVALID_PARAMETER;
+        int stride = (int)pitch;
+        const BYTE *first = bits;
+        if (header->height > 0) {
+            first += (SIZE_T)(height - 1) * stride;
+            stride = -stride;
+        }
+        int format = header->depth == 24 ? 0x00021808 : 0x00022009;
+        return GdipCreateBitmapFromScan0(header->width, height, stride, format, first, out);
     }
-    *out=image;
+    if (header->depth != 8) return GP_NOT_IMPLEMENTED;
+    HBITMAP bitmap = CreateDIBitmap(NULL, info, 4 /* CBM_INIT */, bits, info, 0);
+    if (!bitmap) return GP_GENERIC_ERROR;
+    GP_IMAGE *image = gp_alloc(sizeof(*image));
+    if (!image) {
+        DeleteObject(bitmap);
+        return GP_OUT_OF_MEMORY;
+    }
+    *image = (GP_IMAGE){.type = GP_IMAGE_BITMAP, .bitmap = bitmap, .owns_bitmap = TRUE,
+                       .width = header->width, .height = height};
+    *out = image;
     return GP_OK;
 }
 
@@ -1517,6 +1890,11 @@ GP_ENTRY GdipBitmapSetPixel(HANDLE image,int x,int y,UINT argb)
     GP_IMAGE *im=gp_image(image);
     if(!im || (UINT)x>=(UINT)im->width || (UINT)y>=(UINT)im->height)
         return GP_INVALID_PARAMETER;
+    GP_DIB_SECTION dib;
+    if (gp_get_dib32(im, &dib)) {
+        gp_dib32_row(&dib, y)[x] = im->alpha ? argb : argb | 0xff000000u;
+        return GP_OK;
+    }
     HDC dc=CreateCompatibleDC(NULL);
     if(!dc) return GP_OUT_OF_MEMORY;
     HGDIOBJ old=SelectObject(dc,im->bitmap);
@@ -1873,14 +2251,17 @@ GP_ENTRY GdipSetPropertyItem(HANDLE image,const GP_PROPERTY *item)
 GP_ENTRY GdipDrawImagePointsI(HANDLE graphics,HANDLE image,const POINT *points,int n)
 {
     GP_GRAPHICS *g=gp_graphics(graphics);
-    if(!g || !points || n!=3) return GP_INVALID_PARAMETER;
+    GP_IMAGE *im = gp_image(image);
+    if (!g || !im || !points || n != 3) return GP_INVALID_PARAMETER;
+    if (g->borrowed_dc) return GP_OBJECT_BUSY;
     POINT v[3]={points[0],points[1],points[2]};
     int status=GdipTransformMatrixPointsI(&g->state.transform,v,3);
     if(status) return status;
     if(v[0].y!=v[1].y || v[0].x!=v[2].x) return GP_NOT_IMPLEMENTED;
     long long w=(long long)v[1].x-v[0].x,h=(long long)v[2].y-v[0].y;
     if(w<=0 || h<=0 || w>4096 || h>4096) return GP_INVALID_PARAMETER;
-    return GdipDrawImageRectI(graphics,image,v[0].x,v[0].y,w,h);
+    RECT target = {v[0].x, v[0].y, v[1].x, v[2].y};
+    return gp_draw_device_image(g, im, target, 0, 0, im->width, im->height, NULL);
 }
 
 GP_ENTRY GdipSetImageAttributesColorMatrix(GP_IMAGE_ATTRIBUTES *a,int type,BOOL enable,

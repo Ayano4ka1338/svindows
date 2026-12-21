@@ -1035,11 +1035,65 @@ __declspec(dllexport) int __crtGetStringTypeW(DWORD info, const WCHAR *src,
     return 1;
 }
 
-__declspec(dllexport) void *__RTDynamicCast(void *object,long vf_delta,
-                                             void *source_type,void *target_type,
-                                             int is_reference)
+typedef struct {
+    DWORD signature, offset, constructor_displacement;
+    DWORD type, hierarchy, self;
+} CRT_RTTI_LOCATOR;
+
+typedef struct {
+    DWORD signature, attributes, count, bases;
+} CRT_RTTI_HIERARCHY;
+
+typedef struct {
+    DWORD type, contained_bases;
+    int member_offset, vbtable_offset, vbase_offset;
+    DWORD attributes;
+} CRT_RTTI_BASE;
+
+__declspec(dllimport) BOOL GetModuleHandleExA(DWORD, const char *, HANDLE *);
+
+__declspec(dllexport) void *__RTDynamicCast(void *object, long vf_delta,
+                                            void *source_type, void *target_type,
+                                            int is_reference)
 {
-    (void)object;(void)vf_delta;(void)source_type;(void)target_type;(void)is_reference;
+    (void)vf_delta;
+    (void)source_type;
+    (void)is_reference;
+    if (!object || !target_type) return 0;
+
+    /* MSVC x64 stores the complete-object locator before the vtable.
+     * Follow its image-relative class descriptors as Wine's CRT does. */
+    const void *const *vtable = *(const void *const *const *)object;
+    if (!vtable) return 0;
+    const CRT_RTTI_LOCATOR *locator = vtable[-1];
+    if (!locator || locator->signature > 1) return 0;
+    HANDLE module;
+    if (locator->signature == 1) {
+        module = (char *)locator - locator->self;
+    } else if (!GetModuleHandleExA(6, (const char *)locator, &module)) {
+        return 0;
+    }
+    const char *image = module;
+    const CRT_RTTI_HIERARCHY *hierarchy =
+        (const CRT_RTTI_HIERARCHY *)(image + locator->hierarchy);
+    const DWORD *bases = (const DWORD *)(image + hierarchy->bases);
+    const char *target_name = (const char *)target_type + 2 * sizeof(void *);
+    char *complete = (char *)object - locator->offset;
+    if (locator->constructor_displacement)
+        complete -= *(const int *)((char *)object - locator->constructor_displacement);
+
+    for (DWORD i = 0; i < hierarchy->count; ++i) {
+        const CRT_RTTI_BASE *base = (const CRT_RTTI_BASE *)(image + bases[i]);
+        const char *name = image + base->type + 2 * sizeof(void *);
+        if (strcmp(name, target_name)) continue;
+        char *subobject = complete;
+        if (base->vbtable_offset >= 0) {
+            subobject += base->vbtable_offset;
+            const char *vbtable = *(const char *const *)subobject;
+            subobject += *(const int *)(vbtable + base->vbase_offset);
+        }
+        return subobject + base->member_offset;
+    }
     return 0;
 }
 __declspec(dllexport) int __crtLCMapStringW(DWORD locale, DWORD flags,

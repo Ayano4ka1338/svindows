@@ -29,7 +29,7 @@ typedef struct {
     HMENU Menu, SystemMenu;
     LONG_PTR Longs[8], ExtraLongs[8];
     WORD ClassWords[8];
-    BOOL Enabled, Used;
+    BOOL Used;
     RECT NormalRect;
     int ShowCmd;
     SV_SCROLL_STATE Scroll[2];
@@ -84,7 +84,7 @@ static void sv_user_record_window(HWND hwnd, const WCHAR *class_name,
     state->Window = hwnd; state->Parent = parent;
     state->Style = style; state->ExStyle = ex_style;
     state->Id = (DWORD)(UINT_PTR)menu; state->Menu = menu;
-    state->Instance = instance; state->Enabled = (style & WS_DISABLED) == 0;
+    state->Instance = instance;
     state->Scroll[0].Max = state->Scroll[1].Max = 100;
     state->Scroll[0].Enabled = state->Scroll[1].Enabled = TRUE;
     state->Used = TRUE; state->ShowCmd = (style & WS_VISIBLE) ? SW_SHOW : SW_HIDE;
@@ -130,7 +130,7 @@ USER32_API LONG_PTR GetWindowLongPtrW(HWND hwnd, int index)
     /* The WNDPROC lives in win32k's shared window object. Windows created
      * by COM callbacks can reach this getter before client bookkeeping has
      * recorded their HWND, so always read the authoritative slot. */
-    if (index == GWLP_WNDPROC) {
+    if (index == GWLP_WNDPROC || index == GWL_EXSTYLE) {
         extern UINT64 NtUserGetWindowLongPtr(HWND, int);
         return (LONG_PTR)NtUserGetWindowLongPtr(hwnd, index);
     }
@@ -156,7 +156,7 @@ USER32_API LONG_PTR SetWindowLongPtrW(HWND hwnd, int index, LONG_PTR value)
     if(s && index>=0 && index<64 && !(index&7)) {LONG_PTR old=s->ExtraLongs[index/8];s->ExtraLongs[index/8]=value;return old;}
     int slot = sv_user_long_slot(index);
     if (!s || slot < 0) return 0;
-    LONG_PTR old = (index == GWLP_WNDPROC || index == GWL_STYLE) ?
+    LONG_PTR old = (index == GWLP_WNDPROC || index == GWL_STYLE || index == GWL_EXSTYLE) ?
         (LONG_PTR)NtUserSetWindowLongPtr(hwnd, index, value) :
         GetWindowLongPtrW(hwnd, index);
     switch (index) {
@@ -175,15 +175,22 @@ USER32_API LONG GetWindowLongW(HWND hwnd, int index)
 USER32_API LONG SetWindowLongW(HWND hwnd, int index, LONG value)
 { return (LONG)SetWindowLongPtrW(hwnd, index, value); }
 
+USER32_API BOOL IsWindow(HWND window);
 USER32_API BOOL EnableWindow(HWND hwnd, BOOL enable)
 {
-    SV_USER_WINDOW_STATE *s = sv_user_state(hwnd);
-    if (!s) return FALSE;
-    BOOL previous = s->Enabled; s->Enabled = enable != 0;
-    return previous;
+    if (!IsWindow(hwnd)) return FALSE;
+    DWORD style = (DWORD)SvNtUserGetWindowStyle(hwnd);
+    BOOL disabled = (style & WS_DISABLED) != 0;
+    if (disabled == !enable) return disabled;
+    if (!enable) SendMessageW(hwnd, 0x001f /* WM_CANCELMODE */, 0, 0);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, enable ? style & ~WS_DISABLED : style | WS_DISABLED);
+    SendMessageW(hwnd, WM_ENABLE, enable != 0, 0);
+    return disabled;
 }
 USER32_API BOOL IsWindowEnabled(HWND hwnd)
-{ SV_USER_WINDOW_STATE *s = sv_user_state(hwnd); return s ? s->Enabled : FALSE; }
+{
+    return IsWindow(hwnd) && !(SvNtUserGetWindowStyle(hwnd) & WS_DISABLED);
+}
 USER32_API BOOL SetWindowContextHelpId(HWND hwnd,DWORD help_id)
 { SV_USER_WINDOW_STATE *s=sv_user_state(hwnd);if(!s)return FALSE;s->HelpId=help_id;return TRUE; }
 USER32_API DWORD GetWindowContextHelpId(HWND hwnd)
@@ -238,7 +245,6 @@ USER32_API BOOL BringWindowToTop(HWND hwnd)
 
 USER32_API BOOL SetForegroundWindow(HWND hwnd)
 { return SetActiveWindow(hwnd) != 0 || sv_user_state(hwnd) != 0; }
-USER32_API BOOL IsWindow(HWND window);
 USER32_API HWND GetAncestor(HWND hwnd, UINT flags)
 {
     HWND parent = (HWND)(UINT_PTR)NtUserGetAncestor(hwnd, flags);
@@ -272,10 +278,19 @@ USER32_API HWND GetTopWindow(HWND parent)
 {
     return GetWindow(parent,5); /* GW_CHILD */
 }
-USER32_API HWND SetParent(HWND child,HWND parent)
+__declspec(dllimport) UINT64 SvNtUserSetParent(HWND, HWND, HWND *);
+
+USER32_API HWND SetParent(HWND child, HWND parent)
 {
-    SV_USER_WINDOW_STATE *state=sv_user_state(child);if(!state)return 0;
-    HWND previous=state->Parent;state->Parent=parent;return previous;
+    HWND previous;
+    DWORD error = (DWORD)SvNtUserSetParent(child, parent, &previous);
+    if (error) {
+        SetLastError(error);
+        return NULL;
+    }
+    SV_USER_WINDOW_STATE *state = sv_user_state(child);
+    if (state) state->Parent = parent;
+    return previous;
 }
 static HWND g_sv_locked_window;
 USER32_API BOOL LockWindowUpdate(HWND window)
@@ -365,8 +380,18 @@ USER32_API LONG SetClassLongW(HWND hwnd, int index, LONG value)
 typedef struct { UINT Length, Flags, ShowCmd; POINT MinPosition, MaxPosition; RECT NormalPosition; } SV_WINDOWPLACEMENT;
 USER32_API BOOL GetWindowPlacement(HWND hwnd, SV_WINDOWPLACEMENT *placement)
 {
-    SV_USER_WINDOW_STATE *s=sv_user_state(hwnd); if(!s||!placement||placement->Length<sizeof(*placement))return FALSE;
-    placement->ShowCmd=s->ShowCmd; placement->NormalPosition=s->NormalRect; return TRUE;
+    if (!IsWindow(hwnd) || !placement || placement->Length != sizeof(*placement)) return FALSE;
+    SV_USER_WINDOW_STATE *s = sv_user_state(hwnd);
+    DWORD style = (DWORD)SvNtUserGetWindowStyle(hwnd);
+    placement->Flags = 0;
+    placement->MinPosition = (POINT){-1, -1};
+    placement->MaxPosition = (POINT){-1, -1};
+    placement->ShowCmd = (style & 0x20000000u) ? SW_SHOWMINIMIZED :
+                         (style & 0x01000000u) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    if (placement->ShowCmd == SW_SHOWNORMAL || !s)
+        return GetWindowRect(hwnd, &placement->NormalPosition);
+    placement->NormalPosition = s->NormalRect;
+    return TRUE;
 }
 USER32_API BOOL SetWindowPlacement(HWND hwnd, const SV_WINDOWPLACEMENT *placement)
 {
@@ -534,10 +559,56 @@ USER32_API BOOL GetMonitorInfoW(HANDLE monitor, SV_MONITORINFO *info)
     if(!monitor||!info||info->Size<sizeof(*info))return FALSE;
     info->Monitor=(RECT){0,0,1200,800};info->Work=info->Monitor;info->Flags=1;return TRUE;
 }
+typedef struct {
+    UINT Size;
+    int BorderWidth, ScrollWidth, ScrollHeight, CaptionWidth, CaptionHeight;
+    LOGFONTW CaptionFont;
+    int SmallCaptionWidth, SmallCaptionHeight;
+    LOGFONTW SmallCaptionFont;
+    int MenuWidth, MenuHeight;
+    LOGFONTW MenuFont, StatusFont, MessageFont;
+    int PaddedBorderWidth;
+} SV_NONCLIENTMETRICS_W;
+
+_Static_assert(sizeof(SV_NONCLIENTMETRICS_W) == 504, "NONCLIENTMETRICSW layout");
+
+static BOOL sv_get_nonclient_metrics(SV_NONCLIENTMETRICS_W *output)
+{
+    if (!output) return FALSE;
+    UINT size = output->Size;
+    if (size != sizeof(*output) && size != sizeof(*output) - sizeof(int))
+        return FALSE;
+
+    LOGFONTW font = {.lfHeight = -12, .lfWeight = 400, .lfCharSet = 1,
+                     .lfFaceName = L"Segoe UI"};
+    SV_NONCLIENTMETRICS_W metrics = {
+        .Size = size,
+        .BorderWidth = GetSystemMetrics(5),    /* SM_CXBORDER */
+        .ScrollWidth = GetSystemMetrics(2),    /* SM_CXVSCROLL */
+        .ScrollHeight = GetSystemMetrics(3),   /* SM_CYHSCROLL */
+        .CaptionWidth = GetSystemMetrics(30),  /* SM_CXSIZE */
+        .CaptionHeight = GetSystemMetrics(31), /* SM_CYSIZE */
+        .SmallCaptionWidth = GetSystemMetrics(52),
+        .SmallCaptionHeight = GetSystemMetrics(53),
+        .MenuWidth = GetSystemMetrics(54),
+        .MenuHeight = GetSystemMetrics(55),
+        .CaptionFont = font,
+        .SmallCaptionFont = font,
+        .MenuFont = font,
+        .StatusFont = font,
+        .MessageFont = font,
+    };
+    metrics.CaptionFont.lfWeight = 600;
+    for (UINT i = 0; i < size; ++i)
+        ((BYTE *)output)[i] = ((const BYTE *)&metrics)[i];
+    return TRUE;
+}
+
 USER32_API BOOL SystemParametersInfoW(UINT action, UINT parameter,
                                       void *data, UINT update)
 {
     (void)parameter;(void)update;
+    if (action == 0x0029) return sv_get_nonclient_metrics(data); /* SPI_GETNONCLIENTMETRICS */
     if(action==SPI_GETWORKAREA&&data){*(RECT*)data=(RECT){0,0,1200,800};return TRUE;}
     return FALSE;
 }
@@ -556,10 +627,11 @@ USER32_API BOOL AdjustWindowRectEx(LPRECT rect,DWORD style,BOOL has_menu,DWORD e
     if(has_menu)rect->top-=19;
     return TRUE;
 }
+__declspec(dllimport) UINT64 SvNtUserGetMessageTime(void);
+
 USER32_API LONG GetMessageTime(void)
 {
-    __declspec(dllimport) DWORD GetTickCount(void);
-    return (LONG)GetTickCount();
+    return (LONG)SvNtUserGetMessageTime();
 }
 USER32_API LPARAM PackDDElParam(UINT message,UINT_PTR low,UINT_PTR high)
 {
@@ -961,7 +1033,7 @@ USER32_API BOOL GetGUIThreadInfo(DWORD thread, SV_GUITHREADINFO *info)
     info->flags = 0;
     info->hwndActive = GetActiveWindow();
     info->hwndFocus = GetFocus();
-    info->hwndCapture = NULL;
+    info->hwndCapture = GetCapture();
     info->hwndMenuOwner = NULL;
     info->hwndMoveSize = NULL;
     info->hwndCaret = NULL;

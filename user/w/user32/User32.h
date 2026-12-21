@@ -211,6 +211,7 @@ __declspec(dllimport) int SvGdiDrawTextW(HDC dc, const WCHAR *text,
 #define WM_NCDESTROY   0x0082u
 #define WM_NCCALCSIZE  0x0083u
 #define WM_NCHITTEST   0x0084u
+#define WM_MOUSEACTIVATE 0x0021u
 #define WM_KEYDOWN     0x0100u
 #define WM_KEYUP       0x0101u
 #define WM_CHAR        0x0102u

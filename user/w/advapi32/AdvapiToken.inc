@@ -204,6 +204,25 @@ __declspec(dllexport) BOOL_K ImpersonateLoggedOnUser(HANDLE token)
 { (void)token; SetLastError(50); return FALSE_K; }
 __declspec(dllexport) BOOL_K RevertToSelf(void)
 { return TRUE_K; }
+
+__declspec(dllexport) BOOL_K SetThreadToken(const HANDLE *thread, HANDLE token)
+{
+    /* A null token removes impersonation. The native token implementation
+     * only supports unimpersonated threads. */
+    if (token) {
+        SetLastError(50);
+        return FALSE_K;
+    }
+
+    HANDLE previous = 0;
+    HANDLE target = thread ? *thread : (HANDLE)(unsigned long long)-2;
+    NTSTATUS status = NtOpenThreadToken(target, 0, 0, &previous);
+    if (status == (NTSTATUS)0xc000007cu) return TRUE_K; /* STATUS_NO_TOKEN */
+    if (!NT_SUCCESS(status)) return token_result(status);
+    NtClose(previous);
+    SetLastError(50);
+    return FALSE_K;
+}
 __declspec(dllexport) BOOL_K DuplicateTokenEx(HANDLE token, DWORD access,
     const void *security, int level, int type, HANDLE *copy)
 {

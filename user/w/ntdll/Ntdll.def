@@ -387,6 +387,12 @@ EXPORTS
     SvNtGdiAlphaBlend
     NtYieldExecution
     SvNtUserChildWindowFromPointEx
+    SvNtUserSetParent
+    SvNtUserGetAsyncKeyState
+    SvNtUserGetKeyboardState
+    SvNtUserGetMessageTime
+    SvNtUserGetCapture
+    SvNtUserDoubleClickTime
     RtlTimeToElapsedTimeFields
     SvNtQueryThreadExitStatus
     SvNtReadProcessMemory

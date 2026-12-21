@@ -12,6 +12,37 @@ __declspec(dllexport) DWORD  GetCurrentThreadId(void)  { return (DWORD)read_gs_q
 __declspec(dllexport) HANDLE GetCurrentProcess(void)   { return (HANDLE)(ULONGLONG)-1; }
 __declspec(dllexport) HANDLE GetCurrentThread(void)    { return (HANDLE)(ULONGLONG)-2; }
 
+__declspec(dllexport) void DebugBreak(void)
+{
+    __asm__ volatile("int3");
+}
+
+__declspec(dllexport) BOOL SetThreadStackGuarantee(DWORD *bytes)
+{
+    if (!bytes) {
+        SetLastError(87);
+        return 0;
+    }
+
+    /* Wine returns the old guarantee even if the new value is too large.
+     * Svindows commits the whole stack at thread creation, so StackLimit
+     * denotes the bottom of the reserved stack as well. */
+    const unsigned guaranteed_stack_bytes = 0x1748;
+    DWORD previous = read_gs_dword(guaranteed_stack_bytes);
+    ULONGLONG wanted = ((ULONGLONG)*bytes + 4095) & ~4095ULL;
+    *bytes = previous;
+    if (wanted && wanted < 8192) wanted = 8192;
+    ULONGLONG base = read_gs_qword(0x08);
+    ULONGLONG limit = read_gs_qword(0x10);
+    if (base <= limit || wanted >= base - limit || wanted > 0xffffffffu) {
+        SetLastError(87);
+        return 0;
+    }
+    if (wanted > previous)
+        write_gs_dword(guaranteed_stack_bytes, (DWORD)wanted);
+    return 1;
+}
+
 extern NTSTATUS NtOpenThread(HANDLE *thread, DWORD desired_access,
                              void *attributes, const void *client_id);
 

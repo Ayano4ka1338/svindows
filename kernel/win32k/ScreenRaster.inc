@@ -6,7 +6,7 @@ static UINT32 *g_w32k_composite;
 static UINT32 g_w32k_composite_w, g_w32k_composite_h;
 static INT32 g_w32k_clip_x, g_w32k_clip_y, g_w32k_clip_w, g_w32k_clip_h;
 
-enum { W32K_ARROW_WIDTH = 12, W32K_ARROW_HEIGHT = 19 };
+enum { W32K_ARROW_WIDTH = 12, W32K_ARROW_HEIGHT = 20 };
 /* The tip at (0, 0) is the hotspot. A space leaves the desktop visible. */
 static const char g_w32k_arrow[W32K_ARROW_HEIGHT][W32K_ARROW_WIDTH + 1] = {
     "#",
@@ -26,8 +26,9 @@ static const char g_w32k_arrow[W32K_ARROW_HEIGHT][W32K_ARROW_WIDTH + 1] = {
     "#.#  #..#",
     "##    #..#",
     "#     #..#",
-    "       ##",
-    "       ",
+    "       #..#",
+    "       #..#",
+    "        ##"
 };
 
 static BOOLEAN W32kEnsureComposite(void)

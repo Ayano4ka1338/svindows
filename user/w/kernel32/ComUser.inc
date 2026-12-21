@@ -227,18 +227,6 @@ __declspec(dllexport) LONG CoRevokeClassObject(DWORD cookie)
     }
     return (LONG)0x800401f8u;
 }
-__declspec(dllexport) LONG CoGetClassObject(const GUID_K *class_id,DWORD context,
-    void *server,const GUID_K *iid,void **object)
-{
-    (void)context;(void)server;
-    if(!object)return (LONG)0x80004003u;*object=0;
-    if(!class_id||!iid)return (LONG)0x80070057u;
-    for(unsigned i=0;i<32;i++)if(g_class_objects[i].Used&&guid_equal(class_id,&g_class_objects[i].ClassId)){
-        void **v=*(void ***)g_class_objects[i].Object;
-        return ((LONG(*)(void*,const GUID_K*,void**))v[0])(g_class_objects[i].Object,iid,object);
-    }
-    return (LONG)0x80040154u;
-}
 __declspec(dllexport) LONG CoLockObjectExternal(void *object,BOOL lock,BOOL last_unlock_releases)
 {
     if(!object)return (LONG)0x80004003u;
@@ -293,7 +281,15 @@ static LONG sv_stream_commit(SV_ISTREAM *s,DWORD flags){(void)s;(void)flags;retu
 static LONG sv_stream_revert(SV_ISTREAM *s){(void)s;return (LONG)0x80030102u;}
 static LONG sv_stream_lock(SV_ISTREAM *s,SV_ULARGE a,SV_ULARGE b,DWORD f){(void)s;(void)a;(void)b;(void)f;return (LONG)0x80030001u;}
 static LONG sv_stream_stat(SV_ISTREAM *s,void *stat,DWORD flags)
-{ (void)flags;if(!stat)return (LONG)0x80004003u;memset(stat,0,80);((SV_ULARGE*)((BYTE*)stat+16))->Value=s->Size;*(DWORD*)((BYTE*)stat+24)=2;return 0; }
+{
+    (void)flags;
+    if (!stat) return (LONG)0x80004003u;
+    /* STATSTG.type precedes the aligned cbSize on x64. */
+    memset(stat, 0, 80);
+    *(DWORD *)((BYTE *)stat + 8) = 2; /* STGTY_STREAM */
+    ((SV_ULARGE *)((BYTE *)stat + 16))->Value = s->Size;
+    return 0;
+}
 static LONG sv_stream_clone(SV_ISTREAM *s,SV_ISTREAM **out)
 { if(!out)return (LONG)0x80004003u;*out=0;SV_ISTREAM *c=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*c));if(!c)return (LONG)0x8007000eu;extern const SV_ISTREAM_VTBL g_sv_stream_vtbl;c->Vtbl=&g_sv_stream_vtbl;c->References=1;c->Capacity=c->Size=s->Size;c->Position=s->Position;c->DeleteOnRelease=1;if(c->Size){c->Data=HeapAlloc(GetProcessHeap(),0,(SIZE_T)c->Size);if(!c->Data){HeapFree(GetProcessHeap(),0,c);return (LONG)0x8007000eu;}memcpy(c->Data,s->Data,(SIZE_T)c->Size);}*out=c;return 0; }
 const SV_ISTREAM_VTBL g_sv_stream_vtbl={sv_stream_qi,sv_stream_addref,sv_stream_release,sv_stream_read,sv_stream_write,sv_stream_seek,sv_stream_setsize,sv_stream_copyto,sv_stream_commit,sv_stream_revert,sv_stream_lock,sv_stream_lock,sv_stream_stat,sv_stream_clone};
@@ -309,6 +305,8 @@ __declspec(dllexport) LONG GetHGlobalFromStream(SV_ISTREAM *stream, void **globa
     *global = stream->Data;
     return 0;
 }
+
+#include "FreeThreadedMarshaler.inc"
 
 /* oleacc imports these OLE32 entry points even when it only uses the
  * accessibility proxy locally. Keep unsupported interface marshaling
@@ -797,6 +795,46 @@ static HANDLE com_load_inproc_server(const GUID_K *class_id, LONG *status)
     return LoadLibraryW(value.data);
 }
 
+static LONG com_get_inproc_class_object(const GUID_K *class_id,
+                                        const GUID_K *iid, void **object)
+{
+    typedef LONG (*GET_CLASS_OBJECT)(const GUID_K *, const GUID_K *, void **);
+    LONG result = (LONG)0x80040154u; /* REGDB_E_CLASSNOTREG */
+    HANDLE module = com_load_inproc_server(class_id, &result);
+    if (!module)
+        return result;
+
+    GET_CLASS_OBJECT get_class_object =
+        (GET_CLASS_OBJECT)GetProcAddress(module, "DllGetClassObject");
+    if (!get_class_object)
+        return (LONG)0x800401f9u; /* CO_E_ERRORINDLL */
+    return get_class_object(class_id, iid, object);
+}
+
+__declspec(dllexport) LONG CoGetClassObject(const GUID_K *class_id, DWORD context,
+                                           void *server, const GUID_K *iid,
+                                           void **object)
+{
+    (void)server;
+    if (!object)
+        return (LONG)0x80004003u; /* E_POINTER */
+    *object = 0;
+    if (!class_id || !iid)
+        return (LONG)0x80070057u; /* E_INVALIDARG */
+
+    for (unsigned i = 0; i < 32; ++i) {
+        if (g_class_objects[i].Used && guid_equal(class_id, &g_class_objects[i].ClassId)) {
+            void *registered = g_class_objects[i].Object;
+            void **vtable = *(void ***)registered;
+            return ((LONG (*)(void *, const GUID_K *, void **))vtable[0])(registered, iid, object);
+        }
+    }
+
+    if (context & 1u) /* CLSCTX_INPROC_SERVER */
+        return com_get_inproc_class_object(class_id, iid, object);
+    return (LONG)0x80040154u; /* REGDB_E_CLASSNOTREG */
+}
+
 __declspec(dllexport) LONG CoCreateInstance(const GUID_K *class_id,
                                              void *outer, DWORD context,
                                              const GUID_K *interface_id,
@@ -812,26 +850,16 @@ __declspec(dllexport) LONG CoCreateInstance(const GUID_K *class_id,
         LONG (*CreateInstance)(SV_CLASS_FACTORY *, void *, const GUID_K *, void **);
     } SV_CLASS_FACTORY_VTBL;
     struct SV_CLASS_FACTORY { const SV_CLASS_FACTORY_VTBL *Vtbl; };
-    typedef LONG (*GET_CLASS_OBJECT)(const GUID_K *, const GUID_K *, void **);
-
     if (!object)
         return (LONG)0x80004003u; /* E_POINTER */
     *object = 0;
     if (!class_id || !interface_id)
         return (LONG)0x80070057u; /* E_INVALIDARG */
 
-    LONG result = (LONG)0x80040154u; /* REGDB_E_CLASSNOTREG */
-    SV_CLASS_FACTORY *factory = 0;
     if (!(context & 1u))
-        return result;
-    HANDLE server = com_load_inproc_server(class_id, &result);
-    if (!server)
-        return result;
-    GET_CLASS_OBJECT get_class_object =
-        (GET_CLASS_OBJECT)GetProcAddress(server, "DllGetClassObject");
-    if (!get_class_object)
-        return (LONG)0x800401f9u; /* CO_E_ERRORINDLL */
-    result = get_class_object(class_id, &class_factory, (void **)&factory);
+        return (LONG)0x80040154u; /* REGDB_E_CLASSNOTREG */
+    SV_CLASS_FACTORY *factory = 0;
+    LONG result = com_get_inproc_class_object(class_id, &class_factory, (void **)&factory);
     if (result < 0)
         return result;
     if (!factory)

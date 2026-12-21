@@ -68,11 +68,12 @@ UINT64 SvNtGdiCreateDisplayDC(UINT64 *args)
     return hdc;
 }
 
-/* A null input origin queries the current mapping. */
+/* A null input queries the viewport (0), window (1), or translation (2). */
 UINT64 SvNtGdiViewportOrigin(UINT64 *a)
 {
     W32K_DC *dc = dc_from_handle(a[0]);
-    if (!dc) return 0;
+    UINT64 kind = a[3];
+    if (!dc || kind > 2 || (kind == 2 && a[1])) return 0;
     const INT32 *input = (const INT32 *)a[1];
     INT32 *previous = (INT32 *)a[2];
     if ((input && !MmProbeForRead(a[1], 2 * sizeof(*input))) ||
@@ -84,10 +85,24 @@ UINT64 SvNtGdiViewportOrigin(UINT64 *a)
         y = input[1];
     }
     UINT64 flags = KiIrqSave();
-    INT32 old_x = dc->ViewX, old_y = dc->ViewY;
+    INT32 viewport_x = (INT32)((INT64)dc->ViewX + dc->WindowX);
+    INT32 viewport_y = (INT32)((INT64)dc->ViewY + dc->WindowY);
+    INT32 old_x = kind == 0 ? viewport_x : kind == 1 ? dc->WindowX : dc->ViewX;
+    INT32 old_y = kind == 0 ? viewport_y : kind == 1 ? dc->WindowY : dc->ViewY;
     if (input) {
-        dc->ViewX = x;
-        dc->ViewY = y;
+        INT64 dx = kind == 0 ? (INT64)x - dc->WindowX : (INT64)viewport_x - x;
+        INT64 dy = kind == 0 ? (INT64)y - dc->WindowY : (INT64)viewport_y - y;
+        if (dx < -2147483648LL || dx > 2147483647LL ||
+            dy < -2147483648LL || dy > 2147483647LL) {
+            KiIrqRestore(flags);
+            return 0;
+        }
+        dc->ViewX = (INT32)dx;
+        dc->ViewY = (INT32)dy;
+        if (kind == 1) {
+            dc->WindowX = x;
+            dc->WindowY = y;
+        }
     }
     KiIrqRestore(flags);
     if (previous) {

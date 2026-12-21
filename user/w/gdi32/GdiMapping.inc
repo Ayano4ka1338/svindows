@@ -1,6 +1,6 @@
 /* The current raster operates in device pixels, with an optional offset. */
 __declspec(dllimport) UINT64 SvNtGdiViewportOrigin(HDC dc, const POINT *origin,
-                                                  POINT *previous);
+                                                  POINT *previous, UINT kind);
 #define SV_MM_TEXT 1
 
 GDI32_API BOOL GdiFlush(void)
@@ -25,42 +25,52 @@ GDI32_API int SetMapMode(HDC dc, int mode)
 GDI32_API BOOL SetViewportOrgEx(HDC dc, int x, int y, POINT *previous)
 {
     const POINT origin = {x, y};
-    return SvNtGdiViewportOrigin(dc, &origin, previous) != 0;
+    return SvNtGdiViewportOrigin(dc, &origin, previous, 0) != 0;
 }
 
 GDI32_API BOOL SetWindowOrgEx(HDC dc, int x, int y, POINT *previous)
 {
-    return SetViewportOrgEx(dc, x, y, previous);
+    const POINT origin = {x, y};
+    return SvNtGdiViewportOrigin(dc, &origin, previous, 1) != 0;
 }
 
 GDI32_API BOOL GetViewportOrgEx(HDC dc, POINT *origin)
 {
-    return origin && SvNtGdiViewportOrigin(dc, 0, origin) != 0;
+    return origin && SvNtGdiViewportOrigin(dc, 0, origin, 0) != 0;
 }
 
 GDI32_API BOOL GetWindowOrgEx(HDC dc, POINT *origin)
 {
-    return GetViewportOrgEx(dc, origin);
+    return origin && SvNtGdiViewportOrigin(dc, 0, origin, 1) != 0;
+}
+
+static BOOL offset_origin(HDC dc, int dx, int dy, POINT *previous, UINT kind)
+{
+    POINT current;
+    if (!SvNtGdiViewportOrigin(dc, 0, &current, kind))
+        return FALSE;
+    INT64 x = (INT64)current.x + dx, y = (INT64)current.y + dy;
+    if (x < -2147483648LL || x > 2147483647LL ||
+        y < -2147483648LL || y > 2147483647LL)
+        return FALSE;
+    const POINT updated = {(LONG)x, (LONG)y};
+    return SvNtGdiViewportOrigin(dc, &updated, previous, kind) != 0;
 }
 
 GDI32_API BOOL OffsetWindowOrgEx(HDC dc, int dx, int dy, POINT *previous)
 {
-    return OffsetViewportOrgEx(dc, dx, dy, previous);
+    return offset_origin(dc, dx, dy, previous, 1);
 }
 
 GDI32_API BOOL OffsetViewportOrgEx(HDC dc, int dx, int dy, POINT *previous)
 {
-    POINT current;
-    if (!SvNtGdiViewportOrigin(dc, 0, &current))
-        return FALSE;
-    POINT updated = {current.x + dx, current.y + dy};
-    return SvNtGdiViewportOrigin(dc, &updated, previous) != 0;
+    return offset_origin(dc, dx, dy, previous, 0);
 }
 
 GDI32_API BOOL LPtoDP(HDC dc, POINT *points, int count)
 {
     POINT origin;
-    if (count < 0 || (count && !points) || !SvNtGdiViewportOrigin(dc, 0, &origin))
+    if (count < 0 || (count && !points) || !SvNtGdiViewportOrigin(dc, 0, &origin, 2))
         return FALSE;
     const LONG min = -(1L << 26);
     const LONG max = (1L << 26) - 1;

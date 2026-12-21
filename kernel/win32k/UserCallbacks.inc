@@ -764,6 +764,8 @@ static UINT64 NtCallbackReturn(UINT64 *a)
     }
     if (t->CallbackContinue == CB_CONT_RESIZE)
         result = 1;
+    if (t->CallbackContinue == CB_CONT_CAPTURE)
+        result = t->CallbackLParam;
     KiFinishCallbackToCaller(t, result);
     return result;
 }
@@ -847,7 +849,34 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
     if(!cls){
         if(creator->UserGsBase&&MmProbeForWrite(creator->UserGsBase+0x68,4))
             *(UINT32*)(creator->UserGsBase+0x68)=1407; /* ERROR_CANNOT_FIND_WND_CLASS */
-        KeLog("[user]   rejected window with unregistered class\n");return 0;
+        WCHAR missing_class[32] = {0};
+        UINT64 class_arg = a[1];
+        if (class_arg > 0xFFFF && MmProbeForRead(class_arg, 16)) {
+            UINT32 length = *(const UINT32 *)class_arg;
+            UINT64 buffer = *(const UINT64 *)(class_arg + 8);
+            UINT32 ansi = (*(const UINT32 *)(class_arg + 4)) >> 31;
+            if (buffer && length && !(buffer & ~0xFFFFULL)) {
+                /* Integer resource class name. */
+            } else if (buffer && length && MmProbeForRead(buffer, length < 64 ? length : 64)) {
+                UINT32 chars = length / (ansi ? 1u : 2u);
+                if (chars > 31) chars = 31;
+                if (ansi) {
+                    const UINT8 *name = (const UINT8 *)buffer;
+                    for (UINT32 i = 0; i < chars; ++i) missing_class[i] = name[i];
+                } else {
+                    memcpy(missing_class, (const void *)buffer, chars * sizeof(WCHAR));
+                }
+            }
+        }
+        char missing_ascii[33];
+        UINT32 missing_len = 0;
+        while (missing_len < 32 && missing_class[missing_len]) {
+            missing_ascii[missing_len] = (char)missing_class[missing_len];
+            ++missing_len;
+        }
+        missing_ascii[missing_len] = 0;
+        KeLog("[user]   rejected window with unregistered class '%s'\n", missing_ascii);
+        return 0;
     }
     if (!KiUserQueueForThread(creator->ThreadId)) return 0;
     UINT16 index;
@@ -916,6 +945,7 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
                                 (INT32)a[6], (UINT32)a[7], (UINT32)a[8], kind);
         static const WCHAR static_class[]={'S','T','A','T','I','C',0};
         W32kScreenSetStatic(index,KiWideEqual(cls->Name,static_class));
+        W32kSetExStyle(index, (UINT32)a[0]);
         if (a[9] && a[9] != message_parent) W32kScreenSetParent(index, (UINT16)a[9]);
     }
     g_window_menus[index] = (message_only || (style & 0x40000000u)) ? 0 : a[10];
@@ -1036,17 +1066,6 @@ static UINT64 NtUserDestroyWindow(UINT64 *a)
 {
     if (!KiUserWindowValid(a[0], TRUE)) return 0;
     UINT16 slot = (UINT16)a[0];
-    KeLog("[user] NtUserDestroyWindow hwnd=%p tid=%u process=%s\n",
-          (void *)(ULONG_PTR)a[0], g_window_owner[slot],
-          KeGetCurrentThread() && KeGetCurrentThread()->Process
-              ? KeGetCurrentThread()->Process->ImagePath : "?");
-    UINT32 stack_words = a[0] == 0x10001 ? 64 : 12;
-    for (UINT32 i = 0; i < stack_words; ++i) {
-        UINT64 address = g_service_user_rsp + (UINT64)i * sizeof(UINT64);
-        if (MmProbeForRead(address, sizeof(UINT64)))
-            KeLog("[user]   destroy stack[%u]=%p\n", i,
-                  (void *)(ULONG_PTR)*(volatile UINT64 *)address);
-    }
     if (g_window_destroying[slot]) return 0;
     UINT64 proc = KiWindowProcOf(a[0]);
     if (proc) {
@@ -1191,6 +1210,7 @@ static UINT64 NtUserGetMessage(UINT64 *a)
     if (!MmProbeForWrite((UINT64)user_msg, sizeof(*user_msg)))
         return (UINT64)-1;
     *user_msg = msg;
+    KiUserRecordMessageTime(msg.Time);
     if (msg.Message == 0x0012)
         KeLog("[user] dequeue WM_QUIT tid=%u hwnd=%p wp=%p lp=%p\n",
               tid, (void *)(ULONG_PTR)msg.Hwnd,

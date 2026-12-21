@@ -118,6 +118,8 @@ UINT64 NtGdiDeleteObjectApp(UINT64 *a)
 {
     W32K_OBJECT *object = gdi_object(a[0], 0);
     if (!object) return 0;
+    if (object->Type == GDI_TYPE_BITMAP && object->u.Bitmap.Stock)
+        return 1;
     for (UINT16 i = 1; i < GDI_MAX_OBJECTS; i++) {
         if (g_gdi_objects[i].Type != GDI_TYPE_DC) continue;
         W32K_DC *dc = &g_gdi_objects[i].u.Dc;
@@ -146,7 +148,9 @@ UINT64 SvNtGdiSaveDC(UINT64 *a)
     if (!state) return 0;
     *state = (W32K_SAVED_DC){
         .Next = dc->Saved, .Level = dc->Saved ? dc->Saved->Level + 1 : 1,
-        .ViewX = dc->ViewX, .ViewY = dc->ViewY, .CurX = dc->CurX, .CurY = dc->CurY,
+        .ViewX = dc->ViewX, .ViewY = dc->ViewY,
+        .WindowX = dc->WindowX, .WindowY = dc->WindowY,
+        .CurX = dc->CurX, .CurY = dc->CurY,
         .AppClip = dc->AppClip, .HasAppClip = dc->HasAppClip,
         .Brush = dc->SelectedBrush, .Pen = dc->SelectedPen,
         .Font = dc->SelectedFont, .Bitmap = dc->SelectedBitmap,
@@ -180,6 +184,8 @@ UINT64 SvNtGdiRestoreDC(UINT64 *a)
     }
     dc->ViewX = state->ViewX;
     dc->ViewY = state->ViewY;
+    dc->WindowX = state->WindowX;
+    dc->WindowY = state->WindowY;
     dc->CurX = state->CurX;
     dc->CurY = state->CurY;
     dc->AppClip = state->AppClip;
@@ -202,11 +208,32 @@ UINT64 SvNtGdiRestoreDC(UINT64 *a)
 /* Services: memory DCs and bitmaps                                    */
 /* ------------------------------------------------------------------ */
 
-/* HDC NtGdiCreateCompatibleDC(HDC reference): a memory DC starts out bound to
- * nothing drawable, exactly as on Windows -- a 1x1 monochrome default. It
- * becomes useful once a bitmap is selected into it. */
+static UINT64 gdi_stock_bitmap(void)
+{
+    PKPROCESS owner = gdi_current_process();
+    for (UINT16 i = 1; i < GDI_MAX_OBJECTS; ++i) {
+        W32K_OBJECT *object = &g_gdi_objects[i];
+        if (object->Type == GDI_TYPE_BITMAP && object->Owner == owner &&
+            object->u.Bitmap.Stock)
+            return ((UINT64)object->Upper << 16) | i;
+    }
+
+    W32K_OBJECT *object = NULL;
+    UINT64 handle = gdi_allocate(GDI_TYPE_BITMAP, 0, &object);
+    if (!handle) return 0;
+    W32K_BITMAP *bitmap = &object->u.Bitmap;
+    bitmap->Stock = TRUE;
+    bitmap->Surface = (W32K_SURFACE){
+        .Bits = &bitmap->StockPixel, .Width = 1, .Height = 1, .Stride = 1
+    };
+    return handle;
+}
+
+/* A memory DC starts with a real, restorable 1x1 stock bitmap. */
 UINT64 NtGdiCreateCompatibleDC(UINT64 *a)
 {
+    UINT64 stock = gdi_stock_bitmap();
+    if (!stock) return 0;
     UINT64 attr = gdi_allocate_attr();
     if (!attr)
         return 0;
@@ -215,7 +242,9 @@ UINT64 NtGdiCreateCompatibleDC(UINT64 *a)
     if (!hdc)
         return 0;
     W32K_DC *dc = &object->u.Dc;
-    dc->Surface = NULL;
+    dc->SelectedBitmap = stock;
+    dc->Surface = &gdi_object(stock, GDI_TYPE_BITMAP)->u.Bitmap.Surface;
+    dc->ClipW = dc->ClipH = 1;
     *(UINT32 *)(attr + DCATTR_CRBACKGND) = 0x00FFFFFF;
     *(UINT32 *)(attr + DCATTR_ULBACKGND) = 0x00FFFFFF;
     *(UINT32 *)(attr + DCATTR_CRBRUSH) = 0x00FFFFFF;
@@ -257,7 +286,28 @@ UINT64 NtGdiCreateCompatibleBitmap(UINT64 *a)
 /* HBITMAP NtGdiCreateBitmap(int cx, int cy, UINT planes, UINT bpp, void *bits) */
 UINT64 NtGdiCreateBitmap(UINT64 *a)
 {
-    return gdi_create_bitmap((INT32)a[0], (INT32)a[1]);
+    INT32 width = (INT32)a[0], height = (INT32)a[1];
+    const UINT8 *source = (const UINT8 *)a[4];
+    if (!source) return gdi_create_bitmap(width, height);
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+        a[2] != 1 || a[3] != 1)
+        return 0;
+
+    /* CreateBitmap accepts word-aligned, MSB-first monochrome scanlines.
+     * The renderer stores expanded pixels on the device surface. */
+    SIZE_T stride = ((UINT32)width + 15) / 16 * 2;
+    if (!MmProbeForRead(a[4], stride * height)) return 0;
+    UINT64 handle = gdi_create_bitmap(width, height);
+    W32K_OBJECT *bitmap = gdi_object(handle, GDI_TYPE_BITMAP);
+    if (!bitmap) return 0;
+    UINT32 white = GfxColor(255, 255, 255);
+    UINT32 *destination = bitmap->u.Bitmap.Surface.Bits;
+    for (INT32 y = 0; y < height; ++y) {
+        const UINT8 *row = source + (SIZE_T)y * stride;
+        for (INT32 x = 0; x < width; ++x)
+            *destination++ = row[x / 8] & (0x80u >> (x % 8)) ? white : 0;
+    }
+    return handle;
 }
 
 /* HBITMAP NtGdiSelectBitmap(HDC, HBITMAP): binds the memory DC to the bitmap's
@@ -419,6 +469,37 @@ UINT64 NtGdiBitBlt(UINT64 *a)
     }
 
     INT32 sx = (INT32)a[6], sy = (INT32)a[7];
+    if (src->Surface->Bits != dst->Surface->Bits) {
+        INT32 dx = x, dy = y, dw = w, dh = h;
+        if (!dc_clip(dst, &dx, &dy, &dw, &dh))
+            return 1;
+        INT64 left = (INT64)src->OrgX + src->ViewX + sx +
+                     ((INT64)dx - dst->OrgX - dst->ViewX - x);
+        INT64 top = (INT64)src->OrgY + src->ViewY + sy +
+                    ((INT64)dy - dst->OrgY - dst->ViewY - y);
+        if (left >= 0 && top >= 0 && left + dw <= src->Surface->Width &&
+            top + dh <= src->Surface->Height &&
+            (!dst->Surface->IsScreen || !dst->Hwnd ||
+             W32kScreenRectUnobscured(dst->Hwnd, dx, dy, dw, dh))) {
+            UINT32 mask = !dst->SelectedBitmap && src->SelectedBitmap
+                        ? ~gdi_inverse_alpha_mask() : 0xffffffffu;
+            dc_damage(dst, dx, dy, dw, dh);
+            for (INT32 row = 0; row < dh; ++row) {
+                const UINT32 *source = src->Surface->Bits +
+                    (UINT64)(top + row) * src->Surface->Stride + left;
+                UINT32 *destination = dst->Surface->Bits +
+                    (UINT64)(dy + row) * dst->Surface->Stride + dx;
+                if (mask == 0xffffffffu) {
+                    memcpy(destination, source, (UINT64)dw * sizeof(*destination));
+                } else {
+                    for (INT32 col = 0; col < dw; ++col)
+                        destination[col] = source[col] & mask;
+                }
+            }
+            dc_present(dst);
+            return 1;
+        }
+    }
     for (INT32 row = 0; row < h; row++) {
         for (INT32 col = 0; col < w; col++) {
             INT64 source_x = (INT64)src->OrgX + src->ViewX + sx + col;
@@ -583,6 +664,17 @@ static UINT64 stretch_blt(UINT64 *a, W32K_BLIT_MODE operation)
 
 UINT64 NtGdiStretchBlt(UINT64 *a)
 {
+    INT32 width = (INT32)a[3], height = (INT32)a[4];
+    if (width > 0 && height > 0 && width <= 8192 && height <= 8192 &&
+        width == (INT32)a[8] && height == (INT32)a[9] &&
+        (UINT32)a[10] == 0x00cc0020) {
+        W32K_DC *dst = dc_from_handle(a[0]), *src = dc_from_handle(a[5]);
+        if (dst && dst->Surface && src && src->Surface &&
+            dst->Surface->Bits != src->Surface->Bits) {
+            UINT64 args[] = {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[10]};
+            return NtGdiBitBlt(args);
+        }
+    }
     return stretch_blt(a, BlitCopy);
 }
 
@@ -608,6 +700,14 @@ UINT64 NtGdiReadUserBuffer(UINT64 *a)
        !MmProbeForWrite(a[1],(UINT64)w*h*4))return 0;
     UINT32 alpha_mask = gdi_inverse_alpha_mask();
     UINT32 alpha_shift = alpha_mask ? __builtin_ctz(alpha_mask) : 24;
+    if (dc->SelectedBitmap && GfxFramebuffer.RedShift == 16 &&
+        GfxFramebuffer.GreenShift == 8 && GfxFramebuffer.BlueShift == 0 &&
+        alpha_mask == 0xff000000u) {
+        for (UINT32 y = 0; y < h; ++y)
+            memcpy(out + (UINT64)y * w, dc->Surface->Bits + (UINT64)y * dc->Surface->Stride,
+                   (UINT64)w * sizeof(*out));
+        return 1;
+    }
     for(UINT32 y=0;y<h;y++)for(UINT32 x=0;x<w;x++){
         UINT32 v=dc->Surface->Bits[(UINT64)y*dc->Surface->Stride+x];
         UINT32 alpha = (v & alpha_mask) >> alpha_shift;
@@ -633,17 +733,35 @@ UINT64 NtGdiBlitUserBuffer(UINT64 *a)
         return 0;
 
     INT32 x = 0, y = 0, w = (INT32)copy_width, h = (INT32)copy_height;
-    if (!dc_clip_coords(dc, &x, &y, &w, &h, FALSE))
-        return 1;
-    dc_damage(dc, x, y, w, h);
+    BOOLEAN bitmap = dc->SelectedBitmap && !dc->Surface->IsScreen;
+    if (bitmap) {
+        /* Synchronize DIB storage in bitmap coordinates, even with a clip or
+         * viewport origin selected for later drawing operations. */
+        if (copy_width > dc->Surface->Width || copy_height > dc->Surface->Height)
+            return 0;
+    } else {
+        if (!dc_clip_coords(dc, &x, &y, &w, &h, FALSE))
+            return 1;
+        dc_damage(dc, x, y, w, h);
+    }
     BOOLEAN unobscured = !dc->Surface->IsScreen || !dc->Hwnd ||
         W32kScreenRectUnobscured(dc->Hwnd, x, y, w, h);
     UINT32 alpha_mask = gdi_inverse_alpha_mask();
     UINT32 alpha_shift = alpha_mask ? __builtin_ctz(alpha_mask) : 24;
+    if (bitmap && GfxFramebuffer.RedShift == 16 && GfxFramebuffer.GreenShift == 8 &&
+        GfxFramebuffer.BlueShift == 0 && alpha_mask == 0xff000000u) {
+        for (UINT32 row = 0; row < copy_height; ++row)
+            memcpy(dc->Surface->Bits + (UINT64)row * dc->Surface->Stride,
+                   source + (UINT64)(source_y + row) * width + source_x,
+                   (UINT64)copy_width * sizeof(*source));
+        return 1;
+    }
+    INT32 org_x = bitmap ? 0 : dc->OrgX;
+    INT32 org_y = bitmap ? 0 : dc->OrgY;
     for (INT32 row = 0; row < h; ++row) {
         const UINT32 *src = source +
-            (UINT64)(source_y + y + row - dc->OrgY) * width +
-            (source_x + x - dc->OrgX);
+            (UINT64)(source_y + y + row - org_y) * width +
+            (source_x + x - org_x);
         UINT32 *dst = dc->Surface->Bits + (UINT64)(y + row) *
                       dc->Surface->Stride + x;
         for (INT32 col = 0; col < w; ++col) {
@@ -766,6 +884,17 @@ UINT64 SvNtGdiFloodFill(UINT64 *a)
     return 1;
 }
 
+static void dc_set_current_position(UINT64 hdc, W32K_DC *dc, INT32 x, INT32 y)
+{
+    dc->CurX = x;
+    dc->CurY = y;
+    UINT64 attr = dc_attr(hdc);
+    if (attr) {
+        *(INT32 *)(attr + DCATTR_CUR_X) = x;
+        *(INT32 *)(attr + DCATTR_CUR_Y) = y;
+    }
+}
+
 UINT64 NtGdiMoveTo(UINT64 *a)
 {
     W32K_DC *dc = dc_from_handle(a[0]);
@@ -776,8 +905,7 @@ UINT64 NtGdiMoveTo(UINT64 *a)
         old[0] = dc->CurX;
         old[1] = dc->CurY;
     }
-    dc->CurX = (INT32)a[1];
-    dc->CurY = (INT32)a[2];
+    dc_set_current_position(a[0], dc, (INT32)a[1], (INT32)a[2]);
     return 1;
 }
 
@@ -791,8 +919,7 @@ UINT64 NtGdiLineTo(UINT64 *a)
     UINT32 pixel = gdi_pixel(dc_pen_color(a[0], dc, &hollow));
     INT32 x0 = dc->CurX, y0 = dc->CurY;
     INT32 x1 = (INT32)a[1], y1 = (INT32)a[2];
-    dc->CurX = x1;
-    dc->CurY = y1;
+    dc_set_current_position(a[0], dc, x1, y1);
     if (hollow)
         return 1;
 
@@ -875,26 +1002,63 @@ UINT64 NtGdiExtTextOutW(UINT64 *a)
                                            (SIZE_T)count * sizeof(UINT16))))
         return 0;
 
-    UINT32 fg = dc_text_color(a[0]);
-    UINT32 bg = dc_bk_color(a[0]);
+    UINT32 fg = dc_text_color(a[0]), bg = dc_bk_color(a[0]);
     BOOLEAN opaque = (flags & 0x0002) != 0;
     const INT32 *dx = (const INT32 *)a[7];
     const GFX_FONT_FACE *face = dc_font_face(dc);
+    UINT64 attr = dc_attr(a[0]);
+    UINT32 align = attr ? *(const UINT32 *)(attr + DCATTR_TEXT_ALIGN) : 0;
+    UINT32 stride = flags & 0x2000 ? 2 : 1; /* ETO_PDY */
+    if (dx && count && !MmProbeForRead(a[7], (SIZE_T)count * stride * sizeof(*dx)))
+        return 0;
 
-    if (opaque)
-        dc_fill(dc, x, y,
-                (INT32)GfxUiTextWidthCountForFace(face, text, (UINT32)count),
-                face->LineHeight, bg);
+    /* Use the complete advance for horizontal alignment, and convert the
+     * baseline or bottom anchor to the rasterizer's top-of-line coordinate. */
+    INT64 width = 0, advance_y = 0;
+    if ((align & 7) || opaque) {
+        for (INT32 i = 0; i < count; ++i) {
+            width += dx ? dx[i * stride] : (INT32)GfxUiCharWidthForFace(face, text[i]);
+            if (dx && stride == 2) advance_y += dx[i * stride + 1];
+        }
+    }
+    if (align & 1) {
+        x = dc->CurX;
+        y = dc->CurY;
+    }
+    INT64 start_x = x, start_y = y;
+    UINT32 horizontal = align & 6;
+    if (horizontal) {
+        UINT32 divisor = horizontal == 6 ? 2 : 1;
+        start_x -= width / divisor;
+        start_y -= advance_y / divisor;
+    }
+    if ((align & 1) && horizontal != 6) {
+        INT64 end_x = horizontal == 2 ? start_x : start_x + width;
+        INT64 end_y = horizontal == 2 ? start_y : start_y + advance_y;
+        if (end_x >= -2147483648LL && end_x <= 2147483647LL &&
+            end_y >= -2147483648LL && end_y <= 2147483647LL)
+            dc_set_current_position(a[0], dc, (INT32)end_x, (INT32)end_y);
+    }
+    if ((align & 24) == 24)
+        start_y -= face->Ascent;
+    else if (align & 8)
+        start_y -= face->LineHeight;
 
-    INT32 pen = x;
-    for (INT32 i = 0; i < count; i++) {
-        /* A caller-supplied dx array overrides the font's own advances, which
-         * is how DrawText aligns and letter-spaces runs. */
-        INT32 step = (dx && MmProbeForRead((UINT64)(dx + i), sizeof(INT32)))
-                         ? dx[i]
-                         : (INT32)GfxUiCharWidthForFace(face, text[i]);
-        dc_glyph(dc, pen, y, text[i], fg, bg, opaque);
-        pen += step;
+    if (opaque && width > 0 && width <= 2147483647LL &&
+        start_x >= -2147483648LL && start_x <= 2147483647LL &&
+        start_y >= -2147483648LL && start_y <= 2147483647LL)
+        dc_fill(dc, (INT32)start_x, (INT32)start_y, (INT32)width, face->LineHeight, bg);
+
+    for (INT32 i = 0; i < count; ++i) {
+        if (start_x >= -2147483648LL && start_x <= 2147483647LL &&
+            start_y >= -2147483648LL && start_y <= 2147483647LL)
+            dc_glyph(dc, (INT32)start_x, (INT32)start_y, text[i], fg, bg, opaque);
+        if (dx) {
+            start_x += dx[i * stride];
+            if (stride == 2) start_y += dx[i * stride + 1];
+        } else {
+            start_x += GfxUiCharWidthForFace(face, text[i]);
+        }
     }
     dc_present(dc);
     return 1;

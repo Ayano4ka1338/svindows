@@ -39,6 +39,9 @@ _Static_assert(sizeof(GDICELL64) == 24, "GDICELL64 must be 24 bytes");
 #define DCATTR_STRETCH_MODE 0x40
 #define DCATTR_BRUSH_ORG_X  0x44
 #define DCATTR_BRUSH_ORG_Y  0x48
+#define DCATTR_TEXT_ALIGN   0x4C
+#define DCATTR_CUR_X        0x50
+#define DCATTR_CUR_Y        0x54
 #define DCATTR_SIZE        0x200
 
 #define GDI_MAX_OBJECTS 512   /* handle indices 1..511 */
@@ -66,7 +69,7 @@ typedef struct {
 typedef struct _W32K_SAVED_DC {
     struct _W32K_SAVED_DC *Next;
     UINT32 Level;
-    INT32 ViewX, ViewY, CurX, CurY;
+    INT32 ViewX, ViewY, WindowX, WindowY, CurX, CurY;
     W32K_CLIP_RECT AppClip;
     BOOLEAN HasAppClip;
     UINT64 Brush, Pen, Font, Bitmap;
@@ -86,7 +89,8 @@ typedef struct _W32K_DC {
     INT32 DirtyLeft, DirtyTop, DirtyRight, DirtyBottom;
     UINT64 Hwnd;
     INT32  OrgX, OrgY;           /* where the device origin lands on the surface */
-    INT32  ViewX, ViewY;         /* logical origin in device coordinates */
+    INT32  ViewX, ViewY;         /* viewport origin minus window origin */
+    INT32  WindowX, WindowY;     /* logical coordinates at the viewport origin */
     INT32  ClipX, ClipY, ClipW, ClipH; /* system clip in surface coordinates */
     W32K_CLIP_RECT AppClip;          /* application clip in device coordinates */
     BOOLEAN HasAppClip;
@@ -127,6 +131,8 @@ typedef struct _W32K_FONT {
 typedef struct _W32K_BITMAP {
     W32K_SURFACE Surface;
     void *Storage;
+    BOOLEAN Stock;
+    UINT32 StockPixel;
 } W32K_BITMAP;
 
 typedef struct _W32K_OBJECT {

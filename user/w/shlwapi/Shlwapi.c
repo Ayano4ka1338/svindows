@@ -1,6 +1,7 @@
 typedef unsigned short WCHAR;
 
 #include "PathText.inc"
+#include "UrlPath.inc"
 
 /* The Windows 7 calculator imports SHLWAPI ordinal 225, which is
  * SHStripMneumonicW. Remove mnemonic markers in place; doubled ampersands
@@ -23,6 +24,36 @@ __declspec(dllexport) WCHAR *SHStripMneumonicW(WCHAR *text)
 __declspec(dllimport) void *CoTaskMemAlloc(unsigned long long bytes);
 __declspec(dllimport) int CompareStringOrdinal(const WCHAR *a, int a_len,
     const WCHAR *b, int b_len, int ignore_case);
+
+__declspec(dllimport) int CompareStringW(unsigned long locale,
+    unsigned long flags, const WCHAR *a, int a_len, const WCHAR *b, int b_len);
+
+static int compare_strings(const WCHAR *a, const WCHAR *b, int count,
+    unsigned long flags)
+{
+    if (count < 0)
+        return CompareStringW(0x0400, flags, a, -1, b, -1) - 2;
+
+    int a_len = 0, b_len = 0;
+    while (a_len < count && a[a_len]) ++a_len;
+    while (b_len < count && b[b_len]) ++b_len;
+    return CompareStringW(0x0400, flags, a, a_len, b, b_len) - 2;
+}
+
+__declspec(dllexport) int StrCmpW(const WCHAR *a, const WCHAR *b)
+{
+    return compare_strings(a, b, -1, 0);
+}
+
+__declspec(dllexport) int StrCmpNW(const WCHAR *a, const WCHAR *b, int count)
+{
+    return compare_strings(a, b, count, 0);
+}
+
+__declspec(dllexport) int StrCmpNIW(const WCHAR *a, const WCHAR *b, int count)
+{
+    return compare_strings(a, b, count, 1); /* NORM_IGNORECASE */
+}
 
 __declspec(dllexport) int PathIsFileSpecW(const WCHAR *path)
 {

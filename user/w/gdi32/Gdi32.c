@@ -54,6 +54,7 @@ __declspec(dllimport) void RtlSetLastWin32Error(DWORD);
 /* ------------------------------------------------------------------ */
 
 __declspec(dllimport) UINT64 NtGdiGetEntry(ULONG handle, void *cell);
+__declspec(dllimport) UINT64 NtGdiGetDCObject(HDC dc, int type);
 __declspec(dllimport) UINT64 NtGdiBlitUserBuffer(HDC dc, const UINT32 *pixels,
     UINT32 width, UINT32 height, UINT32 source_x, UINT32 source_y,
     UINT32 copy_width, UINT32 copy_height);
@@ -146,6 +147,9 @@ _Static_assert(sizeof(SV_GDICELL) == 24, "GDICELL64 is 24 bytes on x64");
 #define DCATTR_STRETCH_MODE 0x40
 #define DCATTR_BRUSH_ORG_X  0x44
 #define DCATTR_BRUSH_ORG_Y  0x48
+#define DCATTR_TEXT_ALIGN   0x4C
+#define DCATTR_CUR_X        0x50
+#define DCATTR_CUR_Y        0x54
 #define DCATTR_BKMODE       0x58
 
 __declspec(dllimport) LONG RtlMultiByteToUnicodeN(WCHAR *, ULONG, ULONG *,
@@ -300,10 +304,16 @@ GDI32_API HDC CreateDCA(const char *driver, const char *device,
 
 GDI32_API HDC CreateCompatibleDC(HDC reference)
 {
-    /* The reference DC only selects the format; Svindows has one 32-bpp raster
-     * format, so the argument is accepted and unused, as on Windows. */
-    (void)reference;
-    return (HDC)(ULONG_PTR)NtGdiCreateCompatibleDC(0);
+    HDC dc = (HDC)(ULONG_PTR)NtGdiCreateCompatibleDC(reference);
+    if (!dc) return NULL;
+    HBITMAP stock = (HBITMAP)(ULONG_PTR)NtGdiGetDCObject(dc, SV_GDI_TYPE_BITMAP);
+    BITMAP_DIMENSIONS *entry = bitmap_slot(stock);
+    if (entry && entry->Handle != stock) {
+        *entry = (BITMAP_DIMENSIONS){
+            .Handle = stock, .Width = 1, .Height = 1, .DibBitsPixel = 1, .DibStride = 2
+        };
+    }
+    return dc;
 }
 
 GDI32_API HBITMAP CreateCompatibleBitmap(HDC reference, int width, int height)
@@ -317,29 +327,21 @@ GDI32_API HBITMAP CreateCompatibleBitmap(HDC reference, int width, int height)
 GDI32_API HBITMAP CreateBitmap(int width, int height, UINT planes,
                                UINT bits_per_pixel, const void *bits)
 {
-    /* The kernel allocates a zeroed 32-bpp surface; the caller's bit pattern is
-     * not copied, so a CreateBitmap with initial bits would silently come back
-     * blank. Refuse that combination instead of returning a bitmap with the
-     * wrong content. */
-    if (bits)
-        return NULL;
     HBITMAP bitmap = (HBITMAP)(ULONG_PTR)NtGdiCreateBitmap(width, height,
-                                      planes, bits_per_pixel, NULL);
+                                      planes, bits_per_pixel, bits);
     remember_bitmap_dimensions(bitmap, width, height);
+    BITMAP_DIMENSIONS *entry = bitmap_dimensions(bitmap);
+    if (entry && planes == 1 && bits_per_pixel == 1) {
+        entry->DibBitsPixel = 1;
+        entry->DibStride = ((UINT)width + 15) / 16 * 2;
+    }
     return bitmap;
 }
 
 GDI32_API int GetObjectW(HGDIOBJ object, int bytes, LPVOID out)
 {
     UINT type = object_type(object);
-    static UINT invalid_object_queries;
-    if (!object || bytes <= 0 || !out) {
-        if (invalid_object_queries++ < 16) {
-            extern __declspec(dllimport) long NtDisplayString(const char *);
-            NtDisplayString("[gdi] GetObjectW rejected handle/type\n");
-        }
-        return 0;
-    }
+    if (!object || (out && bytes <= 0)) return 0;
     SV_GDI_OBJECT_INFO *info = gdi_object_info(object);
     if (info && info->Type == type) {
         const void *value = NULL;
@@ -350,6 +352,7 @@ GDI32_API int GetObjectW(HGDIOBJ object, int bytes, LPVOID out)
         case SV_GDI_TYPE_FONT: size = sizeof(info->Value.Font); value = &info->Value.Font; break;
         }
         if (value) {
+            if (!out) return (int)size;
             UINT copied = (UINT)bytes < size ? (UINT)bytes : size;
             memcpy(out, value, copied);
             return (int)copied;
@@ -357,13 +360,9 @@ GDI32_API int GetObjectW(HGDIOBJ object, int bytes, LPVOID out)
     }
     if (type != SV_GDI_TYPE_BITMAP) return 0;
     const BITMAP_DIMENSIONS *entry = bitmap_dimensions((HBITMAP)object);
-    if (!entry) {
-        if (invalid_object_queries++ < 16) {
-            extern __declspec(dllimport) long NtDisplayString(const char *);
-            NtDisplayString("[gdi] GetObjectW rejected untracked bitmap\n");
-        }
-        return 0;
-    }
+    if (!entry) return 0;
+    if (!out) return sizeof(BITMAP);
+    if (bytes < (int)sizeof(BITMAP)) return 0;
     BITMAP bitmap = {0};
     bitmap.bmWidth = entry->Width;
     bitmap.bmHeight = entry->Height;
@@ -371,15 +370,6 @@ GDI32_API int GetObjectW(HGDIOBJ object, int bytes, LPVOID out)
     bitmap.bmPlanes = 1;
     bitmap.bmBitsPixel = entry->DibBitsPixel ? entry->DibBitsPixel : 32;
     bitmap.bmBits = entry->Bits;
-    {
-        static UINT dibsection_queries;
-        if (dibsection_queries++ < 16) {
-            extern __declspec(dllimport) long NtDisplayString(const char *);
-            NtDisplayString(bytes >= 64 && entry->DibSection
-                ? "[gdi] GetObjectW returning DIBSECTION\n"
-                : "[gdi] GetObjectW returning BITMAP\n");
-        }
-    }
     if (entry->DibSection && bytes >= 104) {
         /* GDI returns a DIBSECTION, rather than only BITMAP, for a bitmap
          * created by CreateDIBSection. UIRibbon's image factory uses the
@@ -401,9 +391,8 @@ GDI32_API int GetObjectW(HGDIOBJ object, int bytes, LPVOID out)
         memcpy(out, dibsection, sizeof(dibsection));
         return sizeof(dibsection);
     }
-    int copied = bytes < (int)sizeof(bitmap) ? bytes : (int)sizeof(bitmap);
-    memcpy(out, &bitmap, (unsigned long long)copied);
-    return copied;
+    memcpy(out, &bitmap, sizeof(bitmap));
+    return sizeof(bitmap);
 }
 
 GDI32_API int GetObjectA(HGDIOBJ object, int bytes, LPVOID out)
@@ -459,14 +448,6 @@ GDI32_API HBITMAP CreateDIBSection(HDC dc, const void *info, UINT usage,
     if (bits) *bits = 0;
     if (!info || !bits || usage || section || offset) return 0;
     const SV_BITMAPINFOHEADER *header = (const SV_BITMAPINFOHEADER *)info;
-    static int trace;
-    if(trace++<4){
-        extern __declspec(dllimport) long NtDisplayString(const char*);
-        char line[]="[dib] bpp=0000 compression=0000";
-        const char *hex="0123456789abcdef";
-        for(int i=0;i<4;i++){line[10+i]=hex[(header->BitsPixel>>(12-i*4))&15];line[27+i]=hex[(header->Compression>>(12-i*4))&15];}
-        NtDisplayString(line);
-    }
     if (header->Size < sizeof(*header) || header->Width <= 0 ||
         !header->Height || header->Height == (-2147483647L - 1) ||
         header->Planes != 1 || (header->BitsPixel != 32 && header->BitsPixel != 24 && header->BitsPixel != 8) ||
@@ -1084,7 +1065,6 @@ GDI32_API HGDIOBJ SelectObject(HDC hdc, HGDIOBJ object)
     }
 }
 
-__declspec(dllimport) UINT64 NtGdiGetDCObject(HDC dc, int type);
 #include "GdiPalettes.inc"
 
 GDI32_API HGDIOBJ GetCurrentObject(HDC dc, UINT type)

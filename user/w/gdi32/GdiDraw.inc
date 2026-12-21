@@ -322,12 +322,6 @@ GDI32_API HBITMAP CreateDIBitmap(HDC dc, const SV_BITMAPINFOHEADER *header,
 GDI32_API int GetDIBits(HDC dc, HBITMAP bitmap, UINT start, UINT lines,
                         void *bits, SV_BITMAPINFO *info, UINT usage)
 {
-    static UINT get_dibits_trace;
-    if (get_dibits_trace++ < 16) {
-        extern __declspec(dllimport) long NtDisplayString(const char *);
-        NtDisplayString(bits ? "[gdi] GetDIBits copying pixels\n"
-                             : "[gdi] GetDIBits querying format\n");
-    }
     const BITMAP_DIMENSIONS *entry = bitmap_dimensions(bitmap);
     if (!entry || !info || info->Header.Size < sizeof(info->Header) || usage)
         return 0;
@@ -398,7 +392,10 @@ GDI32_API COLORREF SetPixel(HDC hdc, int x, int y, COLORREF colour)
 {
     /* NtGdiSetPixel returns the colour it stored, or (UINT64)-1 when the point
      * is outside the DC or the DC has no surface. */
-    return (COLORREF)(ULONG)NtGdiSetPixel(hdc, x, y, colour);
+    sv_flush_dib(hdc);
+    COLORREF result = (COLORREF)(ULONG)NtGdiSetPixel(hdc, x, y, colour);
+    if (result != CLR_INVALID) sv_read_dib(hdc);
+    return result;
 }
 
 __declspec(dllimport) UINT64 SvNtGdiGetPixel(HDC dc, int x, int y);
@@ -497,8 +494,12 @@ GDI32_API BOOL GdiGradientFill(HDC dc, const SV_TRIVERTEX *vertices,
     void *bits;
     HBITMAP row = CreateDIBSection(row_dc, &info, 0, &bits, NULL, 0);
     if (row) SelectObject(row_dc, row);
-    BOOL result = row && GetCurrentObject(row_dc, 7 /* OBJ_BITMAP */) == row;
+    BOOL selected = row && GetCurrentObject(row_dc, 7 /* OBJ_BITMAP */) == row;
+    BOOL result = selected;
     DWORD *pixels = bits;
+    /* The destination DIB is unchanged by the caller during this operation.
+     * Upload and read it once, even when the mesh is drawn a row at a time. */
+    if (selected) sv_flush_dib(dc);
     for (ULONG i = 0; result && i < mesh_count; ++i, mesh += stride) {
         const SV_TRIVERTEX *a = &vertices[mesh[0]];
         const SV_TRIVERTEX *b = &vertices[mesh[1]];
@@ -541,29 +542,33 @@ GDI32_API BOOL GdiGradientFill(HDC dc, const SV_TRIVERTEX *vertices,
                 if (start == right) start = x;
                 end = x + 1;
             }
-            if (start < end)
-                result = BitBlt(dc, start, y, end - start, 1, row_dc,
-                                start - left, 0, SRCCOPY);
+            if (start < end) {
+                sv_flush_dib(row_dc);
+                result = NtGdiBitBlt(dc, start, y, end - start, 1, row_dc,
+                                     start - left, 0, SRCCOPY, 0, 0) != 0;
+            }
         }
     }
+    if (selected) sv_read_dib(dc);
     DeleteDC(row_dc);
     if (row) DeleteObject(row);
     return result;
 }
 
-typedef struct { HDC Dc; POINT Position; } SV_GDI_CURRENT_POS;
-static SV_GDI_CURRENT_POS g_sv_current_pos[256];
 GDI32_API BOOL MoveToEx(HDC hdc, int x, int y, LPPOINT previous)
 {
-    if(!NtGdiMoveTo(hdc,x,y,previous))return FALSE;
-    UINT slot=0;for(UINT i=0;i<256;i++){if(g_sv_current_pos[i].Dc==hdc){slot=i;break;}if(!g_sv_current_pos[i].Dc)slot=i;}
-    g_sv_current_pos[slot]=(SV_GDI_CURRENT_POS){hdc,{x,y}};return TRUE;
+    return NtGdiMoveTo(hdc, x, y, previous) != 0;
 }
-GDI32_API BOOL GetCurrentPositionEx(HDC hdc,LPPOINT point)
+
+GDI32_API BOOL GetCurrentPositionEx(HDC hdc, LPPOINT point)
 {
-    if(!point)return FALSE;for(UINT i=0;i<256;i++)if(g_sv_current_pos[i].Dc==hdc){*point=g_sv_current_pos[i].Position;return TRUE;}
-    *point=(POINT){0,0};return TRUE;
+    ULONG *attr = dc_attr(hdc);
+    if (!attr || !point) return FALSE;
+    point->x = (LONG)attr[DCATTR_CUR_X / sizeof(ULONG)];
+    point->y = (LONG)attr[DCATTR_CUR_Y / sizeof(ULONG)];
+    return TRUE;
 }
+
 GDI32_API int Escape(HDC hdc,int escape,int input_bytes,const char *input,void *output)
 {
     (void)hdc;(void)input_bytes;(void)input;(void)output;
@@ -655,7 +660,8 @@ GDI32_API int GetROP2(HDC hdc)
 }
 GDI32_API UINT GetTextAlign(HDC hdc)
 {
-    return dc_attr(hdc)?0:0xffffffffu;
+    const ULONG *attr = dc_attr(hdc);
+    return attr ? attr[DCATTR_TEXT_ALIGN / sizeof(ULONG)] : (UINT)-1;
 }
 GDI32_API BOOL ArcTo(HDC hdc,const RECT *rect,int x1,int y1,int x2,int y2)
 {
@@ -668,7 +674,10 @@ GDI32_API int SetArcDirection(HDC hdc,int direction)
 
 GDI32_API BOOL LineTo(HDC hdc, int x, int y)
 {
-    return NtGdiLineTo(hdc, x, y) != 0;
+    sv_flush_dib(hdc);
+    BOOL result = NtGdiLineTo(hdc, x, y) != 0;
+    if (result) sv_read_dib(hdc);
+    return result;
 }
 
 GDI32_API BOOL Polyline(HDC hdc, const POINT *points, int count)
@@ -690,6 +699,7 @@ GDI32_API BOOL Polyline(HDC hdc, const POINT *points, int count)
 static BOOL paint_region(HDC dc, const SV_REGION *region)
 {
     if (region_complexity(region) == 1) return TRUE;
+    /* The caller synchronizes the selected DIB once for the whole region. */
     const RECT *rects = region->Spans ? region->Spans : &region->Bounds;
     DWORD count = region->Spans ? region->SpanCount : 1;
     for (DWORD i = 0; i < count; ++i) {
@@ -697,7 +707,7 @@ static BOOL paint_region(HDC dc, const SV_REGION *region)
         INT64 width = (INT64)rect->right - rect->left;
         INT64 height = (INT64)rect->bottom - rect->top;
         if (width > 2147483647LL || height > 2147483647LL ||
-            !PatBlt(dc, rect->left, rect->top, (int)width, (int)height, PATCOPY))
+            !NtGdiPatBlt(dc, rect->left, rect->top, (int)width, (int)height, PATCOPY))
             return FALSE;
     }
     return TRUE;
@@ -731,6 +741,7 @@ GDI32_API BOOL Polygon(HDC dc, const POINT *points, int count)
     if (result) {
         sv_flush_dib(dc);
         result = paint_region(dc, region);
+        sv_read_dib(dc);
         for (int i = 1; result && i < count; ++i)
             result = LineTo(dc, points[i].x, points[i].y);
         if (result)
@@ -812,15 +823,10 @@ static int sv_wcslen(const WCHAR *text)
 GDI32_API BOOL ExtTextOutW(HDC hdc, int x, int y, UINT options, const RECT *clip,
                            const WCHAR *text, UINT count, const int *dx)
 {
-    if (!text)
+    if (!text && count)
         return FALSE;
     if ((int)count < 0)
         count = (UINT)sv_wcslen(text);
-    /* ETO_OPAQUE is what makes the kernel fill the background with the DC
-     * background colour; ETO_CLIPPED is accepted and ignored because the kernel
-     * clips every glyph to the DC rectangle anyway. The dx array is accepted and
-     * ignored: the kernel's text is a fixed-cell bitmap font with no per-glyph
-     * positioning (kernel/win32k/gdi/Drawing.inc). */
     sv_flush_dib(hdc);
     BOOL result=NtGdiExtTextOutW(hdc,x,y,(ULONG)options,clip,text,(int)count,dx,0)!=0;
     sv_read_dib(hdc);return result;

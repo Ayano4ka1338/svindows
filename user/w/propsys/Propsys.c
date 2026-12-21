@@ -53,7 +53,7 @@ static int pv_i64(const PROPVARIANT *pv, int64_t *out)
     case VT_UI4: *out = (uint32_t)pv->value.u64; return 1;
     case VT_I8: *out = pv->value.i64; return 1;
     case VT_UI8: *out = (int64_t)pv->value.u64; return 1;
-    case VT_BOOL: *out = pv->value.i64 ? -1 : 0; return 1;
+    case VT_BOOL: *out = (int16_t)pv->value.i64 ? -1 : 0; return 1;
     default: return 0;
     }
 }

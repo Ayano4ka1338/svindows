@@ -130,19 +130,29 @@ static void *res_walk(BYTE *res, const void *type, const void *name,
  */
 static BYTE *res_mui_base(BYTE *module)
 {
-    static BYTE *cached_module;
-    static BYTE *cached_mui;
-    static BOOL  tried;
+    static struct {
+        char path[260];
+        BYTE *mui;
+    } cache[16];
+    static unsigned next;
+    static unsigned lock;
 
     if (!module)
         module = (BYTE *)NtCurrentPeb()->ImageBaseAddress;
-    if (tried && module == cached_module)
-        return cached_mui;
-
     char path[260];
     DWORD n = GetModuleFileNameA((HANDLE)module, path, sizeof(path));
     if (!n || n >= sizeof(path) - 12)
         return 0;
+
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    for (unsigned i = 0; i < sizeof(cache) / sizeof(cache[0]); ++i) {
+        if (str_eq(cache[i].path, path)) {
+            BYTE *mui = cache[i].mui;
+            __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+            return mui;
+        }
+    }
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
 
     /* A module's MUI resources live in the active language directory. Keep the
      * executable's directory too, so C:\windows7\mspaint.exe can find either
@@ -171,9 +181,8 @@ static BYTE *res_mui_base(BYTE *module)
     /* Mapped, not initialized: a resource-only module must never have its entry
      * point called. NtLoadLibrary maps and links the image and stops there,
      * which is what LOAD_LIBRARY_AS_DATAFILE means on Windows. */
-    cached_module = module;
-    cached_mui = (BYTE *)NtLoadLibrary(name);
-    if (!cached_mui) {
+    BYTE *mui = (BYTE *)NtLoadLibrary(name);
+    if (!mui) {
         /* Preserve the adjacent MUI convention for user files and older
          * application bundles that don't use per-language directories. */
         DWORD j = 0;
@@ -181,37 +190,14 @@ static BYTE *res_mui_base(BYTE *module)
             name[j++] = path[i];
         name[j++] = '.'; name[j++] = 'm'; name[j++] = 'u'; name[j++] = 'i';
         name[j] = 0;
-        cached_mui = (BYTE *)NtLoadLibrary(name);
+        mui = (BYTE *)NtLoadLibrary(name);
     }
-    tried = 1;
-    return cached_mui;
-}
-
-/* Bring-up trace for the resource fallback: which module was asked, whether it
- * had a resource directory of its own, and what its .mui resolved to. */
-static void res_trace_find(const void *module, const void *own,
-                           const void *mui, const void *found)
-{
-    extern long NtDisplayString(const char *text);
-    static int traced;
-    if (traced >= 128)
-        return;
-    traced++;
-    static const char hex[] = "0123456789abcdef";
-    char m[128];
-    int n = 0;
-    const char *labels[4] = { "[k32] FindRes mod=0x", " own=0x", " mui=0x",
-                              " found=0x" };
-    const void *values[4] = { module, own, mui, found };
-    for (int v = 0; v < 4; v++) {
-        const char *p = labels[v];
-        while (*p) m[n++] = *p++;
-        for (int i = 0; i < 12; i++)
-            m[n++] = hex[((ULONGLONG)values[v] >> (44 - 4 * i)) & 0xF];
-    }
-    m[n++] = '\n';
-    m[n] = 0;
-    NtDisplayString(m);
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    unsigned index = next++ % (sizeof(cache) / sizeof(cache[0]));
+    for (DWORD i = 0; i <= n; ++i) cache[index].path[i] = path[i];
+    cache[index].mui = mui;
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    return mui;
 }
 
 __declspec(dllexport) HANDLE FindResourceExW(HANDLE module, const WCHAR *type,
@@ -226,7 +212,6 @@ __declspec(dllexport) HANDLE FindResourceExW(HANDLE module, const WCHAR *type,
         if (mui)
             found = res_walk(mui, type, name, lang);
     }
-    res_trace_find(module, res, mui_base, found);
     if (!found)
         SetLastError(res ? 1814 /* RESOURCE_NAME_NOT_FOUND */
                          : 1815 /* RESOURCE_TYPE_NOT_FOUND */);

@@ -395,10 +395,6 @@ USER32_API HWND CreateWindowW(const WCHAR *class_name, const WCHAR *window_name,
 
 USER32_API BOOL ShowWindow(HWND hwnd, int command)
 {
-    /* NtUserShowWindow flips WS_VISIBLE, invalidates the window (which is what
-     * produces its first WM_PAINT) and repaints. It always answers 1: the
-     * kernel does not remember the previous visibility, so the documented
-     * "was previously visible" return value cannot be reported. */
     return NtUserShowWindow(hwnd, command) != 0;
 }
 
@@ -853,19 +849,16 @@ USER32_API BOOL AnimateWindow(HWND hwnd, DWORD duration, DWORD flags)
     return IsWindowVisible(hwnd) == !hidden;
 }
 
-static UINT sv_double_click_time = 500;
+__declspec(dllimport) UINT64 SvNtUserDoubleClickTime(BOOL set, UINT milliseconds);
 
 USER32_API UINT GetDoubleClickTime(void)
 {
-    return __atomic_load_n(&sv_double_click_time, __ATOMIC_RELAXED);
+    return (UINT)SvNtUserDoubleClickTime(FALSE, 0);
 }
 
 USER32_API BOOL SetDoubleClickTime(UINT milliseconds)
 {
-    if (milliseconds > 5000) milliseconds = 5000;
-    __atomic_store_n(&sv_double_click_time, milliseconds ? milliseconds : 500,
-                     __ATOMIC_RELAXED);
-    return TRUE;
+    return SvNtUserDoubleClickTime(TRUE, milliseconds) != 0;
 }
 
 typedef struct {

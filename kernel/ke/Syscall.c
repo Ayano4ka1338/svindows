@@ -1402,6 +1402,12 @@ void KiInitializeServiceTable(void)
     KiServiceTable[0x1F27] = SvNtUserChildWindowFromPointEx;
     KiServiceTable[0x1F28] = SvNtGdiAlphaBlend;
     KiServiceTable[0x1F29] = NtYieldExecution;
+    KiServiceTable[0x1F2A] = SvNtUserSetParent;
+    KiServiceTable[0x1F2B] = SvNtUserGetAsyncKeyState;
+    KiServiceTable[0x1F2C] = SvNtUserGetKeyboardState;
+    KiServiceTable[0x1F2D] = SvNtUserGetMessageTime;
+    KiServiceTable[0x1F2E] = SvNtUserGetCapture;
+    KiServiceTable[0x1F2F] = SvNtUserDoubleClickTime;
     KiServiceTable[SN_NtGdiRectangle] = NtGdiRectangle;
     KiServiceTable[SN_NtGdiMoveTo] = NtGdiMoveTo;
     KiServiceTable[SN_NtGdiLineTo] = NtGdiLineTo;

@@ -46,6 +46,7 @@ typedef struct _USER_MSG_QUEUE {
     UINT32 Tail;
     UINT8 KeyState[256];
     INT32 LastMessageX, LastMessageY;
+    UINT32 LastMessageTime;
     /* The thread's USER "input event": a notification event ring 3 waits on
      * through MsgWaitForMultipleObjects. Created lazily the first time the
      * thread asks for it, signaled while the queue is non-empty. */
@@ -107,11 +108,13 @@ static void KiUserSyncInputEvent(USER_MSG_QUEUE *queue)
         KeResetEvent(queue->InputEvent);
 }
 
-/* Low-priority timer work is synthesized at retrieval. The clock DPC only
- * wakes message-aware waiters and never fills the posted-message ring. */
+static void W32kPollMouseHover(UINT64 now);
+
+/* Wake low-priority timer waiters and deliver any completed mouse hover. */
 void W32kPollUserTimers(UINT64 now)
 {
     UINT64 flags = KiIrqSave();
+    W32kPollMouseHover(now);
     for (UINT32 i = 0; i < USER_MAX_THREAD_QUEUES; ++i) {
         USER_MSG_QUEUE *queue = &g_user_thread_queues[i];
         if (queue->ThreadId && queue->InputEvent && KiUserDueTimer(queue, now))
@@ -415,15 +418,19 @@ static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove,
     if (remove) {
         queue->LastMessageX = out->PtX;
         queue->LastMessageY = out->PtY;
-        UINT32 move = match;
-        UINT32 next = (move + 1) % USER_MESSAGE_QUEUE_CAPACITY;
-        while (next != queue->Head) {
-            queue->Msgs[move] = queue->Msgs[next];
-            move = next;
-            next = (next + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+        if (match == queue->Tail) {
+            queue->Tail = (queue->Tail + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+        } else {
+            UINT32 move = match;
+            UINT32 next = (move + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+            while (next != queue->Head) {
+                queue->Msgs[move] = queue->Msgs[next];
+                move = next;
+                next = (next + 1) % USER_MESSAGE_QUEUE_CAPACITY;
+            }
+            queue->Head = (queue->Head + USER_MESSAGE_QUEUE_CAPACITY - 1) %
+                          USER_MESSAGE_QUEUE_CAPACITY;
         }
-        queue->Head = (queue->Head + USER_MESSAGE_QUEUE_CAPACITY - 1) %
-                      USER_MESSAGE_QUEUE_CAPACITY;
         if (queue_index < USER_MAX_THREAD_QUEUES &&
             g_user_posted_burst[queue_index] < 12)
             g_user_posted_burst[queue_index]++;
@@ -646,6 +653,32 @@ static UINT64 SvNtUserGetMessagePos(UINT64 *a)
     return (UINT16)queue->LastMessageX | ((UINT32)(UINT16)queue->LastMessageY << 16);
 }
 
+static void KiUserRecordMessageTime(UINT32 time)
+{
+    PKTHREAD thread = KeGetCurrentThread();
+    USER_MSG_QUEUE *queue = KiUserQueueForThread(thread ? thread->ThreadId : 0);
+    if (queue) queue->LastMessageTime = time;
+}
+
+static UINT64 SvNtUserGetMessageTime(UINT64 *a)
+{
+    (void)a;
+    PKTHREAD thread = KeGetCurrentThread();
+    USER_MSG_QUEUE *queue = KiUserQueueForThread(thread ? thread->ThreadId : 0);
+    return queue ? queue->LastMessageTime : 0;
+}
+
+static UINT64 SvNtUserGetKeyboardState(UINT64 *a)
+{
+    PKTHREAD thread = KeGetCurrentThread();
+    USER_MSG_QUEUE *queue = KiUserQueueForThread(thread ? thread->ThreadId : 0);
+    if (!queue || !MmProbeForWrite(a[0], sizeof(queue->KeyState))) return 0;
+    UINT8 *keys = (UINT8 *)a[0];
+    for (unsigned i = 0; i < sizeof(queue->KeyState); ++i)
+        keys[i] = queue->KeyState[i] ? 0x80 : 0;
+    return 1;
+}
+
 static UINT64 NtUserPeekMessage(UINT64 *a)
 {
     USER_MSG_LOCAL *user_msg = (USER_MSG_LOCAL *)a[0];
@@ -656,6 +689,7 @@ static UINT64 NtUserPeekMessage(UINT64 *a)
     if (!KiUserTakeMessage(&msg, remove, a[1], (UINT32)a[2], (UINT32)a[3]))
         return 0;
     *user_msg = msg;
+    KiUserRecordMessageTime(msg.Time);
     return 1;
 }
 

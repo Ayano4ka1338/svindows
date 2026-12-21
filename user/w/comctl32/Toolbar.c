@@ -133,6 +133,17 @@ LRESULT SvToolbarProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
     case WM_ERASEBKGND:return 1;
     case WM_SIZE:InvalidateRect(hwnd,NULL,FALSE);return 0;
     case TB_BUTTONSTRUCTSIZE:s->struct_size=(UINT)wp;return 0;
+    case TB_SETBUTTONSIZE:{
+        /* Toolbar sizes are packed as unsigned 16-bit width and height.
+         * Keep the requested dimensions: common-controls clients such as
+         * Paint set these before adding buttons and before TB_AUTOSIZE. */
+        int width=(int)(WORD)LOWORD(lp),height=(int)(WORD)HIWORD(lp);
+        s->button_size=width;
+        if(height>0){RECT r;GetWindowRect(hwnd,&r);
+            SetWindowPos(hwnd,NULL,0,0,r.right-r.left,height,
+                         SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);}
+        InvalidateRect(hwnd,NULL,FALSE);return TRUE;
+    }
     case TB_BUTTONCOUNT:return s->count;
     case TB_ADDSTRINGW:return add_strings(s,(const WCHAR *)lp);
     case TB_ADDBUTTONSW:{int count=(int)wp;const TBBUTTON *buttons=(const TBBUTTON *)lp;

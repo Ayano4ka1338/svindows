@@ -84,6 +84,12 @@ const GFX_FONT_FACE SvUiFontUiFace = {
 const GFX_FONT_GLYPH *GfxUiGlyph(UINT32 codepoint)
 { return codepoint == 'A' ? &test_glyph : NULL; }
 UINT32 GfxUiCharWidth(UINT32 codepoint) { (void)codepoint; return 5; }
+const GFX_FONT_FACE *GfxUiFontForHeight(INT32 height)
+{ (void)height; return &SvUiFontUiFace; }
+const GFX_FONT_GLYPH *GfxUiGlyphForFace(const GFX_FONT_FACE *face, UINT32 codepoint)
+{ (void)face; return GfxUiGlyph(codepoint); }
+UINT32 GfxUiCharWidthForFace(const GFX_FONT_FACE *face, UINT32 codepoint)
+{ (void)face; return GfxUiCharWidth(codepoint); }
 void GfxDrawUiTextW(UINT32 x, UINT32 baseline, const UINT16 *text, UINT32 color)
 { (void)x; (void)baseline; (void)text; (void)color; }
 LONG KeSetEvent(PKEVENT e) { LONG old = e->Header.SignalState; e->Header.SignalState = 1; return old; }
@@ -613,6 +619,7 @@ static void check_retained_window_painting(void)
     free(export);
     puts("PASS X11 managed and popup attributes, UTF-8 titles, owner placement and 32-bit resize values");
     W32kShowWindow(popup, 0);
+    W32kInputMouse(WIDTH - 1, HEIGHT - 1, 0); /* keep cursor off sampled pixel */
     assert(screen[75 * STRIDE + 60] == 0xFFFFFF);
     check_damage_matches_full();
     W32kShowWindow(hwnd, 0); check_damage_matches_full();
@@ -745,8 +752,69 @@ PKTHREAD KeLookupThreadById(ULONG id)
     return NULL;
 }
 
+static void check_text_alignment(void)
+{
+    enum { SIDE = 32 };
+    UINT64 dc = NtGdiCreateCompatibleDC((UINT64[]){0});
+    UINT64 bitmap = NtGdiCreateBitmap((UINT64[]){SIDE, SIDE, 1, 32, 0});
+    assert(dc && bitmap);
+    NtGdiSelectBitmap((UINT64[]){dc, bitmap});
+    UINT64 attr = dc_attr(dc);
+    assert(attr);
+    *(UINT32 *)(attr + DCATTR_CRFOREGND) = 0xffffff;
+    const GFX_FONT_FACE *face = dc_font_face(dc_from_handle(dc));
+    WCHAR text[] = {'A', 'B'};
+    INT32 advances[] = {7, 9};
+    UINT64 draw[] = {dc, 3, 4, 0, 0, (UINT64)text, 2, (UINT64)advances};
+    UINT32 top[SIDE * SIDE], baseline[SIDE * SIDE];
+    assert(NtGdiExtTextOutW(draw));
+    assert(NtGdiReadUserBuffer((UINT64[]){dc, (UINT64)top, SIDE, SIDE}));
+    assert(NtGdiPatBlt((UINT64[]){dc, 0, 0, SIDE, SIDE, 0x42}));
+    *(UINT32 *)(attr + DCATTR_TEXT_ALIGN) = 24 | 2; /* TA_BASELINE | TA_RIGHT */
+    draw[1] += 16;
+    draw[2] += face->Ascent;
+    assert(NtGdiExtTextOutW(draw));
+    assert(NtGdiReadUserBuffer((UINT64[]){dc, (UINT64)baseline, SIDE, SIDE}));
+    BOOLEAN has_ink = FALSE;
+    for (unsigned i = 0; i < SIDE * SIDE; ++i)
+        if (top[i] & 0x00ffffff) has_ink = TRUE;
+    assert(has_ink && !memcmp(top, baseline, sizeof(top)));
+    *(UINT32 *)(attr + DCATTR_TEXT_ALIGN) = 1; /* TA_UPDATECP */
+    assert(NtGdiMoveTo((UINT64[]){dc, 3, 4, 0}));
+    assert(NtGdiExtTextOutW(draw));
+    assert(*(INT32 *)(attr + DCATTR_CUR_X) == 19 && *(INT32 *)(attr + DCATTR_CUR_Y) == 4);
+    assert(NtGdiDeleteObjectApp((UINT64[]){dc}));
+    assert(NtGdiDeleteObjectApp((UINT64[]){bitmap}));
+    puts("PASS GDI baseline and right-aligned text with explicit advances and current position");
+}
+
+static void check_double_click(void)
+{
+    USER_CLASS_LOCAL cls = {0};
+    g_window_classes[1] = &cls;
+    test_tick = 1;
+    assert(W32kMouseDownMessage(1, 0x201, 1, 10, 10) == 0x201);
+    assert(W32kMouseDownMessage(1, 0x201, 1, 10, 10) == 0x201);
+    memset(&g_w32k_last_click, 0, sizeof(g_w32k_last_click));
+    cls.Style = 8;
+    assert(W32kMouseDownMessage(1, 0x201, 1, 10, 10) == 0x201);
+    test_tick += 10;
+    assert(W32kMouseDownMessage(1, 0x201, 1, 11, 10) == 0x203);
+    assert(W32kMouseDownMessage(1, 0x201, 1, 11, 10) == 0x201);
+    assert(W32kMouseDownMessage(1, 0x201, 1, 14, 10) == 0x201);
+    assert(SvNtUserDoubleClickTime((UINT64[]){1, 100}));
+    test_tick += 10;
+    assert(W32kMouseDownMessage(1, 0x201, 1, 14, 10) == 0x201);
+    assert(SvNtUserDoubleClickTime((UINT64[]){1, 0}));
+    g_window_classes[1] = NULL;
+    memset(&g_w32k_last_click, 0, sizeof(g_w32k_last_click));
+    test_tick = 0;
+    puts("PASS double-click class style, timing, position and third click");
+}
+
 int main(void)
 {
+    check_double_click();
     check_screen_z_order();
     GfxFramebuffer.RedShift = 16;
     GfxFramebuffer.GreenShift = 8;
@@ -797,6 +865,15 @@ int main(void)
     assert(dc);
     args[0] = dc; args[1] = bitmap;
     NtGdiSelectBitmap(args);
+    const UINT8 pattern[] = {0x80, 0, 0x40, 0};
+    UINT64 mono = NtGdiCreateBitmap((UINT64[]){2, 2, 1, 1, (UINT64)pattern});
+    assert(mono);
+    const UINT32 *mono_pixels = gdi_object(mono, GDI_TYPE_BITMAP)->u.Bitmap.Surface.Bits;
+    UINT32 white = GfxColor(255, 255, 255);
+    assert(mono_pixels[0] == white && mono_pixels[1] == 0 &&
+           mono_pixels[2] == 0 && mono_pixels[3] == white);
+    assert(NtGdiDeleteObjectApp((UINT64[]){mono}));
+    puts("PASS monochrome CreateBitmap imports word-aligned initial pixels");
     UINT64 source_bitmap = NtGdiCreateBitmap((UINT64[]){2, 1, 1, 32, 0});
     UINT64 source_dc = NtGdiCreateCompatibleDC((UINT64[]){0});
     assert(source_bitmap && source_dc);
@@ -812,6 +889,24 @@ int main(void)
     assert(SvNtGdiGetPixel((UINT64[]){dc, 1, 1}) == ink);
     transparent[5] = dc;
     assert(!SvNtGdiTransparentBlt(transparent));
+    INT32 viewport[] = {7, 9}, window[] = {6, 8}, origin[2];
+    assert(SvNtGdiViewportOrigin((UINT64[]){dc, (UINT64)viewport, 0, 0}));
+    assert(SvNtGdiViewportOrigin((UINT64[]){dc, (UINT64)window, 0, 1}));
+    assert(SvNtGdiViewportOrigin((UINT64[]){dc, 0, (UINT64)origin, 0}));
+    assert(origin[0] == 7 && origin[1] == 9);
+    assert(SvNtGdiViewportOrigin((UINT64[]){dc, 0, (UINT64)origin, 1}));
+    assert(origin[0] == 6 && origin[1] == 8);
+    assert(SvNtGdiGetPixel((UINT64[]){dc, 0, 0}) == ink);
+    assert(SvNtGdiSaveDC((UINT64[]){dc}) == 1);
+    assert(SvNtGdiViewportOrigin((UINT64[]){dc, (UINT64)viewport, 0, 1}));
+    assert(SvNtGdiGetPixel((UINT64[]){dc, 0, 0}) == background);
+    UINT32 clip_state[5];
+    assert(SvNtGdiRestoreDC((UINT64[]){dc, 1, 0, (UINT64)clip_state}));
+    assert(SvNtGdiViewportOrigin((UINT64[]){dc, 0, (UINT64)origin, 1}));
+    assert(origin[0] == 6 && origin[1] == 8);
+    assert(SvNtGdiGetPixel((UINT64[]){dc, 0, 0}) == ink);
+    puts("PASS independent GDI window and viewport origins across drawing and SaveDC");
+    check_text_alignment();
     assert(NtGdiDeleteObjectApp((UINT64[]){source_dc}));
     assert(NtGdiDeleteObjectApp((UINT64[]){source_bitmap}));
     args[0] = bitmap;
@@ -842,9 +937,25 @@ int main(void)
     assert(qb && qb != qa);
     assert(KiUserEnqueueThreadMessage(1000, 0x123, 0, 0));
     USER_MSG_LOCAL msg;
-    assert(!KiUserTakeMessage(&msg, TRUE));
+    assert(!KiUserTakeMessage(&msg, TRUE, 0, 0, 0));
     current = &thread_a;
-    assert(KiUserTakeMessage(&msg, TRUE) && msg.Message == 0x123);
+    assert(KiUserTakeMessage(&msg, TRUE, 0, 0, 0) && msg.Message == 0x123);
+    W32kUpdateAsyncKey(1, TRUE);
+    assert(SvNtUserGetAsyncKeyState((UINT64[]){1}) == 0x8001);
+    assert(SvNtUserGetAsyncKeyState((UINT64[]){1}) == 0x8000);
+    W32kUpdateAsyncKey(1, FALSE);
+    assert(SvNtUserGetAsyncKeyState((UINT64[]){1}) == 0);
+    UINT8 keyboard[256];
+    qa->KeyState[1] = 1;
+    assert(SvNtUserGetKeyboardState((UINT64[]){(UINT64)keyboard}));
+    assert(keyboard[1] == 0x80 && !keyboard[2]);
+    assert(KiUserEnqueueThreadMessage(thread_a.ThreadId, 0x124, 0, 0));
+    test_tick = 8;
+    UINT64 peek[] = {(UINT64)&msg, 0, 0, 0, 1};
+    assert(NtUserPeekMessage(peek) && msg.Message == 0x124);
+    assert(SvNtUserGetMessageTime(NULL) == msg.Time && msg.Time < test_tick * 10);
+    test_tick = 0;
+    puts("PASS asynchronous buttons, keyboard snapshot and queued-message time");
     W32kCleanupThreadUser(&thread_a);
     assert(!qa->ThreadId && qb->ThreadId == 2000);
     for (unsigned i = 0; i < 150; i++) {
@@ -871,10 +982,10 @@ int main(void)
     HANDLE repaired = (HANDLE)KiUserGetInputEvent();
     assert(repaired && repaired != replacement_handle);
     assert(ObHeaderFromObject(retained)->PointerCount == 2);
-    assert(KiUserTakeMessage(&msg, TRUE) && msg.Message == 0x234);
+    assert(KiUserTakeMessage(&msg, TRUE, 0, 0, 0) && msg.Message == 0x234);
     UINT64 timer[] = {0, 0, 25, 0};
     UINT64 timer_id = NtUserSetTimer(timer);
-    assert(timer_id && !KiUserTakeMessage(&msg, TRUE));
+    assert(timer_id && !KiUserTakeMessage(&msg, TRUE, 0, 0, 0));
     test_tick = 2;
     W32kPollUserTimers(test_tick);
     assert(!retained->Header.SignalState);
@@ -882,20 +993,20 @@ int main(void)
     W32kPollUserTimers(test_tick);
     assert(retained->Header.SignalState);
     assert(KiUserEnqueueThreadMessage(thread_a.ThreadId, 0x345, 0, 0));
-    assert(KiUserTakeMessage(&msg, TRUE) && msg.Message == 0x345);
+    assert(KiUserTakeMessage(&msg, TRUE, 0, 0, 0) && msg.Message == 0x345);
     current = &thread_b;
-    assert(!KiUserTakeMessage(&msg, TRUE));
+    assert(!KiUserTakeMessage(&msg, TRUE, 0, 0, 0));
     current = &thread_a;
-    assert(KiUserTakeMessage(&msg, FALSE) && msg.Message == WM_TIMER_ && msg.WParam == timer_id);
-    assert(KiUserTakeMessage(&msg, TRUE) && msg.Message == WM_TIMER_ && msg.Time == 30);
-    assert(!retained->Header.SignalState && !KiUserTakeMessage(&msg, TRUE));
+    assert(KiUserTakeMessage(&msg, FALSE, 0, 0, 0) && msg.Message == WM_TIMER_ && msg.WParam == timer_id);
+    assert(KiUserTakeMessage(&msg, TRUE, 0, 0, 0) && msg.Message == WM_TIMER_ && msg.Time == 30);
+    assert(!retained->Header.SignalState && !KiUserTakeMessage(&msg, TRUE, 0, 0, 0));
     test_tick = 20;
-    assert(KiUserTakeMessage(&msg, TRUE) && msg.Message == WM_TIMER_);
-    assert(!KiUserTakeMessage(&msg, TRUE));
+    assert(KiUserTakeMessage(&msg, TRUE, 0, 0, 0) && msg.Message == WM_TIMER_);
+    assert(!KiUserTakeMessage(&msg, TRUE, 0, 0, 0));
     timer[1] = timer_id;
     assert(NtUserKillTimer(timer) && !NtUserKillTimer(timer));
     test_tick = 40;
-    assert(!KiUserTakeMessage(&msg, TRUE));
+    assert(!KiUserTakeMessage(&msg, TRUE, 0, 0, 0));
     puts("PASS low-priority WM_TIMER, queue isolation, no backlog, input-event wake and cancellation");
     current = &thread_b;
     W32kCleanupThreadUser(&thread_a);
@@ -930,7 +1041,7 @@ int main(void)
     UINT64 zero_timer[] = {hwnd_a, 0, 10, 0};
     assert(NtUserSetTimer(zero_timer));
     test_tick++;
-    assert(KiUserTakeMessage(&msg, TRUE) && msg.Message == WM_TIMER_ &&
+    assert(KiUserTakeMessage(&msg, TRUE, 0, 0, 0) && msg.Message == WM_TIMER_ &&
            msg.Hwnd == hwnd_a && msg.WParam == 0);
     assert(NtUserKillTimer(zero_timer) && !NtUserKillTimer(zero_timer));
 
