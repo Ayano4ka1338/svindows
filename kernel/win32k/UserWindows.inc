@@ -344,6 +344,7 @@ static UINT64 NtUserClassLong(UINT64 *a)
     if (!cls) return 0;
     INT32 index=(INT32)a[1]; UINT64 old=0;
     switch(index) {
+    case -32: if (!a[3]) old=cls->Atom; break; /* GCW_ATOM is read-only. */
     case -24: old=cls->WndProc; if(a[3])cls->WndProc=a[2]; break;
     case -10: old=cls->BackgroundBrush; if(a[3])cls->BackgroundBrush=a[2]; break;
     case -26: old=cls->Style; if(a[3])cls->Style=(UINT32)a[2]; break;

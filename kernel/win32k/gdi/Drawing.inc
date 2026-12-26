@@ -982,8 +982,7 @@ static const GFX_FONT_FACE *dc_font_face(const W32K_DC *dc)
  *                       const WCHAR *text, int count, const INT *dx,
  *                       DWORD codePage)
  *
- * ETO_OPAQUE == 0x0002 fills the background rectangle first; otherwise the
- * background mode in DC_ATTR decides, and TRANSPARENT is the common case.
+ * ETO_OPAQUE fills the supplied rectangle even for an empty string.
  * Advances come from the proportional UI face, so a string laid out by the
  * client and the same string measured by GetTextExtent line up exactly. */
 UINT64 NtGdiExtTextOutW(UINT64 *a)
@@ -1004,6 +1003,9 @@ UINT64 NtGdiExtTextOutW(UINT64 *a)
 
     UINT32 fg = dc_text_color(a[0]), bg = dc_bk_color(a[0]);
     BOOLEAN opaque = (flags & 0x0002) != 0;
+    const W32K_CLIP_RECT *rect = (const W32K_CLIP_RECT *)a[4];
+    if (rect && (flags & 0x0006) && !MmProbeForRead(a[4], sizeof(*rect)))
+        return 0;
     const INT32 *dx = (const INT32 *)a[7];
     const GFX_FONT_FACE *face = dc_font_face(dc);
     UINT64 attr = dc_attr(a[0]);
@@ -1015,7 +1017,7 @@ UINT64 NtGdiExtTextOutW(UINT64 *a)
     /* Use the complete advance for horizontal alignment, and convert the
      * baseline or bottom anchor to the rasterizer's top-of-line coordinate. */
     INT64 width = 0, advance_y = 0;
-    if ((align & 7) || opaque) {
+    if ((align & 7) || (opaque && !rect)) {
         for (INT32 i = 0; i < count; ++i) {
             width += dx ? dx[i * stride] : (INT32)GfxUiCharWidthForFace(face, text[i]);
             if (dx && stride == 2) advance_y += dx[i * stride + 1];
@@ -1044,7 +1046,12 @@ UINT64 NtGdiExtTextOutW(UINT64 *a)
     else if (align & 8)
         start_y -= face->LineHeight;
 
-    if (opaque && width > 0 && width <= 2147483647LL &&
+    if (opaque && rect) {
+        INT64 w = (INT64)rect->Right - rect->Left;
+        INT64 h = (INT64)rect->Bottom - rect->Top;
+        if (w > 0 && h > 0 && w <= 2147483647LL && h <= 2147483647LL)
+            dc_fill(dc, rect->Left, rect->Top, (INT32)w, (INT32)h, bg);
+    } else if (opaque && width > 0 && width <= 2147483647LL &&
         start_x >= -2147483648LL && start_x <= 2147483647LL &&
         start_y >= -2147483648LL && start_y <= 2147483647LL)
         dc_fill(dc, (INT32)start_x, (INT32)start_y, (INT32)width, face->LineHeight, bg);
@@ -1052,7 +1059,7 @@ UINT64 NtGdiExtTextOutW(UINT64 *a)
     for (INT32 i = 0; i < count; ++i) {
         if (start_x >= -2147483648LL && start_x <= 2147483647LL &&
             start_y >= -2147483648LL && start_y <= 2147483647LL)
-            dc_glyph(dc, (INT32)start_x, (INT32)start_y, text[i], fg, bg, opaque);
+            dc_glyph(dc, (INT32)start_x, (INT32)start_y, text[i], fg, bg, opaque && !rect);
         if (dx) {
             start_x += dx[i * stride];
             if (stride == 2) start_y += dx[i * stride + 1];

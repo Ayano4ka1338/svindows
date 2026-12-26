@@ -6,7 +6,7 @@ HOSTCC  ?= clang
 
 CONFIG ?= release
 FAT_FAULT_AFTER ?= -1
-INITRD_SIZE_MB ?= 500
+INITRD_SIZE_MB ?= 192
 # Use the multiprocessor scheduler by default. `make SMP=0` keeps a UP build
 # Use the multiprocessor scheduler by default. `make SMP=0` keeps a UP build
 # available for firmware and hardware where AP startup is unavailable.
@@ -135,6 +135,7 @@ ACLUI      := $(BUILD)/aclui.dll
 AUTHZ      := $(BUILD)/authz.dll
 SHLWAPI    := $(BUILD)/shlwapi.dll
 GDIPLUS    := $(BUILD)/gdiplus.dll
+USP10      := $(BUILD)/usp10.dll
 OLEAUT32   := $(BUILD)/oleaut32.dll
 ODBC32     := $(BUILD)/odbc32.dll
 PROPSYS    := $(BUILD)/propsys.dll
@@ -298,7 +299,7 @@ $(DOS_IMAGE_CONFIG): .FORCE
 	@printf '%s\n' '$(abspath $(DOS_BOOT_IMAGE))|$(PROGRAM)|$(INITRD_SIZE_MB)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 
-$(OBJ) $(NTDLL) $(KERNEL32) $(ADVAPI32) $(MSVCRT) $(CRT0) $(CMD) $(CMDUTIL) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(CONTROL_OBJ) $(NOTEPAD) $(CALC): $(BUILD_CONFIG)
+$(OBJ) $(NTDLL) $(KERNEL32) $(ADVAPI32) $(MSVCRT) $(CRT0) $(CMD) $(CMDUTIL) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(USP10) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(CONTROL_OBJ) $(NOTEPAD) $(CALC): $(BUILD_CONFIG)
 
 $(BUILD)/%.c.o: %.c
 	@mkdir -p $(dir $@)
@@ -529,6 +530,13 @@ $(GDIPLUS): user/w/gdiplus/Gdiplus.c user/w/gdiplus/Gdiplus.def $(GDI32) $(KERNE
 	           $(BUILD)/gdiplus.obj $(GDI32LIB) $(KERNEL32LIB) $(MSVCRTLIB)
 	@echo "  DLL   $@"
 
+$(USP10): user/w/usp10/Usp10.c
+	@mkdir -p $(BUILD)
+	$(CLANGWIN) -c $< -o $(BUILD)/usp10.obj
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x340000000 \
+	           /out:$@ $(BUILD)/usp10.obj
+	@echo "  DLL   $@"
+
 $(OLEAUT32): user/w/oleaut32/Oleaut32.c user/w/oleaut32/Oleaut32.def $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/oleaut32/Oleaut32.c -o $(BUILD)/oleaut32.obj
@@ -627,9 +635,7 @@ $(COMMAND_BINS): $(CMDUTIL)
 $(SVINDOWSBOX): $(CMDUTIL)
 	cp $(CMDUTIL) $@
 
-# FAT32 initrd holding user-space executables and Mesa's software GL runtime.
-# LLVM's llvmpipe library needs the enlarged image; default QEMU RAM remains
-# sufficient to boot and run the demo.
+# Stage user-space packages for the writable FAT32 boot volume.
 $(ALPINE_XORG): tools/StageAlpineXorg.py tools/alpine-xorg.lock.json tools/AlpineFetch.py
 	python3 $< $(BUILD)/alpine-xorg
 
@@ -648,10 +654,9 @@ $(ALPINE_APK): tools/StageAlpineApk.py tools/alpine-apk.lock.json tools/AlpineFe
 $(DOS_TESTS): tools/BuildDosTests.py
 	python3 $< $(BUILD)/dos-tests
 
-$(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS7_MUI_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
+$(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(USP10) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS7_MUI_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
 	@mkdir -p $(BUILD)
-# Include the offline Alpha client and Mesa's software OpenGL stack while
-# keeping the initrd small enough for a contiguous Multiboot2 allocation.
+# Leave room for files created at runtime on the writable boot volume.
 	dd if=/dev/zero of=$(INITRD) bs=1M count=$(INITRD_SIZE_MB) status=none
 	mformat -i $(INITRD) -F -v SVINDOWS ::
 	mcopy -i $(INITRD) $(CMD) ::CMD.EXE
@@ -673,6 +678,7 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	mcopy -i $(INITRD) $(AUTHZ) ::WINDOWS/SYSTEM32/AUTHZ.DLL
 	mcopy -i $(INITRD) $(SHLWAPI) ::WINDOWS/SYSTEM32/SHLWAPI.DLL
 	mcopy -i $(INITRD) $(GDIPLUS) ::WINDOWS/SYSTEM32/GDIPLUS.DLL
+	mcopy -i $(INITRD) $(USP10) ::WINDOWS/SYSTEM32/USP10.DLL
 	mcopy -i $(INITRD) $(OLEAUT32) ::WINDOWS/SYSTEM32/OLEAUT32.DLL
 	mcopy -i $(INITRD) $(ODBC32) ::WINDOWS/SYSTEM32/ODBC32.DLL
 	mcopy -i $(INITRD) $(PROPSYS) ::WINDOWS/SYSTEM32/PROPSYS.DLL

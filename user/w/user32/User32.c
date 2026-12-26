@@ -527,6 +527,9 @@ USER32_API DWORD GetSysColor(int index)
 }
 
 
+__declspec(dllimport) LONG RtlUnicodeToMultiByteN(char *, ULONG, ULONG *,
+                                                  const WCHAR *, ULONG);
+
 #include "User32Input.inc"
 #include "User32Message.inc"
 #include "User32Paint.inc"
@@ -569,7 +572,12 @@ USER32_API int GetWindowTextLengthW(HWND hwnd)
 }
 USER32_API HWND GetParent(HWND hwnd)
 {
-    return (HWND)(UINT_PTR)NtUserGetAncestor(hwnd, 1);
+    HWND parent = (HWND)(UINT_PTR)NtUserGetAncestor(hwnd, 1);
+    if (parent) return parent;
+    /* A top-level popup has an owner and retains screen-relative geometry. */
+    if ((GetWindowLongW(hwnd, -16 /* GWL_STYLE */) & (WS_CHILD | WS_POPUP)) == WS_POPUP)
+        return GetWindow(hwnd, 4 /* GW_OWNER */);
+    return NULL;
 }
 
 USER32_API BOOL IsChild(HWND parent, HWND child)
@@ -591,8 +599,6 @@ USER32_API HWND GetWindow(HWND hwnd,UINT command){return (HWND)(UINT_PTR)NtUserW
 
 __declspec(dllimport) LONG RtlMultiByteToUnicodeN(WCHAR *, ULONG, ULONG *,
                                                   const char *, ULONG);
-__declspec(dllimport) LONG RtlUnicodeToMultiByteN(char *, ULONG, ULONG *,
-                                                  const WCHAR *, ULONG);
 __declspec(dllimport) UINT RegisterWindowMessageW(const WCHAR *);
 
 static const WCHAR *user_widen_name(const char *name, WCHAR buffer[256])

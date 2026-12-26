@@ -190,7 +190,7 @@ typedef struct {
 } BITMAP_DIMENSIONS;
 /* Match the kernel's GDI_MAX_OBJECTS. Index by slot, but match the complete
  * handle on lookup so a recycled slot cannot return an old bitmap's bits. */
-static BITMAP_DIMENSIONS g_bitmap_dimensions[512];
+static BITMAP_DIMENSIONS g_bitmap_dimensions[4096];
 
 typedef struct { DWORD Style; POINT Width; COLORREF Color; } SV_LOGPEN;
 typedef struct { UINT Style; COLORREF Color; ULONG_PTR Hatch; } SV_LOGBRUSH;
@@ -199,7 +199,7 @@ typedef struct {
     UINT Type;
     union { SV_LOGPEN Pen; SV_LOGBRUSH Brush; LOGFONTW Font; } Value;
 } SV_GDI_OBJECT_INFO;
-static SV_GDI_OBJECT_INFO g_gdi_object_info[512];
+static SV_GDI_OBJECT_INFO g_gdi_object_info[4096];
 
 static void remember_gdi_object(HGDIOBJ handle, UINT type, const void *value,
                                 UINT size)
@@ -446,7 +446,7 @@ GDI32_API HBITMAP CreateDIBSection(HDC dc, const void *info, UINT usage,
                                     void **bits, HANDLE section, DWORD offset)
 {
     if (bits) *bits = 0;
-    if (!info || !bits || usage || section || offset) return 0;
+    if (!info || usage || section || offset) return 0;
     const SV_BITMAPINFOHEADER *header = (const SV_BITMAPINFOHEADER *)info;
     if (header->Size < sizeof(*header) || header->Width <= 0 ||
         !header->Height || header->Height == (-2147483647L - 1) ||
@@ -500,7 +500,7 @@ GDI32_API HBITMAP CreateDIBSection(HDC dc, const void *info, UINT usage,
     entry->DibImageSize = header->SizeImage ? header->SizeImage : (DWORD)dib_bytes;
     entry->DibColorsUsed = header->ClrUsed;
     entry->DibColorsImportant = header->ClrImportant;
-    *bits = memory;
+    if (bits) *bits = memory;
     return bitmap;
 }
 
@@ -713,23 +713,24 @@ GDI32_API int ExcludeClipRect(HDC dc, int left, int top, int right, int bottom)
     return (int)SvNtGdiClipRect(dc, 1, &rect);
 }
 
+GDI32_API BOOL LPtoDP(HDC dc, POINT *points, int count);
+
 GDI32_API int IntersectClipRect(HDC dc, int left, int top, int right, int bottom)
 {
-    const RECT rect = {left, top, right, bottom};
-    UINT64 result = SvNtGdiClipRect(dc, 0, &rect);
-    SV_DC_CLIP *state = sv_dc_clip(dc, TRUE);
+    POINT points[] = {{left, top}, {right, bottom}};
+    if (!LPtoDP(dc, points, 2)) return 0;
+    RECT bounds = {points[0].x, points[0].y, points[1].x, points[1].y};
+    const SV_DC_CLIP *state = sv_dc_clip(dc, FALSE);
     if (state) {
-        RECT *clip = &state->Bounds;
-        if (clip->right <= clip->left || clip->bottom <= clip->top) {
-            *clip = rect;
-        } else {
-            if (clip->left < rect.left) clip->left = rect.left;
-            if (clip->top < rect.top) clip->top = rect.top;
-            if (clip->right > rect.right) clip->right = rect.right;
-            if (clip->bottom > rect.bottom) clip->bottom = rect.bottom;
-        }
+        const RECT *clip = &state->Bounds;
+        if (bounds.left < clip->left) bounds.left = clip->left;
+        if (bounds.top < clip->top) bounds.top = clip->top;
+        if (bounds.right > clip->right) bounds.right = clip->right;
+        if (bounds.bottom > clip->bottom) bounds.bottom = clip->bottom;
     }
-    return (int)result;
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+        bounds = (RECT){0};
+    return select_clip_rect(dc, &bounds);
 }
 
 GDI32_API HRGN CreateRectRgn(int left,int top,int right,int bottom)
@@ -806,10 +807,58 @@ GDI32_API DWORD GetRegionData(HRGN region, DWORD bytes, void *data)
     memcpy(data, &result, sizeof(result));
     return required;
 }
+static int subtract_region_rect(SV_REGION *destination, RECT outer, RECT cut)
+{
+    if (cut.left < outer.left) cut.left = outer.left;
+    if (cut.top < outer.top) cut.top = outer.top;
+    if (cut.right > outer.right) cut.right = outer.right;
+    if (cut.bottom > outer.bottom) cut.bottom = outer.bottom;
+
+    RECT parts[4];
+    DWORD count = 0;
+    if (outer.left < outer.right && outer.top < outer.bottom) {
+        if (cut.left >= cut.right || cut.top >= cut.bottom) {
+            parts[count++] = outer;
+        } else {
+            if (outer.top < cut.top)
+                parts[count++] = (RECT){outer.left, outer.top, outer.right, cut.top};
+            if (outer.left < cut.left)
+                parts[count++] = (RECT){outer.left, cut.top, cut.left, cut.bottom};
+            if (cut.right < outer.right)
+                parts[count++] = (RECT){cut.right, cut.top, outer.right, cut.bottom};
+            if (cut.bottom < outer.bottom)
+                parts[count++] = (RECT){outer.left, cut.bottom, outer.right, outer.bottom};
+        }
+    }
+
+    void *spans = NULL;
+    if (count > 1) {
+        ULONGLONG bytes = count * sizeof(*parts);
+        if (NtAllocateVirtualMemory((HANDLE)(ULONG_PTR)-1, &spans, 0,
+                                    &bytes, 0x3000, 4) < 0)
+            return 0;
+        memcpy(spans, parts, count * sizeof(*parts));
+    }
+    release_region_spans(destination);
+    destination->Bounds = count ? parts[0] : (RECT){0};
+    for (DWORD i = 1; i < count; ++i) {
+        RECT *bounds = &destination->Bounds;
+        if (parts[i].left < bounds->left) bounds->left = parts[i].left;
+        if (parts[i].top < bounds->top) bounds->top = parts[i].top;
+        if (parts[i].right > bounds->right) bounds->right = parts[i].right;
+        if (parts[i].bottom > bounds->bottom) bounds->bottom = parts[i].bottom;
+    }
+    destination->Spans = spans;
+    destination->SpanCount = spans ? count : 0;
+    return region_complexity(destination);
+}
+
 GDI32_API int CombineRgn(HRGN dst,HRGN src1,HRGN src2,int mode)
 {
     SV_REGION*d=sv_region(dst),*a=sv_region(src1),*b=sv_region(src2);if(!d||!a)return 0;
     if (a->Spans || (mode != 5 && b && b->Spans)) return 0;
+    if (mode == 4 /* RGN_DIFF */)
+        return b ? subtract_region_rect(d, a->Bounds, b->Bounds) : 0;
     release_region_spans(d);
     if(mode==5||!b)d->Bounds=a->Bounds;
     else if(mode==1){RECT*r=&d->Bounds,*x=&a->Bounds,*y=&b->Bounds;
@@ -1046,8 +1095,13 @@ GDI32_API HGDIOBJ SelectObject(HDC hdc, HGDIOBJ object)
      * from the shared handle table. A stock-object handle created by this DLL
      * is a real brush/pen/font, so it takes the same path. */
     switch (object_type(object)) {
-    case SV_GDI_TYPE_BRUSH:
-        return (HGDIOBJ)(ULONG_PTR)NtGdiSelectBrush(hdc, (HBRUSH)object);
+    case SV_GDI_TYPE_BRUSH: {
+        if (!dc_attr(hdc)) return NULL;
+        /* An implicit DC brush still needs a restorable handle. Callers
+         * select it back before deleting the temporary drawing brush. */
+        HGDIOBJ previous = (HGDIOBJ)(ULONG_PTR)NtGdiSelectBrush(hdc, (HBRUSH)object);
+        return previous ? previous : GetStockObject(DC_BRUSH);
+    }
     case SV_GDI_TYPE_PEN:
         return (HGDIOBJ)(ULONG_PTR)NtGdiSelectPen(hdc, (HPEN)object);
     case SV_GDI_TYPE_FONT:

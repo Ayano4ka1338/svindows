@@ -44,7 +44,7 @@ _Static_assert(sizeof(GDICELL64) == 24, "GDICELL64 must be 24 bytes");
 #define DCATTR_CUR_Y        0x54
 #define DCATTR_SIZE        0x200
 
-#define GDI_MAX_OBJECTS 512   /* handle indices 1..511 */
+#define GDI_MAX_OBJECTS 4096  /* handle indices 1..4095 */
 #define GDI_TABLE_ENTRIES 0x10000
 
 /* ------------------------------------------------------------------ */

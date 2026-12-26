@@ -155,20 +155,39 @@ __declspec(dllexport) void OutputDebugStringW(const WCHAR *text)
     (void)text;
 }
 
-#define LOCAL_ATOM_CAPACITY 128
+#define LOCAL_ATOM_CAPACITY 512
 #define UINT32_K DWORD
 #define UINT_PTR_K unsigned long long
 static WCHAR g_atom_names[LOCAL_ATOM_CAPACITY][64];
 static WORD g_atom_count;
 
+static BOOL KiParseIntegerAtom(const WCHAR *name, WORD *atom)
+{
+    UINT_PTR_K address = (UINT_PTR_K)name;
+    if (address <= 0xffff) {
+        *atom = address < 0xc000 ? (WORD)address : 0;
+        return 1;
+    }
+
+    if (name[0] != '#' || name[1] < '0' || name[1] > '9')
+        return 0;
+    DWORD value = 0;
+    for (const WCHAR *digit = name + 1; *digit; ++digit) {
+        if (*digit < '0' || *digit > '9')
+            return 0;
+        if (value < 0xc000)
+            value = value * 10 + (*digit - '0');
+    }
+    *atom = value < 0xc000 ? (WORD)value : 0;
+    return 1;
+}
+
 /* Case-insensitive lookup in the process atom table. */
 static WORD KiFindAtomW(const WCHAR *name)
 {
-    if (!name)
-        return 0;
-    /* Integer atom: callers pass MAKEINTATOM(i) as (WCHAR *)(UINT_PTR_K)i. */
-    if ((UINT_PTR_K)name < 0xC000)
-        return (WORD)(UINT_PTR_K)name;
+    WORD atom;
+    if (KiParseIntegerAtom(name, &atom))
+        return atom;
     for (WORD i = 0; i < g_atom_count; i++) {
         unsigned j = 0;
         for (;;) {
@@ -254,16 +273,12 @@ __declspec(dllexport) const char *PathFindExtensionA(const char *path)
 
 __declspec(dllexport) WORD GlobalAddAtomW(const WCHAR *name)
 {
-    if (!name)
-        return 0;
-    for (WORD i = 0; i < g_atom_count; i++) {
-        unsigned j = 0;
-        while (g_atom_names[i][j] && name[j] &&
-               g_atom_names[i][j] == name[j])
-            j++;
-        if (!g_atom_names[i][j] && !name[j])
-            return (WORD)(0xc000 + i);
-    }
+    WORD atom;
+    if (KiParseIntegerAtom(name, &atom))
+        return atom;
+    atom = KiFindAtomW(name);
+    if (atom)
+        return atom;
     if (g_atom_count >= LOCAL_ATOM_CAPACITY)
         return 0;
     WORD slot = g_atom_count++;
@@ -277,8 +292,8 @@ __declspec(dllexport) WORD GlobalAddAtomW(const WCHAR *name)
 /* The A variants see ASCII names; widen in place before the shared lookup. */
 __declspec(dllexport) WORD GlobalAddAtomA(const char *name)
 {
-    if (!name)
-        return 0;
+    if ((UINT_PTR_K)name <= 0xffff)
+        return GlobalAddAtomW((const WCHAR *)name);
     WCHAR wide[64];
     unsigned i = 0;
     for (; name[i] && i < 63; i++)
@@ -289,10 +304,8 @@ __declspec(dllexport) WORD GlobalAddAtomA(const char *name)
 
 __declspec(dllexport) WORD GlobalFindAtomA(const char *name)
 {
-    if (!name)
-        return 0;
-    if ((UINT_PTR_K)name < 0xC000)
-        return (WORD)(UINT_PTR_K)name;
+    if ((UINT_PTR_K)name <= 0xffff)
+        return KiFindAtomW((const WCHAR *)name);
     WCHAR wide[64];
     unsigned i = 0;
     for (; name[i] && i < 63; i++)

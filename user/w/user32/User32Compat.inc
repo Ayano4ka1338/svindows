@@ -13,6 +13,7 @@ __declspec(dllimport) UINT64 NtUserSetWindowLongPtr(HWND hwnd, int index, LONG_P
 #define GWLP_USERDATA   (-21)
 #define GWLP_WNDPROC     (-4)
 #define SPI_GETWORKAREA  0x0030
+#define SPI_GETHIGHCONTRAST 0x0066
 #define CF_TEXT          1
 #define CF_UNICODETEXT   13
 __declspec(dllimport) int SvGdiDrawTextW(HDC dc, const WCHAR *text,
@@ -42,6 +43,7 @@ __declspec(dllimport) BOOL HeapFree(HANDLE heap, DWORD flags, void *ptr);
 
 static HANDLE g_sv_clipboard[32];
 static BOOL g_sv_clipboard_open;
+__declspec(dllimport) UINT64 NtUserGetAtomName(ATOM atom, WCHAR *buffer, UINT capacity);
 
 static SV_USER_WINDOW_STATE *sv_user_state(HWND hwnd)
 {
@@ -88,8 +90,17 @@ static void sv_user_record_window(HWND hwnd, const WCHAR *class_name,
     state->Scroll[0].Max = state->Scroll[1].Max = 100;
     state->Scroll[0].Enabled = state->Scroll[1].Enabled = TRUE;
     state->Used = TRUE; state->ShowCmd = (style & WS_VISIBLE) ? SW_SHOW : SW_HIDE;
-    for (UINT i = 0; !IS_INTRESOURCE(class_name) && class_name[i] && i + 1 < 96; i++)
-        state->ClassName[i] = class_name[i];
+    if (IS_INTRESOURCE(class_name)) {
+        /* Registered classes use the station atom table. Native controls
+         * often pass RegisterClassW's atom directly to CreateWindowExW. */
+        ATOM atom = (ATOM)NtUserClassLong(hwnd, -32 /* GCW_ATOM */, 0, 0);
+        if (atom)
+            NtUserGetAtomName(atom, state->ClassName,
+                              sizeof(state->ClassName) / sizeof(state->ClassName[0]));
+    } else {
+        for (UINT i = 0; class_name[i] && i + 1 < 96; ++i)
+            state->ClassName[i] = class_name[i];
+    }
     for (UINT i = 0; title && title[i] && i + 1 < 160; i++)
         state->Title[i] = title[i];
     (void)NtUserGetWindowRect(hwnd, &state->NormalRect);
@@ -156,12 +167,31 @@ USER32_API LONG_PTR SetWindowLongPtrW(HWND hwnd, int index, LONG_PTR value)
     if(s && index>=0 && index<64 && !(index&7)) {LONG_PTR old=s->ExtraLongs[index/8];s->ExtraLongs[index/8]=value;return old;}
     int slot = sv_user_long_slot(index);
     if (!s || slot < 0) return 0;
-    LONG_PTR old = (index == GWLP_WNDPROC || index == GWL_STYLE || index == GWL_EXSTYLE) ?
+    if (index == GWL_STYLE || index == GWL_EXSTYLE) {
+        /* Wine sends mutable style data before the update and the applied
+         * styles after it. Same-thread callbacks can change or destroy HWND. */
+        struct { DWORD Old, New; } style = {
+            (DWORD)GetWindowLongPtrW(hwnd, index), (DWORD)value
+        };
+        BOOL notify = NtUserQueryWindow(hwnd, 0) == GetCurrentThreadId();
+        if (notify) {
+            SendMessageW(hwnd, WM_STYLECHANGING, (WPARAM)(LONG_PTR)index, (LPARAM)&style);
+            if (NtUserQueryWindow(hwnd, 0) != GetCurrentThreadId()) return 0;
+        }
+        LONG_PTR old = (LONG_PTR)NtUserSetWindowLongPtr(hwnd, index, style.New);
+        style.Old = (DWORD)old;
+        style.New = (DWORD)GetWindowLongPtrW(hwnd, index);
+        if (index == GWL_STYLE) s->Style = style.New;
+        else s->ExStyle = style.New;
+        if (notify) {
+            SendMessageW(hwnd, WM_STYLECHANGED, (WPARAM)(LONG_PTR)index, (LPARAM)&style);
+        }
+        return old;
+    }
+    LONG_PTR old = index == GWLP_WNDPROC ?
         (LONG_PTR)NtUserSetWindowLongPtr(hwnd, index, value) :
         GetWindowLongPtrW(hwnd, index);
     switch (index) {
-    case GWL_STYLE: s->Style = (DWORD)value; break;
-    case GWL_EXSTYLE: s->ExStyle = (DWORD)value; break;
     case GWL_ID: s->Id = (DWORD)value; break;
     case GWLP_HINSTANCE: s->Instance = (HINSTANCE)value; break;
     case GWLP_HWNDPARENT: s->Parent = (HWND)value; break;
@@ -262,8 +292,13 @@ USER32_API BOOL IsDialogMessageW(HWND dialog, MSG *message)
 
 USER32_API int GetClassNameW(HWND hwnd, WCHAR *buffer, int capacity)
 {
+    if (!buffer || capacity <= 0 || !IsWindow(hwnd)) return 0;
     SV_USER_WINDOW_STATE *s=sv_user_state(hwnd);
-    if (!s || !buffer || capacity <= 0) return 0;
+    if (!s || !s->ClassName[0]) {
+        /* Creation callbacks can query the class before the HWND is recorded. */
+        ATOM atom = (ATOM)NtUserClassLong(hwnd, -32 /* GCW_ATOM */, 0, 0);
+        return atom ? (int)NtUserGetAtomName(atom, buffer, (UINT)capacity) : 0;
+    }
     int n=0; while(s->ClassName[n] && n+1<capacity){buffer[n]=s->ClassName[n];n++;}
     buffer[n]=0; return n;
 }
@@ -572,6 +607,35 @@ typedef struct {
 
 _Static_assert(sizeof(SV_NONCLIENTMETRICS_W) == 504, "NONCLIENTMETRICSW layout");
 
+typedef struct {
+    BYTE Fields[__builtin_offsetof(LOGFONTW, lfFaceName)];
+    char FaceName[32];
+} SV_METRICS_LOGFONT_A;
+
+typedef struct {
+    UINT Size;
+    int BorderWidth, ScrollWidth, ScrollHeight, CaptionWidth, CaptionHeight;
+    SV_METRICS_LOGFONT_A CaptionFont;
+    int SmallCaptionWidth, SmallCaptionHeight;
+    SV_METRICS_LOGFONT_A SmallCaptionFont;
+    int MenuWidth, MenuHeight;
+    SV_METRICS_LOGFONT_A MenuFont, StatusFont, MessageFont;
+    int PaddedBorderWidth;
+} SV_NONCLIENTMETRICS_A;
+
+_Static_assert(sizeof(SV_NONCLIENTMETRICS_A) == 344, "NONCLIENTMETRICSA layout");
+
+static void sv_metrics_font_to_ansi(SV_METRICS_LOGFONT_A *out, const LOGFONTW *font)
+{
+    for (UINT i = 0; i < sizeof(out->Fields); ++i)
+        out->Fields[i] = ((const BYTE *)font)[i];
+
+    ULONG bytes = 0;
+    RtlUnicodeToMultiByteN(out->FaceName, sizeof(out->FaceName) - 1, &bytes,
+                           font->lfFaceName, sizeof(font->lfFaceName));
+    out->FaceName[bytes] = '\0';
+}
+
 static BOOL sv_get_nonclient_metrics(SV_NONCLIENTMETRICS_W *output)
 {
     if (!output) return FALSE;
@@ -609,13 +673,52 @@ USER32_API BOOL SystemParametersInfoW(UINT action, UINT parameter,
 {
     (void)parameter;(void)update;
     if (action == 0x0029) return sv_get_nonclient_metrics(data); /* SPI_GETNONCLIENTMETRICS */
+    if (action == SPI_GETHIGHCONTRAST) {
+        /* HIGHCONTRASTA and HIGHCONTRASTW share the same ABI. Like Wine,
+         * report disabled high contrast with no scheme name. */
+        struct { UINT Size; DWORD Flags; void *DefaultScheme; } *info = data;
+        if (!info || info->Size != sizeof(*info)) return FALSE;
+        info->Flags = 0;
+        info->DefaultScheme = NULL;
+        return TRUE;
+    }
     if(action==SPI_GETWORKAREA&&data){*(RECT*)data=(RECT){0,0,1200,800};return TRUE;}
     return FALSE;
 }
 USER32_API BOOL SystemParametersInfoA(UINT action, UINT parameter,
                                       void *data, UINT update)
 {
-    return SystemParametersInfoW(action,parameter,data,update);
+    if (action != 0x0029 /* SPI_GETNONCLIENTMETRICS */)
+        return SystemParametersInfoW(action, parameter, data, update);
+
+    SV_NONCLIENTMETRICS_A *out = data;
+    if (!out || (out->Size != sizeof(*out) &&
+                 out->Size != __builtin_offsetof(SV_NONCLIENTMETRICS_A, PaddedBorderWidth)))
+        return FALSE;
+
+    /* As in Wine's USER32, obtain the Unicode metrics first and convert
+     * the five LOGFONTs to match the caller's ANSI structure layout. */
+    SV_NONCLIENTMETRICS_W wide = {.Size = sizeof(wide)};
+    if (!SystemParametersInfoW(action, sizeof(wide), &wide, update))
+        return FALSE;
+
+    out->BorderWidth = wide.BorderWidth;
+    out->ScrollWidth = wide.ScrollWidth;
+    out->ScrollHeight = wide.ScrollHeight;
+    out->CaptionWidth = wide.CaptionWidth;
+    out->CaptionHeight = wide.CaptionHeight;
+    out->SmallCaptionWidth = wide.SmallCaptionWidth;
+    out->SmallCaptionHeight = wide.SmallCaptionHeight;
+    out->MenuWidth = wide.MenuWidth;
+    out->MenuHeight = wide.MenuHeight;
+    if (out->Size == sizeof(*out))
+        out->PaddedBorderWidth = wide.PaddedBorderWidth;
+    sv_metrics_font_to_ansi(&out->CaptionFont, &wide.CaptionFont);
+    sv_metrics_font_to_ansi(&out->SmallCaptionFont, &wide.SmallCaptionFont);
+    sv_metrics_font_to_ansi(&out->MenuFont, &wide.MenuFont);
+    sv_metrics_font_to_ansi(&out->StatusFont, &wide.StatusFont);
+    sv_metrics_font_to_ansi(&out->MessageFont, &wide.MessageFont);
+    return TRUE;
 }
 USER32_API BOOL AdjustWindowRectEx(LPRECT rect,DWORD style,BOOL has_menu,DWORD ex_style)
 {

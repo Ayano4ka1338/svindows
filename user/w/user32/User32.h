@@ -205,6 +205,8 @@ __declspec(dllimport) int SvGdiDrawTextW(HDC dc, const WCHAR *text,
 #define WM_QUIT        0x0012u
 #define WM_ERASEBKGND  0x0014u
 #define WM_SHOWWINDOW  0x0018u
+#define WM_STYLECHANGING 0x007cu
+#define WM_STYLECHANGED  0x007du
 #define WM_SETCURSOR   0x0020u
 #define WM_GETMINMAXINFO 0x0024u
 #define WM_NCCREATE    0x0081u
