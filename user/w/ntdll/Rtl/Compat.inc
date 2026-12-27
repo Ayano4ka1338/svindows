@@ -543,8 +543,34 @@ LONG_PTR NtdllDefWindowProc_A(HANDLE hwnd, UINT msg,
     return NtdllDefWindowProc_W(hwnd, msg, wparam, lparam);
 }
 
+BYTE RtlGetProductInfo(ULONG major, ULONG minor, ULONG sp_major,
+                       ULONG sp_minor, ULONG *product)
+{
+    (void)minor; (void)sp_major; (void)sp_minor;
+    if (!product) return 0;
+    *product = major >= 6 ? 0x30 : 0; /* PRODUCT_PROFESSIONAL or PRODUCT_UNDEFINED */
+    return major >= 6;
+}
+
+NTSTATUS NtSetSystemInformation(ULONG information_class, void *information, ULONG size)
+{
+    (void)information_class; (void)information; (void)size;
+    return STATUS_NOT_IMPLEMENTED;
+}
+
 /* No SQM telemetry backend is installed. A zero session identifier means
  * collection did not start; setters cannot accept a nonexistent session. */
+BYTE WinSqmEventEnabled(ULONG event)
+{
+    (void)event;
+    return 0;
+}
+
+BYTE WinSqmIsOptedIn(void)
+{
+    return 0;
+}
+
 ULONG WinSqmStartSession(const void *session_guid, ULONG identifier, ULONG flags)
 {
     (void)session_guid; (void)identifier; (void)flags;

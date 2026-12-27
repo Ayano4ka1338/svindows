@@ -236,19 +236,31 @@ __declspec(dllexport) HANDLE LoadLibraryW(const WCHAR *name)
     return LoadLibraryA(ascii);
 }
 
+extern HANDLE SvNtLoadResourceImage(const char *);
+static HANDLE load_resource_file(const char *name)
+{
+    if (!name || !*name) { SetLastError(87); return 0; }
+    HANDLE image = GetModuleHandleA(name);
+    if (!image) image = SvNtLoadResourceImage(name);
+    if (!image) SetLastError(126);
+    return image;
+}
+
 __declspec(dllexport) HANDLE LoadLibraryExW(const WCHAR *name, HANDLE file,
                                              DWORD flags)
 {
     (void)file;
     if (flags & (0x00000002u /* LOAD_LIBRARY_AS_DATAFILE */ |
                  0x00000020u /* LOAD_LIBRARY_AS_IMAGE_RESOURCE */)) {
-        char ascii[96];
-        unsigned i = 0;
-        if (!name) return 0;
-        for (; name[i] && i < sizeof(ascii) - 1; ++i)
+        char ascii[260];
+        if (!name) { SetLastError(87); return 0; }
+        for (unsigned i = 0; i < sizeof(ascii); ++i) {
+            if (name[i] > 127) { SetLastError(1113); return 0; }
             ascii[i] = (char)name[i];
-        ascii[i] = 0;
-        return NtLoadLibrary(ascii); /* map resources; skip DLL_PROCESS_ATTACH */
+            if (!ascii[i]) return load_resource_file(ascii);
+        }
+        SetLastError(206);
+        return 0;
     }
     return LoadLibraryW(name);
 }
@@ -258,7 +270,7 @@ __declspec(dllexport) HANDLE LoadLibraryExA(const char *name, HANDLE file,
 {
     (void)file;
     if (flags & (0x00000002u | 0x00000020u))
-        return name ? NtLoadLibrary(name) : 0;
+        return load_resource_file(name);
     return LoadLibraryA(name);
 }
 
@@ -301,20 +313,34 @@ __declspec(dllexport) FARPROC GetProcAddress(HANDLE module, const char *name)
 
     DWORD *funcs = (DWORD *)(base + ed->AddressOfFunctions);
 
+    char ordinal[8];
     /* An "ordinal" argument has a zero high half (MAKEINTRESOURCE). */
     if (((ULONGLONG)(void *)name >> 16) == 0) {
         DWORD idx = (DWORD)(ULONGLONG)(void *)name - ed->Base;
-        if (idx >= ed->NumberOfFunctions)
-            return 0;
-        return (FARPROC)(void *)(base + funcs[idx]);
+        if (idx < ed->NumberOfFunctions && funcs[idx])
+            return (FARPROC)(void *)(base + funcs[idx]);
+        DWORD number = (WORD)(ULONGLONG)name;
+        char *digit = ordinal + sizeof(ordinal);
+        *--digit = 0;
+        do {
+            *--digit = (char)('0' + number % 10);
+            number /= 10;
+        } while (number);
+        *--digit = '#';
+        name = digit;
+        goto missing_export;
     }
 
     DWORD *names = (DWORD *)(base + ed->AddressOfNames);
     WORD  *ords  = (WORD  *)(base + ed->AddressOfNameOrdinals);
     for (DWORD i = 0; i < ed->NumberOfNames; i++) {
-        if (str_eq(base + names[i], name))
+        if (str_eq(base + names[i], name)) {
+            if (ords[i] >= ed->NumberOfFunctions || !funcs[ords[i]]) break;
             return (FARPROC)(void *)(base + funcs[ords[i]]);
+        }
     }
+missing_export:
+    ;
     extern long NtDisplayString(const char *text);
     char trace[256] = "[missing export] ";
     SIZE_T offset = 17;
@@ -325,6 +351,7 @@ __declspec(dllexport) FARPROC GetProcAddress(HANDLE module, const char *name)
     trace[offset++] = '\n';
     trace[offset] = 0;
     NtDisplayString(trace);
+    SetLastError(127);
     return 0;
 }
 

@@ -1,5 +1,20 @@
 LIBRARY SHLWAPI
 EXPORTS
+    ParseURLA @1
+    ParseURLW @2
+    SHRegGetCLSIDKeyW @344 NONAME
+    SHQueryValueExW
+    SHEnumValueW
+    SHUnregisterClassesW @239 NONAME
+    IUnknown_HasFocusIO @481 NONAME
+    SHAllocShared @7
+    SHLockShared @8
+    SHUnlockShared @9
+    SHFreeShared @10
+    SHMapHandle @11 NONAME
+    SHCreateMemStream @12
+    SHLockSharedEx @510 NONAME
+    ShlwapiExecuteCommand @571 NONAME
     SHStrDupW
     PathStripPathW @149
     ShlwapiOrdinal628 @628 NONAME
@@ -9,5 +24,138 @@ EXPORTS
     SHWindowsPolicy @618
     SHStripMneumonicW @225
     QISearch @219
+    IUnknown_Exec @164 NONAME
+    IUnknown_GetWindow @172
+    IUnknown_GetSite @256
+    IUnknown_SetSite @174
+    IUnknown_GetClassID @175 NONAME
+    IUnknown_QueryService @176
+    IUnknown_Set @199
+    GUIDFromStringW @270 NONAME
+    SHGetSignatureInfo @559 NONAME
+    SHRunIndirectRegClientCommand @467
+    SHSendMessageBroadcastW @433
+    SHWindowsPolicyGetValue @560 NONAME
+    SHStringFromGUIDW=kernel32.StringFromGUID2 @24 NONAME
+    SHAreIconsEqual=user32.SvUserIconsEqual @548 NONAME
+    SHRegGetValueFromHKCUHKLM @629 NONAME
+    SHRegGetBoolValueFromHKCUHKLM @630 NONAME
+    SHRegSetValue @631 NONAME
+    IStream_Read @184
+    IStream_Write @212
+    IStream_Reset @213
+    SHExpandEnvironmentStringsW=kernel32.ExpandEnvironmentStringsW @460 NONAME
+    SHGetMachineInfo @413 NONAME
+    IUnknown_TranslateAcceleratorIO @478 NONAME
+    SHIsChildOrSelf @204
+    SHSetWindowBits @165 NONAME
+    SHFillRectClr @197 NONAME
+    StrCmpICA @157
+    SHMessageBoxCheckExW @292 NONAME
+    IUnknown_UIActivateIO @479 NONAME
+    SHInvokeDefaultCommand @279 NONAME
+    IUnknown_QueryStatus @163 NONAME
+    ConnectToConnectionPoint @168
+    SHGetCurColorRes @193 NONAME
+    SHDefWindowProc=user32.DefWindowProcW @240 NONAME
+    SHCreateWorkerWindowW=user32.SvUserCreateWorkerWindowW @278 NONAME
+    SHGetShellKeyEx @635 NONAME
+    IUnknown_OnFocusChangeIS @509 NONAME
+    StrCmpCW @156
+    StrCmpNICW @154
+    ShlwapiWideCompare @502 NONAME
+    ShlwapiWideLength @503 NONAME
+    SHPinDllOfCLSID @236 NONAME
+    SHGetObjectCompatFlags @476 NONAME
+    SHGlobalCounterGetValue @632
+    SHGlobalCounterIncrement @633
+    SHGlobalCounterDecrement @634
+    SHLoadIndirectString @487
+    SHLoadRegUIStringW @439 NONAME
+    SHAnsiToUnicode @215
+    SHUnicodeToAnsi @217
+    SHRegisterClassW=user32.RegisterClassW @237 NONAME
+    SHLoadMenuPopup @177 NONAME
+    SHPropagateMessage @178 NONAME
+    IUnknown_QueryServiceExec @484 NONAME
+    SHRegGetValueW=advapi32.RegGetValueW
+    SHSetValueW=advapi32.RegSetKeyValueW
+    SHQueryInfoKeyW=advapi32.RegQueryInfoKeyW
     ShellMessageBoxW @388
     IsOS @437
+    SHGetAppCompatFlags @461
+    IUnknown_SetOwner @173 NONAME
+    GetMenuPosFromID
+    SHMenuIndexFromID=GetMenuPosFromID @179 NONAME
+    SHEnableMenuItem @181 NONAME
+    SHCheckMenuItem @182 NONAME
+    SHGetMenuFromID @192 NONAME
+    SHSearchMapInt @198 NONAME
+    SHSetParentHwnd @167 NONAME
+    IStream_Size @214
+    SHIsEmptyStream @166 NONAME
+    StrDupW
+    StrPBrkW
+    StrToIntExW
+    SHSimulateDrop @186 NONAME
+    SHLoadFromPropertyBag @187 NONAME
+    IUnknown_HandleIRestrict @190 NONAME
+    SHMessageBoxCheckW @191
+    MayQSForward @200 NONAME
+    MayExecForward @201 NONAME
+    IsQSForward @202 NONAME
+    SHGetValueGoodBootW @206 NONAME
+    SHWeakQueryInterface @267 NONAME
+    SHWeakReleaseInterface @268 NONAME
+    SKGetValueW @516 NONAME
+    SKSetValueW @517 NONAME
+    IntlStrEqWorkerW
+    PathBuildRootW
+    FDSA_Initialize @208 NONAME
+    FDSA_Destroy @209 NONAME
+    FDSA_InsertItem @210 NONAME
+    SHCreatePropertyBagOnMemory @477 NONAME
+    SHGetViewStatePropertyBag @515
+    SHPropertyBag_ReadStr @494 NONAME
+    SHPropertyBag_WriteStr @495 NONAME
+    SHPropertyBag_ReadLONG @496 NONAME
+    SHPropertyBag_WriteBOOL @499 NONAME
+    SHPropertyBag_ReadGUID @505 NONAME
+    SHPropertyBag_WriteGUID @506 NONAME
+    SHPropertyBag_ReadDWORD @507 NONAME
+    SHPropertyBag_WriteDWORD @508 NONAME
+    SHPropertyBag_ReadStream @531 NONAME
+    SHPropertyBag_WriteStream @532 NONAME
+    SHPropertyBag_ReadBOOL @534 NONAME
+    SHPropertyBag_Delete @535 NONAME
+    CalculateAspectRatio @581 NONAME
+    IUnknown_RemoveBackReferences @611 NONAME
+    IShellFolder_ParseDisplayName @317 NONAME
+    SHInvokeCommandOnContextMenu @540 NONAME
+    SHGetPerScreenResName @533 NONAME
+    SHPropertyBag_ReadPOINTL @521 NONAME
+    SHPropertyBag_WritePOINTL @522 NONAME
+    SHPropertyBag_ReadRECTL @523 NONAME
+    SHPropertyBag_WriteRECTL @524 NONAME
+    IUnknown_QueryServiceForWebBrowserApp @538 NONAME
+    SHPropertyBag_ReadStrAlloc @567 NONAME
+    SHClearViewStatePropertyBag @616 NONAME
+    ShlwapiWideCopy @500 NONAME
+    UrlFixupW @462
+    UrlUnescapeA
+    PathCreateFromUrlA
+    UrlApplySchemeW
+    IUnknown_ProfferService @514 NONAME
+    SHForwardContextMenuMsg @545 NONAME
+    SHPackDispParamsV @281 NONAME
+    SHPackDispParams @282 NONAME
+    IConnectionPoint_InvokeWithCancel @283 NONAME
+    IConnectionPoint_SimpleInvoke @284 NONAME
+    IUnknown_CPContainerInvokeParam @286 NONAME
+    IUnknown_CPContainerOnChanged @287 NONAME
+    IUnknown_CPContainerInvokeIndirect @288 NONAME
+    SHCreateShellPalette=gdi32.CreateHalftonePalette
+    SHQueueUserWorkItem @260 NONAME
+    ZoneConfigureW @383 NONAME
+    SHRestrictedMessageBox @384 NONAME
+    HashData

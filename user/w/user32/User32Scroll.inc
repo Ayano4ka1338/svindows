@@ -118,3 +118,48 @@ USER32_API BOOL EnableScrollBar(HWND hwnd, UINT bar, UINT arrows)
     InvalidateRect(hwnd,0,FALSE);
     return TRUE;
 }
+
+typedef struct {
+    DWORD size;
+    RECT rect;
+    int line, thumb_top, thumb_bottom, reserved;
+    DWORD state[6];
+} SV_SCROLLBAR_INFO;
+
+USER32_API BOOL GetScrollBarInfo(HWND hwnd, LONG object, SV_SCROLLBAR_INFO *out)
+{
+    if (!out || out->size != sizeof(*out) || (object && object != -5 && object != -6)) {
+        SetLastError(87);
+        return FALSE;
+    }
+    int bar = object == -5 ? 1 : object == -6 ? 0 : 2;
+    BOOL vertical = bar == 1 || (bar == 2 && (GetWindowLongW(hwnd, GWL_STYLE) & 1));
+    SV_SCROLLINFO scroll = {0};
+    scroll.Size = sizeof(scroll);
+    scroll.Mask = 7;
+    RECT rect;
+    if (!GetScrollInfo(hwnd, bar, &scroll) || !GetClientRect(hwnd, &rect)) return FALSE;
+    NtUserMapWindowPoints(hwnd, NULL, (POINT *)&rect, 2);
+    if (bar == 1) {
+        rect.left = rect.right;
+        rect.right += GetSystemMetrics(2);
+    } else if (bar == 0) {
+        rect.top = rect.bottom;
+        rect.bottom += GetSystemMetrics(3);
+    }
+    int length = vertical ? rect.bottom - rect.top : rect.right - rect.left;
+    if (length < 0) return FALSE;
+    int arrow = GetSystemMetrics(vertical ? 20 : 21);
+    if (arrow > length / 2) arrow = length / 2;
+    int track = length - arrow * 2;
+    INT64 range = (INT64)scroll.Max - scroll.Min + 1;
+    INT64 steps = range - (scroll.Page ? scroll.Page : 1);
+    int thumb = range > 0 && scroll.Page ? (int)((INT64)track * scroll.Page / range) : arrow;
+    if (thumb < 8) thumb = 8;
+    if (thumb > track || steps <= 0) thumb = track;
+    int pos = steps > 0 ? (int)(((INT64)scroll.Position - scroll.Min) * (track - thumb) / steps) : 0;
+    *out = (SV_SCROLLBAR_INFO){sizeof(*out), rect, arrow, arrow + pos, arrow + pos + thumb, 0, {0}};
+    SV_SCROLL_STATE *state = window_scroll(hwnd, bar);
+    if (steps <= 0 || (state && !state->Enabled)) out->state[1] = out->state[5] = 1;
+    return TRUE;
+}

@@ -75,6 +75,8 @@ typedef struct _W32K_WINDOW_STATE {
     UINT32  RestoreX, RestoreY, RestoreW, RestoreH;
     UINT16  Parent;
     UINT64  Owner;
+    UINT32 LayeredColorKey;
+    UINT8 LayeredAttributesSet, LayeredAlpha;
     UINT16  ZPrev, ZNext;   /* z-order list, ZNext toward the top           */
     UINT32  Style;          /* cached: the record lives in user memory      */
     UINT32  ExStyle;
@@ -85,6 +87,23 @@ typedef struct _W32K_WINDOW_STATE {
 } W32K_WINDOW_STATE;
 
 static W32K_WINDOW_STATE g_w32k[W32K_SLOTS];
+/* Without WS_CLIPSIBLINGS a child DC can draw over a sibling. Keep
+ * presentation order separate from activation and hit testing. */
+static UINT64 g_w32k_presented[W32K_SLOTS], g_w32k_paint_serial;
+typedef struct {
+    UINT32 *Pixels;
+    UINT32 Width, Height;
+} W32K_LAYER;
+
+static W32K_LAYER g_w32k_layers[W32K_SLOTS];
+
+static void W32kReleaseLayer(UINT16 slot)
+{
+    UINT32 *pixels = g_w32k_layers[slot].Pixels;
+    g_w32k_layers[slot] = (W32K_LAYER){0};
+    if (pixels) ExFreePool(pixels);
+}
+
 static UINT16 g_w32k_focus;
 static UINT16 g_w32k_top;        /* topmost window slot, 0 = none          */
 static UINT16 g_w32k_active;     /* foreground window slot, 0 = none       */
@@ -194,7 +213,34 @@ static UINT32 W32kWindowExStyle(UINT16 slot)
 
 static void W32kSetExStyle(UINT16 slot, UINT32 style)
 {
-    if (W32kWindowExists(slot)) g_w32k[slot].ExStyle = style;
+    if (!W32kWindowExists(slot)) return;
+    if (!(style & 0x80000u)) {
+        g_w32k[slot].LayeredAttributesSet = FALSE;
+        W32kReleaseLayer(slot);
+    }
+    g_w32k[slot].ExStyle = style;
+}
+
+static UINT64 SvNtUserLayeredAttributes(UINT64 *arguments)
+{
+    UINT64 window = arguments[0];
+    BOOLEAN set = arguments[1] != 0;
+    if (!KiUserWindowValid(window, set)) return 0;
+    W32K_WINDOW_STATE *state = &g_w32k[(UINT16)window];
+    if (!(state->ExStyle & 0x80000u)) return 0;
+    if (set) {
+        UINT32 flags = (UINT32)(arguments[2] >> 32) & 0xffu;
+        if (!flags || flags > 3) return 0;
+        W32kReleaseLayer((UINT16)window);
+        state->LayeredColorKey = (UINT32)arguments[2];
+        state->LayeredAttributesSet = (UINT8)flags;
+        state->LayeredAlpha = (UINT8)(arguments[2] >> 40);
+        if (state->Visible)
+            W32kComposeRect(state->X,state->Y,state->W,state->H);
+    }
+    return state->LayeredAttributesSet ?
+        ((UINT64)state->LayeredAlpha << 40) |
+        ((UINT64)state->LayeredAttributesSet << 32) | state->LayeredColorKey : 0;
 }
 
 static UINT64 SvNtUserGetWindowStyle(UINT64 *arguments)
@@ -334,6 +380,20 @@ static void W32kUnlink(UINT16 slot)
     KiIrqRestore(flags);
 }
 
+/* An owned popup belongs above its owner, including a topmost owner. */
+static UINT32 W32kStackRank(UINT16 slot)
+{
+    if (g_w32k[slot].Kind == W32K_KIND_DESKTOP) return 0;
+    for (UINT32 depth = 0; depth < W32K_SLOTS; ++depth) {
+        if (g_w32k[slot].Kind == W32K_KIND_TASKBAR || (g_w32k[slot].ExStyle & 8))
+            return 2 + depth;
+        UINT64 owner = g_w32k[slot].Owner;
+        if (!owner || !KiUserWindowValid(owner, FALSE)) break;
+        slot = (UINT16)owner;
+    }
+    return 1;
+}
+
 static void W32kRaise(UINT16 slot)
 {
     if (!W32kWindowExists(slot) || g_w32k[slot].Kind == W32K_KIND_MESSAGE)
@@ -342,13 +402,11 @@ static void W32kRaise(UINT16 slot)
     UINT64 flags = KiIrqSave();
     W32kUnlink(slot);
     /* Desktop < application windows < taskbar and shell-style popup windows. */
-    UINT8 rank = g_w32k[slot].Kind == W32K_KIND_DESKTOP ? 0 :
-                 g_w32k[slot].Kind == W32K_KIND_TASKBAR ? 2 : 1;
+    UINT32 rank = W32kStackRank(slot);
     UINT16 below = 0;
     for (UINT16 current = g_w32k_top; current;
          current = g_w32k[current].ZPrev) {
-        UINT8 current_rank = g_w32k[current].Kind == W32K_KIND_DESKTOP ? 0 :
-                             g_w32k[current].Kind == W32K_KIND_TASKBAR ? 2 : 1;
+        UINT32 current_rank = W32kStackRank(current);
         if (current_rank <= rank) { below = current; break; }
     }
     if (below) {
@@ -412,6 +470,7 @@ static UINT16 W32kWindowAt(INT32 x, INT32 y)
         if (!window->Kind || !window->Visible || window->Minimized || window->Parent ||
             window->Kind == W32K_KIND_CHILD || (window->Style & 0x08000000u))
             continue;
+        if ((window->LayeredAttributesSet & 2) && !window->LayeredAlpha) continue;
         if (x >= window->X && y >= window->Y &&
             x < window->X + (INT32)window->W &&
             y < window->Y + (INT32)window->H)
@@ -455,6 +514,7 @@ static void W32kSetActive(UINT16 slot)
                         (INT32)g_w32k[slot].W+2*W32K_SHADOW_MARGIN,
                         (INT32)g_w32k[slot].H+2*W32K_SHADOW_MARGIN);
     }
+    if (slot && g_window_shell_visible[slot]) KiUserNotifyShell(slot, 4); /* HSHELL_WINDOWACTIVATED */
     UINT64 next_hwnd = slot ? KiUserWindowHandle(slot) : 0;
     UINT64 previous_hwnd = previous ? KiUserWindowHandle(previous) : 0;
     BOOLEAN app_changed = g_window_process[previous] != g_window_process[slot];
@@ -701,8 +761,112 @@ BOOLEAN W32kScreenRectUnobscured(UINT64 hwnd, INT32 x, INT32 y,
     return TRUE;
 }
 
+static UINT64 SvNtUserUpdateLayeredWindow(UINT64 *a)
+{
+    if (!KiUserWindowValid(a[0], TRUE)) return 0;
+    UINT16 slot = (UINT16)a[0];
+    W32K_WINDOW_STATE *w = &g_w32k[slot];
+    UINT32 width = w->W, height = w->H;
+    if (!(w->ExStyle & 0x80000u) || w->LayeredAttributesSet || w->Parent ||
+        !width || !height || width > 4096 || height > 2160) return 0;
+    UINT32 *pixels = ExAllocatePoolWithTag(NonPagedPool, (SIZE_T)width*height*4, 'ryaL');
+    if (!pixels) return 0;
+    UINT64 irq = KiIrqSave();
+    if (!KiUserWindowValid(a[0],TRUE) || width != w->W || height != w->H ||
+        !W32kReadLayer(a[1],(INT32)a[2],(INT32)a[3],width,height,pixels,
+                       (UINT32)a[4],a[5] != 0,(UINT32)a[6])) {
+        KiIrqRestore(irq);
+        ExFreePool(pixels);
+        return 0;
+    }
+    W32kReleaseLayer(slot);
+    g_w32k_layers[slot] = (W32K_LAYER){pixels,width,height};
+    W32kComposeRect(w->X,w->Y,width,height);
+    KiIrqRestore(irq);
+    return 1;
+}
+
+static void W32kPaintLayer(UINT16 slot, INT32 x, INT32 y, INT32 width, INT32 height)
+{
+    const W32K_LAYER *layer = &g_w32k_layers[slot];
+    INT32 left = g_w32k[slot].X, top = g_w32k[slot].Y;
+    UINT32 mask = ~GfxColor(255,255,255);
+    if (!mask) return;
+    UINT32 shift = __builtin_ctz(mask);
+    for (INT32 row = y > top ? y : top; row < y+height && (UINT32)(row-top) < layer->Height; ++row) {
+        UINT32 *out = g_w32k_composite + (UINT64)row*g_w32k_composite_w;
+        const UINT32 *src = layer->Pixels + (UINT64)(row-top)*layer->Width;
+        for (INT32 col = x > left ? x : left; col < x+width && (UINT32)(col-left) < layer->Width; ++col) {
+            UINT32 pixel = src[col-left], inverse = (pixel & mask) >> shift;
+            if (inverse == 255) continue;
+            UINT32 result = 0;
+            for (UINT32 bit = 0; bit < 32; bit += 8) {
+                if (bit == shift) continue;
+                UINT32 a = (pixel >> bit) & 255, b = (out[col] >> bit) & 255;
+                result |= ((a*(255-inverse) + b*inverse + 127)/255) << bit;
+            }
+            out[col] = result;
+        }
+    }
+}
+
 /* Assemble one complete damage rectangle from retained layers. No WM_PAINT
  * is generated here: visibility changes do not modify application content. */
+/* Constant alpha applies to the complete window, including child controls.
+ * Save the damaged background once, then composite the finished subtree. */
+static void W32kPaintWindowTree(UINT16 slot, INT32 x, INT32 y, INT32 width, INT32 height)
+{
+    W32K_WINDOW_STATE *w = &g_w32k[slot];
+    if (g_w32k_layers[slot].Pixels) {
+        W32kPaintLayer(slot,x,y,width,height);
+        return;
+    }
+    UINT32 alpha = (w->LayeredAttributesSet & 2) ? w->LayeredAlpha : 255;
+    if (!alpha) return;
+    BOOLEAN keyed = (w->LayeredAttributesSet & 1) != 0;
+    UINT32 *behind = NULL;
+    if (keyed || alpha < 255) {
+        INT32 margin = w->Kind == W32K_KIND_TOPLEVEL ? W32K_SHADOW_MARGIN : 0;
+        INT32 right = w->X + (INT32)w->W + margin, bottom = w->Y + (INT32)w->H + margin;
+        if (right > x+width) right=x+width;
+        if (bottom > y+height) bottom=y+height;
+        if (x < w->X-margin) x=w->X-margin;
+        if (y < w->Y-margin) y=w->Y-margin;
+        width=right-x;
+        height=bottom-y;
+        if (width<=0 || height<=0) return;
+        behind=ExAllocatePoolWithTag(NonPagedPool,(SIZE_T)width*height*4,'dneB');
+        if (!behind) return;
+        for (INT32 row=0; row<height; ++row)
+            for (INT32 col=0; col<width; ++col)
+                behind[row*width+col]=g_w32k_composite[(y+row)*g_w32k_composite_w+x+col];
+    }
+    if (w->Kind == W32K_KIND_TOPLEVEL)
+        W32kPaintFrame(slot,x,y,width,height);
+    else if (w->Kind != W32K_KIND_DESKTOP)
+        W32kFillRectClipped(w->X,w->Y,w->W,w->H,0x1F1F1F,x,y,width,height);
+    W32kCopyWindowClient(slot,g_w32k_composite,g_w32k_composite_w,x,y,width,height);
+    W32kPaintChildren(slot,x,y,width,height,0);
+    if (!behind) return;
+    UINT32 key=GfxColor((UINT8)w->LayeredColorKey,(UINT8)(w->LayeredColorKey>>8),
+                        (UINT8)(w->LayeredColorKey>>16));
+    UINT32 mask=GfxColor(255,255,255);
+    for (INT32 row=0; row<height; ++row) {
+        UINT32 *out=g_w32k_composite+(y+row)*g_w32k_composite_w+x;
+        for (INT32 col=0; col<width; ++col) {
+            UINT32 fg=out[col], bg=behind[row*width+col];
+            if (keyed && !((fg^key)&mask)) out[col]=bg;
+            else if (alpha<255) {
+                UINT32 color=0;
+                for (UINT32 bit=0;bit<32;bit+=8)
+                    color |= ((((fg>>bit)&255)*alpha+((bg>>bit)&255)*(255-alpha)+127)/255)<<bit;
+                out[col]=color;
+            }
+        }
+    }
+    ExFreePool(behind);
+}
+
 static void W32kComposeRect(INT32 x, INT32 y, INT32 width, INT32 height)
 {
     if (!GfxAvailable() || width <= 0 || height <= 0)
@@ -736,22 +900,12 @@ static void W32kComposeRect(INT32 x, INT32 y, INT32 width, INT32 height)
         if (!window->Kind || !window->Visible || window->Minimized ||
             window->Kind == W32K_KIND_CHILD || !window->W || !window->H)
             continue;
-        if (window->Kind == W32K_KIND_DESKTOP)
-            continue; /* the backdrop layer already covers the screen */
         INT32 margin = window->Kind == W32K_KIND_TOPLEVEL ? W32K_SHADOW_MARGIN : 0;
         if (window->X - margin >= x + width || window->Y - margin >= y + height ||
             window->X + (INT32)window->W + margin <= x ||
             window->Y + (INT32)window->H + margin <= y)
             continue;
-        if (window->Kind == W32K_KIND_TOPLEVEL)
-            W32kPaintFrame(slot, x, y, width, height);
-        else
-            W32kFillRectClipped(window->X, window->Y, (INT32)window->W,
-                                (INT32)window->H, 0x1F1F1F, x, y, width,
-                                height);
-        W32kCopyWindowClient(slot, g_w32k_composite, g_w32k_composite_w,
-                             x, y, width, height);
-        W32kPaintChildren(slot, x, y, width, height, 0);
+        W32kPaintWindowTree(slot,x,y,width,height);
     }
 
     W32kPresentDamage(x, y, width, height);
@@ -774,12 +928,8 @@ static BOOLEAN W32kComposeWindow(UINT16 slot, UINT32 *pixels, UINT32 stride)
     g_w32k_composite = pixels; g_w32k_composite_w = stride;
     g_w32k_clip_x=0; g_w32k_clip_y=0;
     g_w32k_clip_w=GfxFramebuffer.Width; g_w32k_clip_h=GfxFramebuffer.Height;
-    W32K_WINDOW_STATE *window = &g_w32k[slot];
     W32kRasterFill(0,0,g_w32k_clip_w,g_w32k_clip_h,GfxColor(255,255,255));
-    if (window->Kind == W32K_KIND_TOPLEVEL)
-        W32kPaintFrame(slot,0,0,g_w32k_clip_w,g_w32k_clip_h);
-    W32kCopyWindowClient(slot,pixels,stride,0,0,g_w32k_clip_w,g_w32k_clip_h);
-    W32kPaintChildren(slot,0,0,g_w32k_clip_w,g_w32k_clip_h,0);
+    W32kPaintWindowTree(slot,0,0,g_w32k_clip_w,g_w32k_clip_h);
     g_w32k_composite=saved; g_w32k_composite_w=saved_w;
     g_w32k_clip_x=old_x; g_w32k_clip_y=old_y;
     g_w32k_clip_w=old_w; g_w32k_clip_h=old_h;
@@ -789,6 +939,16 @@ static BOOLEAN W32kComposeWindow(UINT16 slot, UINT32 *pixels, UINT32 stride)
 
 void W32kScreenDamage(INT32 x, INT32 y, INT32 width, INT32 height)
 {
+    W32kComposeRect(x, y, width, height);
+}
+
+void W32kPresentWindowDamage(UINT16 slot, INT32 x, INT32 y, INT32 width, INT32 height)
+{
+    UINT64 serial = ++g_w32k_paint_serial;
+    for (UINT32 depth = 0; slot && slot < W32K_SLOTS && depth < W32K_SLOTS; ++depth) {
+        g_w32k_presented[slot] = serial;
+        slot = g_w32k[slot].Parent;
+    }
     W32kComposeRect(x, y, width, height);
 }
 
@@ -854,6 +1014,7 @@ void W32kScreenWindowCreated(UINT16 slot, const WCHAR *title, UINT32 style,
     UINT64 flags = KiIrqSave();
     W32K_WINDOW_STATE *window = &g_w32k[slot];
     memset(window, 0, sizeof(*window));
+    g_w32k_presented[slot] = 0;
     window->Kind = kind;
     window->Visible = !!(style & 0x10000000u);
     /* The style decides which parts of the frame exist, so it is cached here:
@@ -889,6 +1050,8 @@ void W32kScreenWindowCreated(UINT16 slot, const WCHAR *title, UINT32 style,
     KiIrqRestore(flags);
 }
 
+#include "UserAppBars.inc"
+
 void W32kScreenWindowDestroyed(UINT16 slot)
 {
     if (!W32kWindowExists(slot))
@@ -896,6 +1059,8 @@ void W32kScreenWindowDestroyed(UINT16 slot)
     UINT64 flags = KiIrqSave();
     INT32 x, y; W32kScreenPosition(slot, &x, &y);
     INT32 w = (INT32)g_w32k[slot].W, h = (INT32)g_w32k[slot].H;
+    W32kReleaseLayer(slot);
+    remove_desktop_bar(KiUserWindowHandle(slot));
     W32kUnlink(slot);
     if (g_w32k_active == slot)
         g_w32k_active = 0;
@@ -1052,10 +1217,33 @@ static void W32kShowWindowLocked(UINT64 hwnd, UINT32 command)
     }
 }
 
+static void KiUserUpdateShellWindow(UINT16 slot)
+{
+    /* Notify taskbars about visible top-level application windows. */
+    BOOLEAN visible = g_window_shell_ready[slot] && W32kWindowExists(slot) &&
+        g_w32k[slot].Kind == W32K_KIND_TOPLEVEL && g_w32k[slot].Visible &&
+        !(g_w32k[slot].ExStyle & 0x80u); /* WS_EX_TOOLWINDOW */
+    if (visible == g_window_shell_visible[slot]) return;
+    g_window_shell_visible[slot] = visible;
+    KiUserNotifyShell(slot, visible ? 1 : 2); /* HSHELL_WINDOWCREATED/DESTROYED */
+}
+
+static UINT64 SvNtUserFlashTaskbar(UINT64 *arguments)
+{
+    UINT64 window = arguments[0];
+    if (!KiUserWindowValid(window, FALSE)) return 0;
+    UINT16 slot = (UINT16)window;
+    if (g_window_shell_visible[slot] && W32kActiveSlot() != slot)
+        KiUserNotifyShell(slot, 0x8006); /* HSHELL_FLASH */
+    return 1;
+}
+
 void W32kShowWindow(UINT64 hwnd, UINT32 command)
 {
     UINT64 flags = KiIrqSave();
     W32kShowWindowLocked(hwnd, command);
+    UINT16 slot = (UINT16)hwnd;
+    if (slot < 128) KiUserUpdateShellWindow(slot);
     KiIrqRestore(flags);
 }
 
@@ -1405,9 +1593,19 @@ static void W32kInputMouseLocked(INT32 x, INT32 y, UINT8 buttons)
     }
 }
 
+static UINT32 g_w32k_last_input_time;
+
+static UINT64 SvNtUserLastInputTime(UINT64 *arguments)
+{
+    (void)arguments;
+    return __atomic_load_n(&g_w32k_last_input_time, __ATOMIC_RELAXED);
+}
+
 void W32kInputMouse(INT32 x, INT32 y, UINT8 buttons)
 {
     UINT64 flags = KiIrqSave();
+    __atomic_store_n(&g_w32k_last_input_time, (UINT32)(KeGetTickCount() * 10),
+                     __ATOMIC_RELAXED);
     W32kInputMouseLocked(x, y, buttons);
     KiIrqRestore(flags);
 }
@@ -1488,6 +1686,8 @@ void W32kInputKey(UINT16 event, UINT16 character)
     else if (vk == 0x12) g_w32k_alt = !release;
     if (!vk)
         return;
+    __atomic_store_n(&g_w32k_last_input_time, (UINT32)(KeGetTickCount() * 10),
+                     __ATOMIC_RELAXED);
     W32kUpdateAsyncKey(vk, !release);
     UINT16 target = W32kFocusWindow();
     if (!target)
@@ -1657,6 +1857,29 @@ static UINT64 SvNtUserSetParent(UINT64 *a)
     return 0;
 }
 
+/* Keep the generation in the registered HWND. Window teardown withdraws
+ * the registration even on process exit without WM_DESTROY. */
+static UINT64 SvNtUserGetShellWindow(UINT64 *a)
+{
+    (void)a;
+    UINT64 hwnd = __atomic_load_n(&g_user_shell_hwnd, __ATOMIC_ACQUIRE);
+    return KiUserWindowValid(hwnd, FALSE) ? hwnd : 0;
+}
+
+static UINT64 SvNtUserSetShellWindow(UINT64 *a)
+{
+    UINT64 hwnd = a[0], empty = 0;
+    UINT16 slot = (UINT16)hwnd;
+    PKTHREAD caller = KeGetCurrentThread();
+    if (!caller || !KiUserWindowValid(hwnd, TRUE) ||
+        g_window_owner[slot] != caller->ThreadId || g_window_destroying[slot] ||
+        !W32kWindowExists(slot) || g_w32k[slot].Parent ||
+        g_w32k[slot].Kind == W32K_KIND_MESSAGE ||
+        (g_w32k[slot].ExStyle & 8 /* WS_EX_TOPMOST */)) return FALSE;
+    return __atomic_compare_exchange_n(&g_user_shell_hwnd, &empty, hwnd, FALSE,
+                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 static UINT64 SvNtUserGetDesktopWindow(UINT64 *a)
 {
     (void)a;
@@ -1677,7 +1900,7 @@ static UINT64 desktop_rect(UINT64 address)
 static UINT64 NtUserGetWindowRect(UINT64 *a)
 {
     if (a[0] == SV_DESKTOP_HWND) return desktop_rect(a[1]);
-    if (!KiUserWindowValid(a[0], TRUE))
+    if (!KiUserWindowValid(a[0], FALSE))
         return 0;
     return W32kGetRect(a[0], (INT32 *)a[1], FALSE) ? 1 : 0;
 }
@@ -1936,3 +2159,13 @@ static UINT64 NtUserWindowRelation(UINT64 *a)
 }
 
 void W32kScreenSetStatic(UINT16 slot,BOOLEAN is_static){if(W32kWindowExists(slot))g_w32k[slot].IsStatic=is_static;}
+
+static UINT64 SvNtUserSetForegroundWindow(UINT64 *a)
+{
+    if (!KiUserWindowValid(a[0], FALSE)) return 0;
+    UINT16 root = W32kRootSlot((UINT16)a[0]);
+    if (!root || !g_w32k[root].Visible || (g_w32k[root].ExStyle & 0x08000000u)) return 0;
+    W32kRaise(root);
+    W32kSetFocus(KiUserWindowHandle(root));
+    return W32kActiveSlot() == root;
+}

@@ -100,3 +100,4 @@ __declspec(dllexport) RPC_STATUS NdrDllRegisterProxy(void *module,
 __declspec(dllexport) RPC_STATUS NdrDllUnregisterProxy(void *module,
     const void *file_info, const UUID *proxy_clsid)
 { (void)module; (void)file_info; (void)proxy_clsid; return 0x80004001u; }
+#include "Binding.inc"

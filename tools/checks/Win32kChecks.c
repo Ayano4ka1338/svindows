@@ -482,6 +482,64 @@ static UINT64 create_fixture_window(UINT64 *args)
     return NtUserCreateWindowEx(args);
 }
 
+static void check_shell_window_hooks(void)
+{
+    UINT64 create[16] = {0};
+    current = &thread_a;
+    UINT64 listener = create_fixture_window(create);
+    UINT64 hook[] = {listener, TRUE};
+    assert(listener && SvNtUserSetShellHookWindow(hook));
+
+    current = &thread_b;
+    assert(!SvNtUserSetShellHookWindow(hook));
+    create[1] = 0;
+    create[4] = WS_VISIBLE_;
+    UINT64 window = create_fixture_window(create);
+    assert(window);
+
+    current = &thread_a;
+    USER_MSG_LOCAL message;
+    assert(KiUserTakeMessage(&message, TRUE, listener,
+                             g_shell_hook_message, g_shell_hook_message));
+    assert(message.WParam == 1 && (UINT64)message.LParam == window);
+
+    INT32 foreign_rect[4];
+    assert(NtUserGetWindowRect((UINT64[]){window,(UINT64)foreign_rect}));
+    assert(!NtUserGetWindowLong((UINT64[]){window,(UINT64)-4}));
+    puts("PASS foreign window geometry without exposing its window procedure");
+
+    assert(SvNtUserFlashTaskbar((UINT64[]){window}));
+    assert(KiUserTakeMessage(&message, TRUE, listener,
+                             g_shell_hook_message, g_shell_hook_message));
+    assert(message.WParam == 0x8006 && (UINT64)message.LParam == window);
+    assert(!SvNtUserLayeredAttributes((UINT64[]){window, TRUE, 0}));
+
+    current = &thread_b;
+    W32kSetExStyle((UINT16)window, 0x80000);
+    assert(SvNtUserLayeredAttributes((UINT64[]){window, TRUE, 2ULL<<32}) == (2ULL<<32));
+    assert(W32kWindowAt(foreign_rect[0]+1,foreign_rect[1]+1)!=(UINT16)window);
+    assert(SvNtUserLayeredAttributes((UINT64[]){window, TRUE, 0x800300123456ULL}) ==
+           0x800300123456ULL);
+    puts("PASS layered window zero alpha and combined alpha/color key");
+    assert(SvNtUserLayeredAttributes((UINT64[]){window, TRUE, 0x100123456ULL}) ==
+           0x100123456ULL);
+    assert(SvNtUserLayeredAttributes((UINT64[]){window, FALSE, 0}) ==
+           0x100123456ULL);
+    W32kSetExStyle((UINT16)window, 0);
+    W32kSetExStyle((UINT16)window, 0x80000);
+    assert(!SvNtUserLayeredAttributes((UINT64[]){window, FALSE, 0}));
+    assert(NtUserDestroyWindow((UINT64[]){window}));
+    current = &thread_a;
+    assert(KiUserTakeMessage(&message, TRUE, listener,
+                             g_shell_hook_message, g_shell_hook_message));
+    assert(message.WParam == 2 && (UINT64)message.LParam == window);
+    hook[1] = FALSE;
+    assert(SvNtUserSetShellHookWindow(hook));
+    assert(!SvNtUserSetShellHookWindow(hook));
+    assert(NtUserDestroyWindow((UINT64[]){listener}));
+    puts("PASS shell hook registration and cross-process window notifications");
+}
+
 static void check_retained_window_painting(void)
 {
     enum { WIDTH = 240, HEIGHT = 180, STRIDE = WIDTH + 3 };
@@ -673,6 +731,20 @@ static void check_retained_window_painting(void)
     g_w32k[(UINT16)sibling].Visible=TRUE;g_w32k[(UINT16)sibling].X=-8;g_w32k[(UINT16)sibling].Y=3;
     g_w32k[(UINT16)sibling].W=30;g_w32k[(UINT16)sibling].H=24;g_w32k[(UINT16)sibling].IsStatic=TRUE;
     W32kRaise((UINT16)sibling);INT32 hit_x,hit_y,hit_w,hit_h;W32kClientOrigin(slot,&hit_x,&hit_y,&hit_w,&hit_h);
+    UINT8 pending[USER_PAINT_SLOTS];
+    memcpy(pending,g_window_update,sizeof(pending));
+    memset(g_window_update,0,sizeof(pending));
+    UINT32 tid = g_window_owner[slot];
+    g_window_update[(UINT16)child] = g_window_update[(UINT16)sibling] = 1;
+    g_window_update[slot] = 1;
+    assert(KiUserNextUpdateWindow(tid) == slot);
+    g_window_update[slot] = 0;
+    assert(KiUserNextUpdateWindow(tid) == (UINT16)sibling);
+    g_w32k[(UINT16)sibling].ExStyle |= 0x20;
+    assert(KiUserNextUpdateWindow(tid) == (UINT16)child);
+    g_w32k[(UINT16)sibling].ExStyle &= ~0x20u;
+    memcpy(g_window_update,pending,sizeof(pending));
+    puts("PASS WM_PAINT parent, z-order and transparent sibling priority");
     assert(W32kChildAt(slot,hit_x+1,hit_y+4,0)==(UINT16)child);
     g_w32k[(UINT16)sibling].Style|=0x100;assert(W32kChildAt(slot,hit_x+1,hit_y+4,0)==(UINT16)sibling);
     UINT64 hit_args[] = {hwnd, 1, 4, 0};
@@ -834,6 +906,7 @@ int main(void)
     process_b.HandleTable = ObCreateHandleTable();
     current = &thread_a;
     W32kInitializeGdi();
+    check_shell_window_hooks();
     UINT64 args[16] = {0x123456};
     UINT64 brush_a = NtGdiCreateSolidBrush(args);
     assert(brush_a && gdi_object(brush_a, GDI_TYPE_BRUSH));
@@ -882,6 +955,14 @@ int main(void)
     assert(NtGdiSetPixel((UINT64[]){source_dc, 0, 0, key}) == key);
     assert(NtGdiSetPixel((UINT64[]){source_dc, 1, 0, ink}) == ink);
     assert(NtGdiSetPixel((UINT64[]){dc, 0, 0, background}) == background);
+    UINT32 layer[2];
+    assert(W32kReadLayer(source_dc,0,0,2,1,layer,0x00ff0000,TRUE,key));
+    assert((layer[0] & gdi_inverse_alpha_mask()) == gdi_inverse_alpha_mask());
+    assert(layer[1] == gdi_pixel(ink));
+    assert(!W32kReadLayer(source_dc,1,0,2,1,layer,0x00ff0000,FALSE,0));
+    assert(W32kReadLayer(source_dc,0,0,2,1,layer,0x01800000,FALSE,0));
+    assert((layer[1] & gdi_inverse_alpha_mask()) == gdi_inverse_alpha_mask());
+    puts("PASS layered window color key, source bounds and per-pixel alpha");
     UINT64 transparent[] = {dc, 0, 0, 2, 2, source_dc, 0, 0, 2, 1, key};
     assert(SvNtGdiTransparentBlt(transparent));
     assert(SvNtGdiGetPixel((UINT64[]){dc, 0, 0}) == background);

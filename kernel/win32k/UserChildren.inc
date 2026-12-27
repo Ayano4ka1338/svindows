@@ -92,11 +92,22 @@ static void W32kPaintChildren(UINT16 parent, INT32 x, INT32 y, INT32 w, INT32 h,
         INT32 x, y, w, h;
     } frames[W32K_SLOTS];
     unsigned depth = 0;
-    UINT16 bottom = g_w32k_top;
-    while (bottom && g_w32k[bottom].ZPrev) bottom = g_w32k[bottom].ZPrev;
-    /* Composite retained surfaces back to front so the topmost sibling
-     * matches W32kChildAt. WS_CLIPSIBLINGS affects DC clipping only. */
-    frames[0] = (struct FRAME){parent, bottom, x, y, w, h};
+    /* Build per-parent paint lists, from the top of the z-order down.
+     * A clipped child must stay behind all higher siblings. Unclipped
+     * draws can cover earlier pixels, including those of a sibling subtree. */
+    UINT16 first[W32K_SLOTS] = {0}, next[W32K_SLOTS];
+    for (UINT16 child = g_w32k_top; child; child = g_w32k[child].ZPrev) {
+        const W32K_WINDOW_STATE *w = &g_w32k[child];
+        if (!w->Parent || !w->Visible || w->Minimized) continue;
+        UINT16 *link = &first[w->Parent];
+        if (!(w->Style & 0x04000000u /* WS_CLIPSIBLINGS */)) {
+            while (*link && g_w32k_presented[*link] < g_w32k_presented[child])
+                link = &next[*link];
+        }
+        next[child] = *link;
+        *link = child;
+    }
+    frames[0] = (struct FRAME){parent, first[parent], x, y, w, h};
     for (;;) {
         struct FRAME *f = &frames[depth];
         INT32 cx, cy, cw, ch;
@@ -107,17 +118,53 @@ static void W32kPaintChildren(UINT16 parent, INT32 x, INT32 y, INT32 w, INT32 h,
         if (f->y < cy) f->y = cy;
         f->w = right - f->x; f->h = below - f->y;
         UINT16 child = f->next;
-        while (child && (g_w32k[child].Parent != f->parent ||
-               !g_w32k[child].Visible || g_w32k[child].Minimized))
-            child = g_w32k[child].ZNext;
         if (!child || f->w <= 0 || f->h <= 0 || depth + 1 >= W32K_SLOTS) {
             if (!depth) return;
             --depth; continue;
         }
-        f->next = g_w32k[child].ZNext;
+        f->next = next[child];
         W32kCopyWindowClient(child, g_w32k_composite, g_w32k_composite_w,
                              f->x, f->y, f->w, f->h);
-        frames[depth+1] = (struct FRAME){child, bottom, f->x, f->y, f->w, f->h};
+        frames[depth+1] = (struct FRAME){child, first[child], f->x, f->y, f->w, f->h};
         ++depth;
     }
+}
+
+/* WM_PAINT is synthesized in window-tree order, not handle allocation
+ * order. Visit the parent first, then its children from top to bottom.
+ * Transparent siblings wait for opaque siblings on the same thread. */
+static UINT16 KiUserNextUpdateWindow(UINT32 tid)
+{
+    if (!tid) return 0;
+    UINT16 pending = 0;
+    for (UINT16 i = 1; i < USER_PAINT_SLOTS; ++i) {
+        if (g_window_update[i] && g_window_owner[i] == tid) { pending = i; break; }
+    }
+    if (!pending) return 0;
+
+    UINT16 first[W32K_SLOTS] = {0}, next[W32K_SLOTS], tail[W32K_SLOTS] = {0};
+    for (UINT16 w = g_w32k_top; w; w = g_w32k[w].ZPrev) {
+        UINT16 parent = g_w32k[w].Parent;
+        if (tail[parent]) next[tail[parent]] = w;
+        else first[parent] = w;
+        tail[parent] = w;
+        next[w] = 0;
+    }
+    for (UINT16 w = first[0]; w;) {
+        if (g_window_owner[w] == tid && g_window_update[w]) {
+            if (g_w32k[w].ExStyle & 0x20u) {
+                for (UINT16 s = next[w]; s; s = next[s])
+                    if (g_window_owner[s] == tid && g_window_update[s] &&
+                        !(g_w32k[s].ExStyle & 0x20u)) return s;
+            }
+            return w;
+        }
+        if (first[w]) w = first[w];
+        else {
+            while (w && !next[w]) w = g_w32k[w].Parent;
+            if (w) w = next[w];
+        }
+    }
+    /* A window can be invalidated before it is linked into the tree. */
+    return pending;
 }

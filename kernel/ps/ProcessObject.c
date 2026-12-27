@@ -749,7 +749,7 @@ UINT64 NtDuplicateObject(UINT64 *a)
     ULONG options = (ULONG)a[6];
     if (!MmProbeForWrite((UINT64)output, sizeof(*output)))
         return (UINT64)STATUS_ACCESS_VIOLATION;
-    if (a[5] || (options & ~3u))
+    if ((ULONG)a[5] || (options & ~3u))
         return (UINT64)STATUS_NOT_SUPPORTED;
     PKPROCESS source, target;
     POBJECT source_ref, target_ref;

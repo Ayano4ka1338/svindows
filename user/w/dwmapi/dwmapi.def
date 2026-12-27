@@ -1,0 +1,18 @@
+LIBRARY DWMAPI
+EXPORTS
+    DwmDefWindowProc
+    DwmEnableBlurBehindWindow
+    DwmExtendFrameIntoClientArea
+    DwmGetColorizationColor
+    DwmGetWindowAttribute
+    DwmIsCompositionEnabled
+    DwmQueryThumbnailSourceSize
+    DwmRegisterThumbnail
+    DwmSetWindowAttribute
+    DwmUnregisterThumbnail
+    DwmUpdateThumbnailProperties
+    DwmpStartOrStopFlip3D @105 NONAME
+    DwmpActivateLivePreview @113 NONAME
+    DwmpQueryThumbnailType @114 NONAME
+    DwmpRegisterThumbnail @124 NONAME
+    DwmpGetColorizationParameters @127 NONAME

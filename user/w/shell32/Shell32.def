@@ -18,3 +18,105 @@ EXPORTS
     SHCreateShellItem @154
     SHParseDisplayName @246
     ILFree @155
+    ILGetSize @152
+    ILClone @18
+    ILIsParent @23
+    ILCreateFromPathW @190
+    SHCloneSpecialIDList @89
+    OpenRegStream=shlwapi.SHOpenRegStream2W @85
+    SHSetInstanceExplorer @176
+    SHLogILFromFSIL @95 NONAME
+    SHILCreateFromPath @28
+    ShellComparePathW @850 NONAME
+    SHLimitInputEdit @747
+    SHGetImageList @727
+    SHCoCreateInstance @102
+    DAD_DragEnterEx2 @22
+    DAD_DragMove @134
+    SHCreateFilter @818 NONAME
+    SHCreateConditionFactory @849 NONAME
+    SHCreateLeafConditionEx @814 NONAME
+    RunInstallUninstallStubs @885 NONAME
+    SHCreateDesktop @200
+    SHDesktopMessageLoop @201
+    SHCreateSessionKey @723 NONAME
+    IsUserAnAdmin @680
+    SHGetSetSettings @68
+    ILFindLastID @16
+    ILRemoveLastID @17
+    ILCloneFirst @19
+    ILIsEqual @21
+    ILCombine @25
+    SetExplorerServerMode @899 NONAME
+    ShellDDEInit @188 NONAME
+    FileIconInit @660 NONAME
+    GetSqmableFileName @892 NONAME
+    ClearDestinationsForAllApps @896 NONAME
+    RegisterShellHook @181 NONAME
+    DriveType @64
+    SHDoDragDrop @88
+    DAD_DragLeave @132
+    DAD_ShowDragImage @137
+    Shell_MergeMenus @67
+    SHChangeNotifyRegister @2
+    SHChangeNotifyDeregister @4
+    SHChangeNotification_Lock @644
+    SHChangeNotification_Unlock @645
+    SHSimpleIDListFromPath @162
+    CheckWinIniForAssocs @711 NONAME
+    SHInitRestricted @244 NONAME
+    CheckDiskSpace @733 NONAME
+    CheckStagingArea @753 NONAME
+    SHRegisterDarwinLink @731 NONAME
+    ExitWindowsDialog @60 NONAME
+    LogoffWindowsDialog @54 NONAME
+    SHCreateStdEnumFmtEtc @74
+    DisconnectWindowsDialog @254 NONAME
+    SHFindComputer @91
+    SHLaunchSearch @886 NONAME
+    IsSearchEnabled @902 NONAME
+    SetWindowRelaunchProperties @893 NONAME
+    SHMapIDListToSystemImageListIndexAsync @787 NONAME
+    SHMapIDListToSystemImageListIndex @790 NONAME
+    ShellExecCmdLine @265 NONAME
+    SHDefExtractIconW @6
+    GetAppPathFromLink @895 NONAME
+    PathGetPathDisplayName @840 NONAME
+    SHGetUserDisplayName @241 NONAME
+    SHHandleUpdateImage @193
+    MakeDestinationItem @894 NONAME
+    ILGetNext @153
+    ILFindChild @24
+    SHGetRealIDL @98
+    SHMapPIDLToSystemImageListIndex @77
+    Shell_GetImageLists @71
+    IsNetDrive @66
+    GUIDFromStringW @704 NONAME
+    SHCLSIDFromString=kernel32.CLSIDFromString @147
+    SHGetAppCompatFlags=shlwapi.SHGetAppCompatFlags @681 NONAME
+    SHDoDragDropWithPreferredEffect @884 NONAME
+    SHLimitInputEndSubclass @888 NONAME
+    SHGetFolderTypeFromCanonicalName @824 NONAME
+    SHKnownFolderFromCSIDL @833 NONAME
+    SHCompareIDsFull @862 NONAME
+    SHLoadFilterFromStream @819 NONAME
+    WriteCabinetState @652 NONAME
+    ReadCabinetState @654
+    SHIconIndexFromPIDL @873 NONAME
+    SaveTopViewSettings @897 NONAME
+    DAD_AutoScroll @129
+    DAD_SetDragImage @136
+    RestartDialog @59
+    SHCreateLeafCondition @817 NONAME
+    SHGetFolderTypeDescription @823 NONAME
+    SHGetTopViewDescription @851 NONAME
+    SHFindFiles @90
+    SignalFileOpen @103
+    SHStartNetConnectionDialogW @14
+    MeasureMenuItem @829 NONAME
+    SHEnumClassesOfCategories @881 NONAME
+    SHExtCoCreateInstance @866 NONAME
+    GetAppIDRoot @900 NONAME
+    DUI_Shell32_StartDeferUninitialization @870 NONAME
+    DUI_Shell32_EndDeferUninitialization @871 NONAME
+    SHWriteClassesOfCategories @882 NONAME

@@ -498,6 +498,88 @@ static void LdrpCheckStackGuard(const char *name)
     (void)name;
 }
 
+static NTSTATUS LdrpReadModuleFile(const char *name, char resolved_path[260],
+                                   void **data, SIZE_T *length)
+{
+    void *buf = NULL;
+    SIZE_T size = 0;
+
+    SIZE_T resolved_length = strlen(name);
+    if (resolved_length >= 260)
+        resolved_length = 260 - 1;
+    memcpy(resolved_path, name, resolved_length);
+    resolved_path[resolved_length] = 0;
+    NTSTATUS file_status = FatLoadFile(name, &buf, &size, NULL);
+    BOOLEAN has_path_separator = FALSE;
+    for (SIZE_T i = 0; name[i]; i++)
+        if (name[i] == '/' || name[i] == '\\')
+            has_path_separator = TRUE;
+    if (!NT_SUCCESS(file_status) && !has_path_separator) {
+        /* System DLLs live under the standard Windows system directory. Keep
+         * root lookup first for compatibility with legacy flat installations. */
+        static const char system_dir[] = "C:\\Windows\\System32\\";
+        char system_path[260];
+        SIZE_T name_length = strlen(name);
+        if (name_length < sizeof(system_path) - sizeof(system_dir)) {
+            memcpy(system_path, system_dir, sizeof(system_dir) - 1);
+            memcpy(system_path + sizeof(system_dir) - 1, name,
+                   name_length + 1);
+            file_status = FatLoadFile(system_path, &buf, &size, NULL);
+            if (NT_SUCCESS(file_status)) {
+                SIZE_T path_length = sizeof(system_dir) - 1 + name_length;
+                memcpy(resolved_path, system_path, path_length + 1);
+            }
+        }
+    }
+    if (!NT_SUCCESS(file_status) && !has_path_separator) {
+        /* Private dependencies shipped beside the image are considered after
+         * installed system libraries and the legacy volume-root search. */
+        const char *directory = LdrpCurrentContext()->ApplicationDirectory;
+        SIZE_T prefix = strlen(directory);
+        SIZE_T name_length = strlen(name);
+        char path[sizeof(LdrpCurrentContext()->ApplicationDirectory)];
+        if (prefix && name_length < sizeof(path) - prefix) {
+            memcpy(path, directory, prefix);
+            memcpy(path + prefix, name, name_length + 1);
+            file_status = FatLoadFile(path, &buf, &size, NULL);
+            if (NT_SUCCESS(file_status))
+                memcpy(resolved_path, path, prefix + name_length + 1);
+        }
+    }
+    *data = buf;
+    *length = size;
+    return file_status;
+}
+
+UINT64 LdrLoadResourceImage(const char *name)
+{
+    if (!name || !*name || strlen(name) >= 260) return 0;
+    PLDR_PROCESS_CONTEXT context = LdrpCurrentContext();
+    UINT32 slot = 0;
+    for (; slot < MAX_LOADED_MODULES; ++slot) {
+        if (!context->Resources[slot].Base) break;
+        if (!ci_strcmp(context->Resources[slot].Path, name))
+            return context->Resources[slot].Base;
+    }
+    if (slot == MAX_LOADED_MODULES) return 0;
+    char resolved[260];
+    void *file;
+    SIZE_T length;
+    if (!NT_SUCCESS(LdrpReadModuleFile(name, resolved, &file, &length))) return 0;
+    UINT64 base = 0;
+    if (LdrpValidateImageFile(file, length) &&
+        NT_SUCCESS(LdrpMapResourceImage(file, length, &base))) {
+        const IMAGE_DOS_HEADER *dos = file;
+        const UINT8 *opt = (const UINT8 *)file + dos->e_lfanew + 24;
+        UINT64 bytes = PAGE_ALIGN_UP(*(const UINT32 *)(opt + 56));
+        set_range_perms(base, bytes, PTE_USER | PTE_NX);
+        memcpy(context->Resources[slot].Path, name, strlen(name) + 1);
+        context->Resources[slot].Base = base;
+    }
+    ExFreePool(file);
+    return base;
+}
+
 static UINT64 LdrpLoadModule(const char *name)
 {
     LdrpCheckStackGuard(name);
@@ -548,12 +630,8 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
     if (ci_strcmp(name, "ole32.dll") == 0)
         return LdrpLoadModule("kernel32.dll");
 
-    /* The window manager's small IMM32 surface is inert without an input
-     * method. Host these five compatibility entry points in USER32 so apps
-     * can create ordinary windows without a separate IME subsystem. */
+    /* USER32 hosts input contexts alongside the owning window state. */
     if (ci_strcmp(name, "imm32.dll") == 0)
-        return LdrpLoadModule("user32.dll");
-    if (ci_strcmp(name, "dwmapi.dll") == 0)
         return LdrpLoadModule("user32.dll");
 
     /* GDI32's private kernel-facing contract is hosted by win32u.dll. */
@@ -578,51 +656,10 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
     if (existing)
         return existing;
 
-    void *buf = NULL;
-    SIZE_T size = 0;
+    void *buf;
+    SIZE_T size;
     char resolved_path[260];
-    SIZE_T resolved_length = strlen(name);
-    if (resolved_length >= sizeof(resolved_path))
-        resolved_length = sizeof(resolved_path) - 1;
-    memcpy(resolved_path, name, resolved_length);
-    resolved_path[resolved_length] = 0;
-    NTSTATUS file_status = FatLoadFile(name, &buf, &size, NULL);
-    BOOLEAN has_path_separator = FALSE;
-    for (SIZE_T i = 0; name[i]; i++)
-        if (name[i] == '/' || name[i] == '\\')
-            has_path_separator = TRUE;
-    if (!NT_SUCCESS(file_status) && !has_path_separator) {
-        /* System DLLs live under the standard Windows system directory. Keep
-         * root lookup first for compatibility with legacy flat installations. */
-        static const char system_dir[] = "C:\\Windows\\System32\\";
-        char system_path[sizeof(resolved_path)];
-        SIZE_T name_length = strlen(name);
-        if (name_length < sizeof(system_path) - sizeof(system_dir)) {
-            memcpy(system_path, system_dir, sizeof(system_dir) - 1);
-            memcpy(system_path + sizeof(system_dir) - 1, name,
-                   name_length + 1);
-            file_status = FatLoadFile(system_path, &buf, &size, NULL);
-            if (NT_SUCCESS(file_status)) {
-                SIZE_T path_length = sizeof(system_dir) - 1 + name_length;
-                memcpy(resolved_path, system_path, path_length + 1);
-            }
-        }
-    }
-    if (!NT_SUCCESS(file_status) && !has_path_separator) {
-        /* Private dependencies shipped beside the image are considered after
-         * installed system libraries and the legacy volume-root search. */
-        const char *directory = LdrpCurrentContext()->ApplicationDirectory;
-        SIZE_T prefix = strlen(directory);
-        SIZE_T name_length = strlen(name);
-        char path[sizeof(LdrpCurrentContext()->ApplicationDirectory)];
-        if (prefix && name_length < sizeof(path) - prefix) {
-            memcpy(path, directory, prefix);
-            memcpy(path + prefix, name, name_length + 1);
-            file_status = FatLoadFile(path, &buf, &size, NULL);
-            if (NT_SUCCESS(file_status))
-                memcpy(resolved_path, path, prefix + name_length + 1);
-        }
-    }
+    NTSTATUS file_status = LdrpReadModuleFile(name, resolved_path, &buf, &size);
     if (!NT_SUCCESS(file_status)) {
         KeLog("[ldr]  dependency '%s' not found on disk\n", name);
         LdrpCurrentContext()->LoadStatus = STATUS_DLL_NOT_FOUND;

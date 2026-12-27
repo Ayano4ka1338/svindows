@@ -549,3 +549,13 @@ ULONG EtwTraceMessage(ULONGLONG logger, ULONG flags, const void *guid,
     va_end(args);
     return status;
 }
+
+ULONG EtwRegisterTraceGuidsA(void *callback, void *context, const void *guid,
+                             ULONG count, ETW_TRACE_GUID_REGISTRATION *classes,
+                             const char *mof_path, const char *mof_name,
+                             ULONGLONG *handle)
+{
+    /* The trace registry records GUIDs and callbacks, not MOF resources. */
+    (void)mof_path; (void)mof_name;
+    return EtwRegisterTraceGuidsW(callback, context, guid, count, classes, 0, 0, handle);
+}

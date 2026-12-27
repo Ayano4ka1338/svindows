@@ -850,3 +850,38 @@ __declspec(dllexport) void _CxxThrowException(void *object, void *throw_info)
     RtlRaiseException(&record);
     NtDisplayString("[exc] C++ throw dispatch returned\n");
 }
+
+__declspec(dllexport) unsigned short RtlCaptureStackBackTrace(DWORD skip, DWORD requested,
+                                                              void **frames, DWORD *hash)
+{
+    if (hash) *hash = 0;
+    if (!frames || !requested) return 0;
+    if (requested > 65535) requested = 65535;
+    U64 low, high;
+    __asm__ volatile("movq %%gs:0x10, %0" : "=r"(low));
+    __asm__ volatile("movq %%gs:0x08, %0" : "=r"(high));
+    NT_CONTEXT64 walk;
+    memset(&walk, 0, sizeof(walk));
+    RtlCaptureContext(&walk);
+    DWORD count = 0, sum = 0;
+    while (count < requested && walk.Rip && walk.Rsp >= low &&
+           walk.Rsp < high && high - walk.Rsp >= 8) {
+        U64 old_rsp = walk.Rsp, base = 0;
+        U64 pc = walk.Rip - 1;
+        RUNTIME_FUNCTION64 *function = RtlLookupFunctionEntry(pc, &base, 0);
+        if (function) {
+            void *data = 0;
+            U64 establisher = 0;
+            RtlVirtualUnwind(0, base, pc, function, &walk, &data, &establisher, 0);
+        } else {
+            walk.Rip = *(const U64 *)walk.Rsp;
+            walk.Rsp += 8;
+        }
+        if (!walk.Rip || walk.Rsp <= old_rsp || walk.Rsp > high) break;
+        if (skip) { --skip; continue; }
+        frames[count++] = (void *)walk.Rip;
+        sum += (DWORD)walk.Rip;
+    }
+    if (hash) *hash = sum;
+    return (unsigned short)count;
+}

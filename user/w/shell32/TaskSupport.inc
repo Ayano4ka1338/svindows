@@ -14,15 +14,30 @@ __declspec(dllexport) BOOL Shell_NotifyIconW(DWORD message, void *data)
     (void)message; (void)data;
     SetLastError(50); return 0; /* No shell notification area. */
 }
-__declspec(dllexport) BOOL SHTestTokenMembership(HANDLE token, DWORD rid)
-{
-    (void)token; (void)rid;
-    SetLastError(50); return 0; /* No local-group identity provider. */
-}
 __declspec(dllexport) DWORD SHRestricted(DWORD restriction)
 {
-    (void)restriction;
-    SetLastError(50); return 0; /* No shell policy provider. */
+    static const struct { DWORD id; const WCHAR *name; } policies[] = {
+        {1, L"NoRun"}, {2, L"NoClose"}, {0x10, L"NoSetFolders"},
+        {0x20, L"NoSetTaskbar"}, {0x40, L"NoDesktop"}, {0x80, L"NoFind"},
+        {0x100, L"NoDrives"}, {0x04000000, L"NoViewContextMenu"}
+    };
+    static const WCHAR path[] =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+    for (unsigned i = 0; i < sizeof(policies) / sizeof(*policies); ++i) {
+        if (policies[i].id != restriction) continue;
+        for (unsigned root = 2; root; --root) {
+            HANDLE key;
+            if (RegOpenKeyExW((HANDLE)(UINT_PTR)(0x80000000u + root), path, 0, 1, &key))
+                continue;
+            DWORD type, data, size = sizeof(data);
+            LONG status = RegQueryValueExW(key, policies[i].name, NULL, &type,
+                                           (BYTE *)&data, &size);
+            RegCloseKey(key);
+            if (!status && type == 4 && size == sizeof(data)) return data;
+        }
+        break;
+    }
+    return 0;
 }
 __declspec(dllexport) void RunFileDlg(HWND owner, HICON icon, const WCHAR *directory,
     const WCHAR *title, const WCHAR *description, unsigned flags)

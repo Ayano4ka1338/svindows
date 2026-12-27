@@ -200,7 +200,7 @@ static BOOL guid_equal(const GUID_K *a, const GUID_K *b)
     return 1;
 }
 
-typedef struct { GUID_K ClassId; void *Object; DWORD Cookie; BOOL Used; } SV_CLASS_OBJECT;
+typedef struct { GUID_K ClassId; void *Object; DWORD Cookie, Context; BOOL Used; } SV_CLASS_OBJECT;
 static SV_CLASS_OBJECT g_class_objects[32];
 static DWORD g_class_object_cookie=1;
 static void sv_com_addref(void *object)
@@ -210,10 +210,12 @@ static void sv_com_release(void *object)
 __declspec(dllexport) LONG CoRegisterClassObject(const GUID_K *class_id,
     void *factory,DWORD context,DWORD flags,DWORD *cookie)
 {
-    (void)context;(void)flags;
-    if(!class_id||!factory||!cookie)return (LONG)0x80070057u;
+    /* REGCLS_MULTIPLEUSE also makes a local server available in-process. */
+    if ((context & 4u) && (flags & 1u)) context |= 1u;
+    if(!class_id||!factory||!cookie||!context)return (LONG)0x80070057u;
     for(unsigned i=0;i<32;i++)if(!g_class_objects[i].Used){
         g_class_objects[i].ClassId=*class_id;g_class_objects[i].Object=factory;
+        g_class_objects[i].Context=context;
         g_class_objects[i].Cookie=g_class_object_cookie++;
         if(!g_class_object_cookie)g_class_object_cookie=1;
         g_class_objects[i].Used=1;sv_com_addref(factory);*cookie=g_class_objects[i].Cookie;return 0;
@@ -823,7 +825,8 @@ __declspec(dllexport) LONG CoGetClassObject(const GUID_K *class_id, DWORD contex
         return (LONG)0x80070057u; /* E_INVALIDARG */
 
     for (unsigned i = 0; i < 32; ++i) {
-        if (g_class_objects[i].Used && guid_equal(class_id, &g_class_objects[i].ClassId)) {
+        if (g_class_objects[i].Used && (g_class_objects[i].Context & context) &&
+            guid_equal(class_id, &g_class_objects[i].ClassId)) {
             void *registered = g_class_objects[i].Object;
             void **vtable = *(void ***)registered;
             return ((LONG (*)(void *, const GUID_K *, void **))vtable[0])(registered, iid, object);
@@ -856,10 +859,8 @@ __declspec(dllexport) LONG CoCreateInstance(const GUID_K *class_id,
     if (!class_id || !interface_id)
         return (LONG)0x80070057u; /* E_INVALIDARG */
 
-    if (!(context & 1u))
-        return (LONG)0x80040154u; /* REGDB_E_CLASSNOTREG */
     SV_CLASS_FACTORY *factory = 0;
-    LONG result = com_get_inproc_class_object(class_id, &class_factory, (void **)&factory);
+    LONG result = CoGetClassObject(class_id, context, 0, &class_factory, (void **)&factory);
     if (result < 0)
         return result;
     if (!factory)

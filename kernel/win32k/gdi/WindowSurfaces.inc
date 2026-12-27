@@ -100,7 +100,7 @@ static void dc_present(W32K_DC *dc)
     dc->WindowPresented = TRUE;
     INT32 x, y, cw, ch;
     W32kClientOrigin((UINT16)dc->Hwnd, &x, &y, &cw, &ch);
-    W32kScreenDamage(x + left, y + top, width, height);
+    W32kPresentWindowDamage((UINT16)dc->Hwnd, x + left, y + top, width, height);
     KiIrqRestore(flags);
 }
 

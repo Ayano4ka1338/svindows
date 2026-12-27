@@ -27,6 +27,11 @@ int main(void)
     assert(swscanf_s(L"", L"%u", &first) == -1 && first == 123);
     assert(swscanf_s(L"x", L"%u", &first) == 0 && first == 123);
     WCHAR number[65];
+    assert(!_ultow_s(UINT32_MAX, number, 9, 16));
+    for (unsigned i = 0; i < 8; ++i) assert(number[i] == 'f');
+    assert(!number[8]);
+    assert(_ultow_s(1000, number, 4, 10) == 34 && !number[0]);
+    assert(_ultow_s(1, NULL, 0, 2) == 22);
     assert(!_ui64tow_s(UINT64_MAX, number, 65, 2));
     for (unsigned i = 0; i < 64; ++i) assert(number[i] == '1');
     assert(!number[64]);

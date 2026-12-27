@@ -1,0 +1,11 @@
+// Localized labels for the Windows 7 shell when no language pack is installed.
+LANGUAGE 9, 1
+STRINGTABLE
+BEGIN
+    595 "Start"
+    856 "Choose notification icons..."
+    0x2022 "&All Programs"
+    0x2023 "View all programs installed on this computer."
+    0x2031 "&Back"
+    0x2035 "Return to the main Start menu."
+END

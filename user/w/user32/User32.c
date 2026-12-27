@@ -125,71 +125,6 @@ __declspec(dllexport) HWND FindWindowExW(HWND parent, HWND child_after,
     return 0;
 }
 
-/* Minimal IMM32 compatibility for controls that probe IME support at runtime.
- * This OS currently has no input-method contexts; callers receive the normal
- * no-IME results while keyboard and mouse input continue through USER32. */
-__declspec(dllexport) void *ImmAssociateContext(void *window, void *context)
-{
-    (void)window;
-    (void)context;
-    return 0;
-}
-
-__declspec(dllexport) void *ImmGetContext(void *window)
-{
-    (void)window;
-    return 0;
-}
-
-__declspec(dllexport) void *ImmGetDefaultIMEWnd(void *window)
-{
-    (void)window;
-    return 0;
-}
-
-__declspec(dllexport) UINT ImmGetVirtualKey(void *window)
-{
-    (void)window;
-    return 0;
-}
-
-__declspec(dllexport) BOOL ImmReleaseContext(void *window, void *context)
-{
-    (void)window;
-    (void)context;
-    return 1;
-}
-
-/* Desktop Window Manager compatibility: the current compositor draws ordinary
- * client and non-client areas itself, so report composition as disabled. */
-__declspec(dllexport) BOOL DwmDefWindowProc(void *window, UINT message,
-                                           UINT_PTR wparam, LONG_PTR lparam,
-                                           LONG_PTR *result)
-{
-    (void)window; (void)message; (void)wparam; (void)lparam;
-    if (result) *result = 0;
-    return 0;
-}
-
-__declspec(dllexport) LONG DwmExtendFrameIntoClientArea(void *window,
-                                                         const void *margins)
-{
-    (void)window; (void)margins;
-    return 0;
-}
-
-__declspec(dllexport) LONG DwmGetWindowAttribute(void *window, DWORD attribute,
-                                                  void *value, DWORD size)
-{
-    (void)window; (void)attribute; (void)value; (void)size;
-    return (LONG)0x80004001u;
-}
-
-__declspec(dllexport) LONG DwmIsCompositionEnabled(BOOL *enabled)
-{
-    if (enabled) *enabled = 0;
-    return 0;
-}
 #include "controls/Control.h"
 _Static_assert(sizeof(CREATESTRUCTW) == 80, "CREATESTRUCTW x64");
 
@@ -534,6 +469,7 @@ __declspec(dllimport) LONG RtlUnicodeToMultiByteN(char *, ULONG, ULONG *,
 #include "User32Message.inc"
 #include "User32Paint.inc"
 #include "User32Compat.inc"
+#include "User32Imm.inc"
 #include "User32Tasks.inc"
 
 static LRESULT sv_cbt_create(HWND hwnd, WNDPROC original, HWND insert_after,
@@ -974,6 +910,11 @@ USER32_API int SetWindowRgn(HWND hwnd, HRGN region, BOOL redraw)
 {
     RECT window;
     if (!GetWindowRect(hwnd, &window)) return 0;
+    SV_USER_WINDOW_STATE *state = sv_user_state(hwnd);
+    if (!state) {
+        SetLastError(8); /* ERROR_NOT_ENOUGH_MEMORY */
+        return 0;
+    }
     if (region) {
         RECT bounds;
         if (GetRgnBox(region, &bounds) != 2 || bounds.left || bounds.top ||
@@ -982,24 +923,73 @@ USER32_API int SetWindowRgn(HWND hwnd, HRGN region, BOOL redraw)
             SetLastError(50);
             return 0;
         }
+        state->RegionBounds = bounds;
         DeleteObject(region);
     }
+    state->HasRegion = region != NULL;
     if (redraw) InvalidateRect(hwnd, NULL, TRUE);
     return 1;
 }
 
+USER32_API int GetWindowRgnBox(HWND hwnd, RECT *bounds)
+{
+    if (!bounds || !IsWindow(hwnd)) return 0;
+    SV_USER_WINDOW_STATE *state = sv_user_state(hwnd);
+    if (!state || !state->HasRegion) return 0;
+
+    *bounds = state->RegionBounds;
+    return 2; /* SIMPLEREGION */
+}
+
+typedef struct {
+    DWORD Attribute;
+    void *Data;
+    UINT_PTR Size;
+} SV_WINDOW_COMPOSITION_DATA;
+
+USER32_API BOOL SetWindowCompositionAttribute(HWND hwnd,
+    const SV_WINDOW_COMPOSITION_DATA *data)
+{
+    if (!IsWindow(hwnd)) {
+        SetLastError(1400); /* ERROR_INVALID_WINDOW_HANDLE */
+        return FALSE;
+    }
+    if (!data || !data->Data || !data->Size) {
+        SetLastError(87); /* ERROR_INVALID_PARAMETER */
+        return FALSE;
+    }
+    SetLastError(50); /* Window composition policy is unavailable. */
+    return FALSE;
+}
+
+__declspec(dllimport) UINT64 SvNtUserLayeredAttributes(HWND, BOOL, UINT64);
+
 USER32_API BOOL SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags)
 {
-    (void)key;
     if (!IsWindow(hwnd)) { SetLastError(1400); return FALSE; }
     if (!(GetWindowLongW(hwnd, GWL_EXSTYLE) & 0x80000) || !flags || (flags & ~3u)) {
         SetLastError(87);
         return FALSE;
     }
-    if (flags != 2 || alpha != 255) {
-        SetLastError(50);
+    UINT64 attributes = key | ((UINT64)flags << 32) | ((UINT64)alpha << 40);
+    return SvNtUserLayeredAttributes(hwnd, TRUE, attributes) != 0;
+}
+
+USER32_API BOOL GetLayeredWindowAttributes(HWND hwnd, COLORREF *key,
+    BYTE *alpha, DWORD *flags)
+{
+    if (!IsWindow(hwnd)) {
+        SetLastError(1400);
         return FALSE;
     }
+    UINT64 attributes = SvNtUserLayeredAttributes(hwnd, FALSE, 0);
+    if (!attributes) {
+        SetLastError(87);
+        return FALSE;
+    }
+    if (key) *key = (COLORREF)attributes;
+    if (alpha) *alpha = (BYTE)(attributes >> 40);
+    if (flags) *flags = (DWORD)(attributes >> 32) & 3u;
     return TRUE;
 }
 
@@ -1008,14 +998,14 @@ USER32_API BOOL UpdateLayeredWindow(HWND hwnd, HDC target, const POINT *position
     const DWORD *blend, DWORD flags)
 {
     (void)target;
-    (void)key;
     if (!IsWindow(hwnd)) { SetLastError(1400); return FALSE; }
     if (!(GetWindowLongW(hwnd, GWL_EXSTYLE) & 0x80000)) {
         SetLastError(87);
         return FALSE;
     }
-    if (source && flags != 4 && !(flags == 2 && blend && *blend == 0x00ff0000u)) {
-        SetLastError(50);
+    if (source && (flags == 0 || flags > 4 || ((flags & 2) && (!blend || (*blend & 0xfe00ffffu))) ||
+                   SvNtUserLayeredAttributes(hwnd,FALSE,0))) {
+        SetLastError(87);
         return FALSE;
     }
     if ((position || size) && !SetWindowPos(hwnd, NULL, position ? position->x : 0,
@@ -1024,14 +1014,48 @@ USER32_API BOOL UpdateLayeredWindow(HWND hwnd, HDC target, const POINT *position
             (size ? 0 : SWP_NOSIZE)))
         return FALSE;
     if (!source) return TRUE;
-    RECT client;
-    if (!GetClientRect(hwnd, &client)) return FALSE;
-    HDC dc = GetDC(hwnd);
-    if (!dc) return FALSE;
-    BOOL result = BitBlt(dc, 0, 0, client.right, client.bottom, source,
-                         origin ? origin->x : 0, origin ? origin->y : 0, SRCCOPY);
-    ReleaseDC(hwnd, dc);
-    return result;
+    __declspec(dllimport) BOOL SvGdiUpdateLayer(HWND,HDC,int,int,DWORD,BOOL,COLORREF);
+    return SvGdiUpdateLayer(hwnd,source,origin ? origin->x : 0,origin ? origin->y : 0,
+                            (flags & 2) ? *blend : 0x00ff0000u,flags & 1,key);
+}
+
+typedef struct {
+    DWORD Size;
+    HDC Target;
+    const POINT *Position;
+    const SIZE *Dimensions;
+    HDC Source;
+    const POINT *Origin;
+    COLORREF ColorKey;
+    const DWORD *Blend;
+    DWORD Flags;
+    const RECT *Dirty;
+} SV_UPDATELAYEREDWINDOWINFO;
+
+USER32_API BOOL UpdateLayeredWindowIndirect(HWND hwnd,
+    const SV_UPDATELAYEREDWINDOWINFO *info)
+{
+    if (!info || info->Size != sizeof(*info)) {
+        SetLastError(87);
+        return FALSE;
+    }
+    if (info->Dirty) {
+        SetLastError(50);
+        return FALSE;
+    }
+    DWORD flags = info->Flags;
+    if ((flags & 8u) && info->Dimensions) { /* ULW_EX_NORESIZE */
+        RECT rect;
+        if (!GetWindowRect(hwnd, &rect)) return FALSE;
+        if (rect.right - rect.left != info->Dimensions->cx ||
+            rect.bottom - rect.top != info->Dimensions->cy) {
+            SetLastError(87);
+            return FALSE;
+        }
+    }
+    return UpdateLayeredWindow(hwnd, info->Target, info->Position,
+        info->Dimensions, info->Source, info->Origin, info->ColorKey,
+        info->Blend, flags & ~8u);
 }
 
 USER32_API BOOL DrawFrameControl(HDC dc, RECT *rect, UINT type, UINT state)

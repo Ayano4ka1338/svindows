@@ -259,6 +259,10 @@ __declspec(dllimport) int SvGdiDrawTextW(HDC dc, const WCHAR *text,
 #define BS_RADIOBUTTON   0x0004u
 #define BS_GROUPBOX      0x0007u
 #define BS_AUTORADIOBUTTON 0x0009u
+#define BS_SPLITBUTTON 0x000Cu
+#define BS_DEFSPLITBUTTON 0x000Du
+#define BCM_SETDROPDOWNSTATE 0x1606u
+#define BCN_DROPDOWN ((UINT)-1248)
 #define BS_OWNERDRAW     0x000Bu
 #define BS_NOTIFY        0x4000u
 #define BS_TYPEMASK      0x000Fu
@@ -451,6 +455,7 @@ USER32_API BOOL      IsChild(HWND parent, HWND child);
 USER32_API HWND      GetWindow(HWND hwnd, UINT command);
 USER32_API int       GetWindowTextLengthW(HWND hwnd);
 USER32_API HWND      GetForegroundWindow(void);
+USER32_API BOOL      IntersectRect(LPRECT dst, const RECT *a, const RECT *b);
 USER32_API LRESULT   DefWindowProcW(HWND hwnd, UINT message, WPARAM wparam,
                                     LPARAM lparam);
 USER32_API LRESULT   DefWindowProcA(HWND hwnd, UINT message, WPARAM wparam,

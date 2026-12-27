@@ -107,7 +107,7 @@
  * COLOR_SCROLLBAR(0) .. COLOR_MENUBAR(30). */
 static const UINT32 g_sys_colors[SYSCOLOR_COUNT] = {
     0x00C8C8C8, /*  0 SCROLLBAR              */
-    0x00000000, /*  1 BACKGROUND (desktop)   */
+    0x008C4D24, /*  1 BACKGROUND (desktop)   */
     0x00D1B499, /*  2 ACTIVECAPTION          */
     0x00DBCDBF, /*  3 INACTIVECAPTION        */
     0x00F0F0F0, /*  4 MENU                   */

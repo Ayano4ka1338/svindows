@@ -44,6 +44,7 @@ typedef struct _USER_MSG_QUEUE {
     USER_MSG_LOCAL Msgs[USER_MESSAGE_QUEUE_CAPACITY];
     UINT32 Head;
     UINT32 Tail;
+    UINT32 Changed, Synthetic;
     UINT8 KeyState[256];
     INT32 LastMessageX, LastMessageY;
     UINT32 LastMessageTime;
@@ -125,11 +126,17 @@ void W32kPollUserTimers(UINT64 now)
 
 /* Owner thread of each created window slot: input goes to the queue of the
  * thread that created the window, as in win32k. */
+static UINT64 g_user_shell_hwnd;
 static UINT32 g_window_owner[128];
 static PKPROCESS g_window_process[128];
 static UINT16 g_window_generation[128];
 static BOOLEAN g_window_destroying[128];
+static BOOLEAN g_window_shell_hook[128];
+static BOOLEAN g_window_shell_ready[128];
+static BOOLEAN g_window_shell_visible[128];
+static UINT16 g_shell_hook_message;
 static void KiUserDropWindow(UINT16 slot);
+static void KiUserUpdateShellWindow(UINT16 slot);
 
 static UINT64 KiUserWindowHandle(UINT16 slot)
 {
@@ -172,16 +179,34 @@ static UINT8 g_window_update[USER_PAINT_SLOTS];
  * continuous stream of private messages. */
 static UINT8 g_user_posted_burst[USER_MAX_THREAD_QUEUES];
 
-/* First window owned by `tid` that still owes a WM_PAINT, in creation order
- * (parents before children, which is the order win32k paints in). */
-static UINT16 KiUserNextUpdateWindow(UINT32 tid)
+static UINT32 KiUserMessageBits(UINT32 message)
 {
-    if (!tid)
-        return 0;
-    for (UINT16 slot = 1; slot < USER_PAINT_SLOTS; slot++)
-        if (g_window_update[slot] && g_window_owner[slot] == tid)
-            return slot;
-    return 0;
+    if (message >= 0x100 && message <= 0x109) return 1;
+    if (message == WM_MOUSEMOVE || message == 0xa0) return 2;
+    if ((message >= 0x201 && message <= 0x20e) ||
+        (message >= 0xa1 && message <= 0xad)) return 4;
+    if (message == WM_TIMER_) return 0x10;
+    if (message == WM_PAINT_) return 0x20;
+    return 0x108; /* QS_POSTMESSAGE | QS_ALLPOSTMESSAGE */
+}
+
+static UINT64 SvNtUserGetQueueStatus(UINT64 *a)
+{
+    PKTHREAD thread = KeGetCurrentThread();
+    USER_MSG_QUEUE *q = KiUserQueueForThread(thread ? thread->ThreadId : 0);
+    if (!q) return 0;
+    UINT32 mask = (UINT32)a[0] & 0xffff;
+    UINT64 flags = KiIrqSave();
+    UINT32 current = KiUserNextUpdateWindow(q->ThreadId) ? 0x20 : 0;
+    if (KiUserDueTimer(q, KeGetTickCount())) current |= 0x10;
+    q->Changed |= current & ~q->Synthetic;
+    q->Synthetic = current;
+    for (UINT32 i = q->Tail; i != q->Head; i = (i + 1) % USER_MESSAGE_QUEUE_CAPACITY)
+        current |= KiUserMessageBits(q->Msgs[i].Message);
+    UINT32 result = ((current & mask) << 16) | (q->Changed & mask);
+    q->Changed &= ~mask;
+    KiIrqRestore(flags);
+    return result;
 }
 
 static UINT16 KiUserNextFilteredUpdateWindow(UINT32 tid, UINT64 hwnd)
@@ -222,6 +247,7 @@ static BOOLEAN KiUserEnqueueMessagePrivate(UINT64 hwnd, UINT32 message,
     memset(msg, 0, sizeof(*msg));
     msg->Hwnd = hwnd;
     msg->Message = message;
+    queue->Changed |= KiUserMessageBits(message);
     msg->WParam = wparam;
     msg->LParam = lparam;
     msg->Time = (UINT32)(KeGetTickCount() * 10);
@@ -262,6 +288,7 @@ static BOOLEAN KiUserEnqueueThreadMessage(UINT32 target_tid, UINT32 message,
     USER_MSG_LOCAL *msg = &queue->Msgs[queue->Head];
     memset(msg, 0, sizeof(*msg));
     msg->Message = message;
+    queue->Changed |= KiUserMessageBits(message);
     msg->WParam = wparam;
     msg->LParam = lparam;
     msg->Time = (UINT32)(KeGetTickCount() * 10);
@@ -381,6 +408,7 @@ static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove,
                     .WParam = timer->Id, .LParam = (INT64)timer->Callback,
                     .Time = (UINT32)(now * 10)};
                 if (remove) {
+                    queue->Synthetic &= ~0x10u;
                     timer->DueTick = now + timer->Period;
                     KiUserSyncInputEvent(queue);
                 }
@@ -415,6 +443,7 @@ static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove,
         return FALSE;
     }
     *out = queue->Msgs[match];
+    queue->Changed &= ~KiUserMessageBits(out->Message);
     if (remove) {
         queue->LastMessageX = out->PtX;
         queue->LastMessageY = out->PtY;
@@ -523,6 +552,34 @@ static UINT16 KiUserAddAtom(const WCHAR *name)
     entry->Atom = (UINT16)(USER_ATOM_FIRST + g_user_atom_count);
     g_user_atom_count++;
     return entry->Atom;
+}
+
+static UINT64 SvNtUserSetShellHookWindow(UINT64 *arguments)
+{
+    UINT64 window = arguments[0];
+    if (!KiUserWindowValid(window, TRUE)) return 0;
+    UINT16 slot = (UINT16)window;
+    if (!arguments[1]) {
+        BOOLEAN registered = g_window_shell_hook[slot];
+        g_window_shell_hook[slot] = FALSE;
+        return registered;
+    }
+
+    static const WCHAR name[] = {'S','H','E','L','L','H','O','O','K',0};
+    if (!g_shell_hook_message) g_shell_hook_message = KiUserAddAtom(name);
+    if (!g_shell_hook_message) return 0;
+    g_window_shell_hook[slot] = TRUE;
+    return 1;
+}
+
+static void KiUserNotifyShell(UINT16 slot, UINT32 event)
+{
+    if (!g_shell_hook_message) return;
+    for (UINT16 listener = 1; listener < 128; ++listener) {
+        if (g_window_shell_hook[listener] && listener != slot)
+            KiUserEnqueueMessage(KiUserWindowHandle(listener), g_shell_hook_message,
+                                 event, (INT64)KiUserWindowHandle(slot), 0, 0);
+    }
 }
 
 static const WCHAR *KiUserAtomName(UINT16 atom)

@@ -120,7 +120,13 @@ static BOOLEAN clip_rect_empty(W32K_CLIP_RECT rect)
 UINT64 SvNtGdiClipRect(UINT64 *a)
 {
     W32K_DC *dc = dc_from_handle(a[0]);
-    if (!dc || a[1] > 2) return 0;
+    if (!dc || a[1] > 3) return 0;
+    if (a[1] == 3) { /* SYSRGN excludes the application clip. */
+        if (!MmProbeForWrite(a[2], sizeof(W32K_CLIP_RECT))) return 0;
+        *(W32K_CLIP_RECT *)a[2] = (W32K_CLIP_RECT){
+            dc->ClipX, dc->ClipY, dc->ClipX + dc->ClipW, dc->ClipY + dc->ClipH};
+        return 1;
+    }
     if (a[1] == 2) { /* Query the effective clip in logical coordinates. */
         if (!MmProbeForWrite(a[2], sizeof(W32K_CLIP_RECT))) return 0;
         W32K_CLIP_RECT clip = {dc->ClipX - dc->OrgX, dc->ClipY - dc->OrgY,

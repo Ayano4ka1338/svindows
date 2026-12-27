@@ -94,7 +94,7 @@ KERNEL32_PARTS    := $(wildcard user/w/kernel32/*.inc)
 USER32_PARTS      := $(wildcard user/w/user32/*.inc)
 CONTROL_SRC       := $(wildcard user/w/user32/controls/*.c)
 CONTROL_OBJ       := $(patsubst user/w/user32/controls/%.c,$(BUILD)/control_%.obj,$(CONTROL_SRC))
-CONTROL_HEADERS   := $(wildcard user/w/user32/controls/*.h)
+CONTROL_HEADERS   := user/w/include/SvImageList.h $(wildcard user/w/user32/controls/*.h)
 GDI32_PARTS       := $(wildcard user/w/gdi32/*.inc)
 NTDLLRTL_PARTS    := $(wildcard user/w/ntdll/Rtl/*.inc)
 MSVCRT_PARTS      := $(wildcard user/w/msvcrt/*.inc)
@@ -140,6 +140,7 @@ OLEAUT32   := $(BUILD)/oleaut32.dll
 ODBC32     := $(BUILD)/odbc32.dll
 PROPSYS    := $(BUILD)/propsys.dll
 MSFTEDIT   := $(BUILD)/msftedit.dll
+SHELL_SERVICES := $(addprefix $(BUILD)/,dwmapi.dll powrprof.dll slc.dll sndvolsso.dll winsta.dll)
 RPCRT4     := $(BUILD)/rpcrt4.dll
 WINMM      := $(BUILD)/winmm.dll
 WINDOWSCODECS := $(BUILD)/windowscodecs.dll
@@ -185,7 +186,12 @@ WINDOWS3_FILES := $(shell find user/d/windows3 -type f -print | sort)
 WINDOWS3_DIRS := $(shell find user/d/windows3 -mindepth 1 -type d -print | sort)
 WINDOWS3_NAMES := $(notdir $(WINDOWS3_FILES))
 WINDOWS7_FILES := $(sort $(wildcard user/w/windows7/*.exe user/w/windows7/*.dll user/w/windows7/*.mui))
+EXPLORER_DLL_NAMES := dui70.dll duser.dll explorerframe.dll
+WINDOWS7_FILES += $(wildcard $(addprefix $(BUILD)/explorer-deps/,$(EXPLORER_DLL_NAMES)))
 WINDOWS7_MUI_FILES := $(wildcard user/w/windows7/en-US/*)
+ifeq ($(shell find user/w/windows7 -maxdepth 2 -iname explorer.exe.mui -print -quit 2>/dev/null),)
+WINDOWS7_MUI_FILES += $(BUILD)/explorer.exe.mui
+endif
 WINDOWS_RIBBON_DLL ?= $(wildcard user/w/windows-system32/UIRibbon.dll)
 WINDOWS_RIBBON_RES_DLL ?= $(wildcard user/w/windows-system32/UIRibbonRes.dll)
 WINDOWS_RIBBON_MUI_FILES := $(wildcard user/w/windows-system32/en-US/*.mui)
@@ -299,7 +305,7 @@ $(DOS_IMAGE_CONFIG): .FORCE
 	@printf '%s\n' '$(abspath $(DOS_BOOT_IMAGE))|$(PROGRAM)|$(INITRD_SIZE_MB)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 
-$(OBJ) $(NTDLL) $(KERNEL32) $(ADVAPI32) $(MSVCRT) $(CRT0) $(CMD) $(CMDUTIL) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(USP10) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(CONTROL_OBJ) $(NOTEPAD) $(CALC): $(BUILD_CONFIG)
+$(OBJ) $(NTDLL) $(KERNEL32) $(ADVAPI32) $(MSVCRT) $(CRT0) $(CMD) $(CMDUTIL) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(USP10) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(SHELL_SERVICES) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(CONTROL_OBJ) $(NOTEPAD) $(CALC): $(BUILD_CONFIG)
 
 $(BUILD)/%.c.o: %.c
 	@mkdir -p $(dir $@)
@@ -384,6 +390,7 @@ $(KERNEL32): user/w/kernel32/Kernel32.c user/w/kernel32/Kernel32Process.c $(KERN
 	           /export:RtlVirtualUnwind=ntdll.RtlVirtualUnwind \
 	           /export:RegOpenKeyExA=advapi32.RegOpenKeyExA \
 	           /export:RegQueryValueExA=advapi32.RegQueryValueExA \
+	           /export:RegQueryInfoKeyW=advapi32.RegQueryInfoKeyW \
 	           $(BUILD)/kernel32.obj $(BUILD)/kernel32_process.obj $(NTDLLLIB)
 	@echo "  DLL   $(KERNEL32)"
 
@@ -462,15 +469,15 @@ $(UXTHEME): user/w/uxtheme/Uxtheme.c user/w/uxtheme/Uxtheme.h $(GDI32) $(KERNEL3
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -DSV_UXTHEME_BUILD $(NOTEPAD_INC) -c user/w/uxtheme/Uxtheme.c -o $(BUILD)/uxtheme.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x240000000 \
-	           /out:$@ /implib:$(UXTHEMELIB) /export:DrawThemeBackgroundEx,@47 \
+	           /out:$@ /implib:$(UXTHEMELIB) /export:DrawThemeBackgroundEx,@47 /export:UxThemeWindowActive,@86,NONAME \
 	           $(BUILD)/uxtheme.obj $(GDI32LIB) $(KERNEL32LIB)
 	@echo "  DLL   $@"
 
 # Shared common controls are a separate Win32 library layered on USER32/GDI32.
 COMCTL32_SRC := user/w/comctl32/Comctl32.c user/w/comctl32/Progress.c user/w/comctl32/Status.c \
                 user/w/comctl32/Trackbar.c user/w/comctl32/Tab.c user/w/comctl32/ListView.c user/w/comctl32/Toolbar.c user/w/comctl32/DateTime.c user/w/comctl32/UpDown.c user/w/comctl32/TaskDialog.c user/w/comctl32/TreeView.c user/w/comctl32/ClientRect.inc user/w/comctl32/MenuHelp.inc
-COMCTL32_HEADERS := user/w/comctl32/Comctl32.h user/w/comctl32/Internal.h user/w/comctl32/PointerArray.inc
-$(COMCTL32): $(COMCTL32_SRC) $(COMCTL32_HEADERS) user/w/comctl32/Comctl32.def $(USER32) $(GDI32) $(KERNEL32)
+COMCTL32_HEADERS := user/w/include/SvImageList.h user/w/comctl32/ImageListCom.inc user/w/comctl32/Comctl32.h user/w/comctl32/Internal.h user/w/comctl32/PointerArray.inc user/w/comctl32/StructureArray.inc user/w/comctl32/SysLink.inc user/w/comctl32/Pager.inc user/w/comctl32/Tooltip.inc user/w/comctl32/Rebar.inc user/w/comctl32/TaskDialog.h
+$(COMCTL32): $(UXTHEME) $(COMCTL32_SRC) $(COMCTL32_HEADERS) user/w/comctl32/Comctl32.def $(USER32) $(GDI32) $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -DSV_COMCTL32_BUILD $(NOTEPAD_INC) -Iuser/w/comctl32 -c user/w/comctl32/Comctl32.c -o $(BUILD)/comctl32.obj
 	$(CLANGWIN) -DSV_COMCTL32_BUILD $(NOTEPAD_INC) -Iuser/w/comctl32 -c user/w/comctl32/Progress.c -o $(BUILD)/comctl32-progress.obj
@@ -489,15 +496,15 @@ $(COMCTL32): $(COMCTL32_SRC) $(COMCTL32_HEADERS) user/w/comctl32/Comctl32.def $(
 	           $(BUILD)/comctl32-progress.obj $(BUILD)/comctl32-status.obj \
 	           $(BUILD)/comctl32-trackbar.obj $(BUILD)/comctl32-tab.obj \
 	           $(BUILD)/comctl32-listview.obj $(BUILD)/comctl32-toolbar.obj $(BUILD)/comctl32-datetime.obj $(BUILD)/comctl32-updown.obj $(BUILD)/comctl32-taskdialog.obj $(BUILD)/comctl32-treeview.obj \
-	           $(USER32LIB) $(GDI32LIB) $(KERNEL32LIB)
+	           $(UXTHEMELIB) $(USER32LIB) $(GDI32LIB) $(KERNEL32LIB)
 	@echo "  DLL   $@"
 
-$(SHELL32): user/w/shell32/Shell32.c user/w/shell32/Shell32.def $(wildcard user/w/shell32/*.inc) $(KERNEL32) $(USER32)
+$(SHELL32): user/w/shell32/Shell32.c user/w/shell32/Shell32.def $(wildcard user/w/shell32/*.inc) $(COMCTL32_HEADERS) $(KERNEL32) $(USER32) $(COMCTL32) $(ADVAPI32) $(PROPSYS) $(SHLWAPI)
 	@mkdir -p $(BUILD)
-	$(CLANGWIN) -c user/w/shell32/Shell32.c -o $(BUILD)/shell32.obj
+	$(CLANGWIN) $(NOTEPAD_INC) -c user/w/shell32/Shell32.c -o $(BUILD)/shell32.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x260000000 \
 	           /def:user/w/shell32/Shell32.def /out:$@ /implib:$(SHELL32LIB) \
-	           $(BUILD)/shell32.obj $(KERNEL32LIB) $(USER32LIB)
+	           $(BUILD)/shell32.obj $(USER32LIB) $(KERNEL32LIB) $(COMCTL32LIB) $(ADVAPI32LIB) $(BUILD)/propsys.lib $(GDI32LIB) $(BUILD)/shlwapi.lib
 	@echo "  DLL   $@"
 
 $(ADVPACK): user/w/advpack/Advpack.c
@@ -515,11 +522,12 @@ $(AUTHZ): user/w/authz/Authz.c $(KERNEL32)
 	$(CLANGWIN) -c user/w/authz/Authz.c -o $(BUILD)/authz.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2F0000000 /out:$@ $(BUILD)/authz.obj $(KERNEL32LIB)
 
-$(SHLWAPI): user/w/shlwapi/Shlwapi.c user/w/shlwapi/Shlwapi.def $(wildcard user/w/shlwapi/*.inc) $(KERNEL32) $(USER32)
+$(SHLWAPI): user/w/shlwapi/Shlwapi.c user/w/shlwapi/Shlwapi.def $(wildcard user/w/shlwapi/*.inc) $(KERNEL32) $(USER32) $(ADVAPI32) $(GDI32) $(NTDLL) $(OLEAUT32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/shlwapi/Shlwapi.c -o $(BUILD)/shlwapi.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x270000000 \
-	           /def:user/w/shlwapi/Shlwapi.def /out:$@ $(BUILD)/shlwapi.obj $(KERNEL32LIB) $(USER32LIB)
+	           /def:user/w/shlwapi/Shlwapi.def /out:$@ /implib:$(BUILD)/shlwapi.lib \
+	           $(BUILD)/shlwapi.obj $(KERNEL32LIB) $(USER32LIB) $(ADVAPI32LIB) $(GDI32LIB) $(NTDLLLIB) $(BUILD)/oleaut32.lib
 	@echo "  DLL   $@"
 
 $(GDIPLUS): user/w/gdiplus/Gdiplus.c user/w/gdiplus/Gdiplus.def $(GDI32) $(KERNEL32) $(MSVCRT)
@@ -552,7 +560,7 @@ $(ODBC32): user/w/odbc32/Odbc32.c user/w/odbc32/Odbc32.def
 	           /def:user/w/odbc32/Odbc32.def /out:$@ $(BUILD)/odbc32.obj
 	@echo "  DLL   $@"
 
-$(PROPSYS): user/w/propsys/Propsys.c user/w/propsys/Propsys.def $(KERNEL32)
+$(PROPSYS): user/w/propsys/Propsys.c user/w/propsys/PropertyStore.inc user/w/propsys/Propsys.def $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/propsys/Propsys.c -o $(BUILD)/propsys.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2C0000000 \
@@ -566,7 +574,25 @@ $(MSFTEDIT): user/w/msftedit/Msftedit.c user/w/msftedit/Msftedit.def
 	           /def:user/w/msftedit/Msftedit.def /out:$@ $(BUILD)/msftedit.obj
 	@echo "  DLL   $@"
 
-$(RPCRT4): user/w/rpcrt4/Rpcrt4.c user/w/rpcrt4/Rpcrt4.def $(KERNEL32)
+$(BUILD)/dwmapi.dll: user/w/dwmapi/dwmapi.def $(USER32)
+$(BUILD)/dwmapi.dll: SERVICE_FLAGS := /def:user/w/dwmapi/dwmapi.def /base:0x380000000
+$(BUILD)/powrprof.dll: SERVICE_FLAGS := /base:0x381000000
+$(BUILD)/winsta.dll: SERVICE_FLAGS := /base:0x384000000
+$(BUILD)/winsta.dll: user/w/winsta/winsta.c $(USER32)
+$(BUILD)/sndvolsso.dll: SERVICE_FLAGS := /base:0x383000000 /def:user/w/sndvolsso/sndvolsso.def
+$(BUILD)/sndvolsso.dll: user/w/sndvolsso/sndvolsso.c user/w/sndvolsso/sndvolsso.def $(USER32)
+$(BUILD)/slc.dll: SERVICE_FLAGS := /base:0x382000000
+$(BUILD)/dwmapi.dll: user/w/dwmapi/dwmapi.c
+$(BUILD)/powrprof.dll: user/w/powrprof/powrprof.c
+$(BUILD)/slc.dll: user/w/slc/slc.c
+$(BUILD)/secur32.dll: $(ADVAPI32)
+$(SHELL_SERVICES): $(BUILD)/%.dll: $(KERNEL32) $(NTDLL) $(ADVAPI32)
+	$(CLANGWIN) -c user/w/$*/$*.c -o $(BUILD)/$*.obj
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib $(SERVICE_FLAGS) /out:$@ \
+	           $(BUILD)/$*.obj $(KERNEL32LIB) $(NTDLLLIB) $(ADVAPI32LIB) $(if $(filter dwmapi sndvolsso winsta,$*),$(USER32LIB))
+	@echo "  DLL   $@"
+
+$(RPCRT4): user/w/rpcrt4/Rpcrt4.c user/w/rpcrt4/Binding.inc user/w/rpcrt4/Rpcrt4.def $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/rpcrt4/Rpcrt4.c -o $(BUILD)/rpcrt4.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2A0000000 \
@@ -589,7 +615,7 @@ $(IPHLPAPI): Makefile user/w/iphlpapi/Iphlpapi.c user/w/iphlpapi/IpHelper.h kern
 $(TASK_SERVICES): $(BUILD)/%.dll: Makefile user/w/taskservices/%.c $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/taskservices/$*.c -o $(BUILD)/$*.obj
-	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:$(TASK_SERVICE_BASE_$*) /out:$@ $(BUILD)/$*.obj $(KERNEL32LIB) $(NTDLLLIB)
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:$(TASK_SERVICE_BASE_$*) /out:$@ $(BUILD)/$*.obj $(KERNEL32LIB) $(NTDLLLIB) $(if $(filter secur32,$*),$(ADVAPI32LIB))
 
 $(WINDOWSCODECS): user/w/windowscodecs/WindowsCodecs.c user/w/windowscodecs/WindowsCodecs.def user/w/windowscodecs/third_party/stb_image.h user/w/windowscodecs/third_party/stb_image_write.h $(wildcard user/w/windowscodecs/include/*.h) $(KERNEL32)
 	@mkdir -p $(BUILD)
@@ -654,7 +680,11 @@ $(ALPINE_APK): tools/StageAlpineApk.py tools/alpine-apk.lock.json tools/AlpineFe
 $(DOS_TESTS): tools/BuildDosTests.py
 	python3 $< $(BUILD)/dos-tests
 
-$(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(USP10) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS7_MUI_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
+$(BUILD)/explorer.exe.mui: user/w/shell32/resources/Explorer.en-US.rc | $(BUILD)
+	llvm-rc /fo $(BUILD)/explorer-mui.res $<
+	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /out:$@ $(BUILD)/explorer-mui.res
+
+$(INITRD): Makefile tools/DesktopLinks.py $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_TESTS) $(NET_TOOLS) $(CMD) $(COMMAND_BINS) $(SVINDOWSBOX) $(KERNEL32) $(NTDLL) $(ADVAPI32) $(MSVCRT) $(USER32) $(GDI32) $(WINSPOOL) $(COMDLG32) $(UXTHEME) $(COMCTL32) $(SHELL32) $(ADVPACK) $(ACLUI) $(AUTHZ) $(SHLWAPI) $(GDIPLUS) $(USP10) $(OLEAUT32) $(ODBC32) $(PROPSYS) $(MSFTEDIT) $(RPCRT4) $(SHELL_SERVICES) $(WINMM) $(WINDOWSCODECS) $(IPHLPAPI) $(TASK_SERVICES) $(STARTX) $(ALPINE_XORG) $(ALPINE_FASTFETCH) $(ALPINE_CURL) $(ALPINE_FEH) $(ALPINE_APK) $(wildcard user/d/doom) $(DOOM_FILES) $(DOOM_NESTED_FILES) $(wildcard user/d/windows1) $(wildcard user/d/windows3) $(WINDOWS1_FILES) $(WINDOWS3_FILES) $(WINDOWS7_FILES) $(WINDOWS7_MUI_FILES) $(WINDOWS_FILES) user/d/win.bat user/d/win2.bat user/d/win3.bat user/d/win3x.bat user/d/win7x.bat user/d/minecraft.bat user/d/xwin/XWIN.EXE other/Logo_small.png $(IMAGE_PROGRAM_INPUTS)
 	@mkdir -p $(BUILD)
 # Leave room for files created at runtime on the writable boot volume.
 	dd if=/dev/zero of=$(INITRD) bs=1M count=$(INITRD_SIZE_MB) status=none
@@ -684,6 +714,7 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	mcopy -i $(INITRD) $(PROPSYS) ::WINDOWS/SYSTEM32/PROPSYS.DLL
 	mcopy -i $(INITRD) $(MSFTEDIT) ::WINDOWS/SYSTEM32/MSFTEDIT.DLL
 	mcopy -i $(INITRD) $(RPCRT4) ::WINDOWS/SYSTEM32/RPCRT4.DLL
+	mcopy -i $(INITRD) $(SHELL_SERVICES) ::WINDOWS/SYSTEM32/
 	mcopy -i $(INITRD) $(WINMM) ::WINDOWS/SYSTEM32/WINMM.DLL
 	mcopy -i $(INITRD) $(WINDOWSCODECS) ::WINDOWS/SYSTEM32/WINDOWSCODECS.DLL
 	if [ -n "$(WINDOWS_RIBBON_DLL)" ]; then \
@@ -705,6 +736,11 @@ $(INITRD): Makefile $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) etc/resolv.conf $(DOS_
 	mcopy -i $(INITRD) $(SVINDOWSBOX) ::WINDOWS/SYSTEM32/SVINDOWSBOX.EXE
 	# Keep each Windows release together; root batch files are launchers.
 	mmd -i $(INITRD) ::WINDOWS1 ::WINDOWS3 ::WINDOWS7
+	mmd -i $(INITRD) ::Users ::Users/user ::Users/user/Desktop ::Users/Public ::Users/Public/Desktop
+	mmd -i $(INITRD) ::ProgramData ::ProgramData/Microsoft ::ProgramData/Microsoft/Windows "::ProgramData/Microsoft/Windows/Start Menu" "::ProgramData/Microsoft/Windows/Start Menu/Programs"
+	python3 tools/DesktopLinks.py $(BUILD)/desktop-links $(BUILD)/program-links
+	for link in $(BUILD)/program-links/*.lnk; do if [ -f "$$link" ]; then mcopy -i $(INITRD) "$$link" "::ProgramData/Microsoft/Windows/Start Menu/Programs/"; fi; done
+	for link in $(BUILD)/desktop-links/*.lnk; do if [ -f "$$link" ]; then mcopy -i $(INITRD) "$$link" ::Users/Public/Desktop/; fi; done
 	if [ -n "$(WINDOWS1_FILES)" ]; then mcopy -i $(INITRD) $(WINDOWS1_FILES) ::WINDOWS1/; fi
 	for d in $(WINDOWS3_DIRS); do \
 	    rel=$${d#user/d/windows3/}; \
@@ -914,6 +950,20 @@ ip-helper-check:
 	clang -O1 -g -fshort-wchar -fsanitize=address,undefined tools/checks/IpHelperChecks.c -o $(BUILD)/IpHelperChecks
 	$(BUILD)/IpHelperChecks
 
+.PHONY: explorer-launch-check
+explorer-launch-check: $(ISO)
+	python3 tools/ExplorerLaunch.py
+
+.PHONY: shell-desktop-check
+shell-desktop-check: $(ISO) shell-desktop-guest
+	python3 tools/ShellDesktopSmoke.py
+
+.PHONY: shell-desktop-guest
+shell-desktop-guest: $(SHELL32) $(NTDLL) tools/checks/ShellDesktopGuest.c
+	$(CLANGWIN) $(NOTEPAD_INC) -c tools/checks/ShellDesktopGuest.c -o $(BUILD)/desktop-guest.obj
+	$(LLDLINK) /entry:start /subsystem:console /nodefaultlib /out:$(BUILD)/DESKTEST.EXE \
+	           $(BUILD)/desktop-guest.obj $(SHELL32LIB) $(USER32LIB) $(KERNEL32LIB) $(NTDLLLIB) $(ADVAPI32LIB) $(BUILD)/shlwapi.lib $(GDI32LIB)
+
 shell-path-check:
 	@mkdir -p $(BUILD)
 	clang -O1 -g -fshort-wchar -fsanitize=address,undefined tools/checks/ShellPathChecks.c -o $(BUILD)/ShellPathChecks
@@ -1029,3 +1079,9 @@ pcw-processor-check:
 	mkdir -p $(BUILD)
 	clang -O1 -g -fshort-wchar -fsanitize=address,undefined tools/checks/PcwProcessorChecks.c -o $(BUILD)/PcwProcessorChecks
 	$(BUILD)/PcwProcessorChecks
+
+.PHONY: rpc-binding-check
+rpc-binding-check:
+	@mkdir -p $(BUILD)
+	clang -O1 -g -fshort-wchar -fsanitize=address,undefined tools/checks/RpcBindingChecks.c -o $(BUILD)/RpcBindingChecks
+	$(BUILD)/RpcBindingChecks

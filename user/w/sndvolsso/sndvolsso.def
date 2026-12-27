@@ -1,0 +1,6 @@
+LIBRARY SndVolSSO
+EXPORTS
+    VolumeAttach @1 NONAME
+    VolumeDetach @2 NONAME
+    VolumeInput @3 NONAME
+    VolumeCommand @4 NONAME

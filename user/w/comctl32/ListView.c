@@ -2,12 +2,15 @@
 
 enum { LV_HEADER_HEIGHT=26, LV_ROW_HEIGHT=24 };
 typedef struct LV_COLUMN { WCHAR *text; int width,format,subitem; } LV_COLUMN;
-typedef struct LV_ROW { WCHAR **cells; int cell_count; UINT state; LPARAM param; } LV_ROW;
+typedef struct LV_ROW { WCHAR **cells; int cell_count, image; UINT state; LPARAM param; } LV_ROW;
 typedef struct LISTVIEW_STATE {
     struct LISTVIEW_STATE *next;
     HWND hwnd,parent;
     UINT id;
     DWORD style,extended_style;
+    HANDLE images[3];
+    int list_width, small_width, small_height;
+    COLORREF background, foreground;
     LV_COLUMN *columns; int column_count,column_capacity;
     LV_ROW *rows; int row_count,row_capacity,first_visible;
 } LISTVIEW_STATE;
@@ -86,6 +89,85 @@ static int column_text_padding(const LV_COLUMN *column)
     return column->width < 48 ? 3 : 6;
 }
 
+__declspec(dllexport) BOOL ImageList_Draw(HANDLE,int,HDC,int,int,UINT);
+enum { ICON_WIDTH = 92, ICON_HEIGHT = 78 };
+
+__declspec(dllexport) BOOL ImageList_GetIconSize(HANDLE, int *, int *);
+
+typedef struct {
+    int width, height, span;
+    BOOL vertical;
+    RECT client;
+} LV_GRID;
+
+static LV_GRID item_grid(LISTVIEW_STATE *s)
+{
+    LV_GRID g = {0};
+    GetClientRect(s->hwnd, &g.client);
+    BOOL large = (s->style & 3) == LVS_ICON;
+    g.width = large ? ICON_WIDTH : s->list_width;
+    g.height = large ? ICON_HEIGHT : s->small_height + 4;
+    if (!large && g.height < LV_ROW_HEIGHT) g.height = LV_ROW_HEIGHT;
+    g.vertical = (s->style & 3) == LVS_LIST || (s->style & 0x800);
+    g.span = g.vertical ? g.client.bottom / g.height : g.client.right / g.width;
+    if (g.span < 1) g.span = 1;
+    return g;
+}
+
+static RECT grid_rect(const LV_GRID *g, int index)
+{
+    int line = index / g->span, offset = index % g->span;
+    if (offset < 0) { offset += g->span; --line; }
+    int x = (g->vertical ? line : offset) * g->width;
+    int y = (g->vertical ? offset : line) * g->height;
+    return (RECT){x, y, x + g->width, y + g->height};
+}
+
+static int icon_hit(LISTVIEW_STATE *s, int x, int y)
+{
+    LV_GRID g = item_grid(s);
+    if (x < 0 || y < 0 || x >= g.client.right || y >= g.client.bottom) return -1;
+    int col = x / g.width, line = y / g.height;
+    if ((g.vertical ? line : col) >= g.span) return -1;
+    int index = s->first_visible + (g.vertical ? col * g.span + line : line * g.span + col);
+    return index < s->row_count ? index : -1;
+}
+
+static void draw_icons(HWND hwnd, LISTVIEW_STATE *s)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    if (!dc) return;
+    SvComctlFill(dc, &ps.rcPaint, s->background);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+    LV_GRID g = item_grid(s);
+    BOOL large = (s->style & 3) == LVS_ICON;
+    HANDLE images = s->images[large ? 0 : 1];
+    for (int i = s->first_visible; i < s->row_count; ++i) {
+        LV_ROW *item = &s->rows[i];
+        RECT r = grid_rect(&g, i - s->first_visible);
+        if (r.left >= ps.rcPaint.right || r.top >= ps.rcPaint.bottom ||
+            r.right <= ps.rcPaint.left || r.bottom <= ps.rcPaint.top) continue;
+        BOOL selected = !!(item->state & LVIS_SELECTED);
+        if (selected) SvComctlFill(dc, &r, GetSysColor(13));
+        int iw = large ? 32 : s->small_width;
+        int ih = large ? 32 : s->small_height;
+        if (images && item->image >= 0)
+            ImageList_Draw(images, item->image, dc, r.left + (large ? (g.width-iw)/2 : 2),
+                           r.top + (large ? 9 : (g.height-ih)/2), 0);
+        if (large) r.top += 43;
+        else if (images) r.left += iw + 4;
+        r.left += 2;
+        r.right -= 2;
+        SetTextColor(dc, selected ? GetSysColor(14) : s->foreground);
+        if (item->cell_count && item->cells[0])
+            DrawTextW(dc, item->cells[0], -1, &r, (large ? DT_CENTER : DT_VCENTER)|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+    }
+    if (font) SelectObject(dc, font);
+    EndPaint(hwnd, &ps);
+}
+
 static void draw_listview(HWND hwnd,LISTVIEW_STATE *s)
 {
     PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);if(!dc)return;
@@ -150,6 +232,7 @@ static int insert_row(LISTVIEW_STATE *s,int index,const LVITEMW *item)
     if(!item||index<0||index>s->row_count||s->row_count==0x3fffffff||!ensure_rows(s,s->row_count+1))return -1;
     for(int i=s->row_count;i>index;--i)s->rows[i]=s->rows[i-1];
     LV_ROW *row=&s->rows[index];row->cells=NULL;row->cell_count=0;
+    row->image=(item->mask&LVIF_IMAGE)?item->iImage:-1;
     row->state=(item->mask&LVIF_STATE)?item->state&item->stateMask:0;
     row->param=(item->mask&LVIF_PARAM)?item->lParam:0;
     if((item->mask&LVIF_TEXT)&&!set_cell(row,0,item->pszText)){
@@ -162,6 +245,7 @@ static BOOL set_item(LISTVIEW_STATE *s,const LVITEMW *item)
     if(!item||item->iItem<0||item->iItem>=s->row_count||item->iSubItem<0)return FALSE;
     LV_ROW *row=&s->rows[item->iItem];
     if((item->mask&LVIF_TEXT)&&!set_cell(row,item->iSubItem,item->pszText))return FALSE;
+    if(item->mask&LVIF_IMAGE)row->image=item->iImage;
     if(item->mask&LVIF_PARAM)row->param=item->lParam;
     if(item->mask&LVIF_STATE)row->state=(row->state&~item->stateMask)|(item->state&item->stateMask);
     InvalidateRect(s->hwnd,NULL,FALSE);return TRUE;
@@ -171,12 +255,23 @@ static BOOL get_item(LISTVIEW_STATE *s,LVITEMW *item)
     if(!item||item->iItem<0||item->iItem>=s->row_count||item->iSubItem<0)return FALSE;
     LV_ROW *row=&s->rows[item->iItem];
     if(item->mask&LVIF_TEXT)text_copy(item->pszText,item->cchTextMax,item->iSubItem<row->cell_count?row->cells[item->iSubItem]:NULL);
+    if(item->mask&LVIF_IMAGE)item->iImage=row->image;
     if(item->mask&LVIF_PARAM)item->lParam=row->param;
     if(item->mask&LVIF_STATE)item->state=row->state&item->stateMask;
     return TRUE;
 }
 static void ensure_visible(LISTVIEW_STATE *s,int row)
 {
+    if ((s->style&3) != LVS_REPORT) {
+        LV_GRID g = item_grid(s);
+        int lines = g.vertical ? g.client.right / g.width : g.client.bottom / g.height;
+        if (lines < 1) lines = 1;
+        int first = s->first_visible / g.span, target = row / g.span;
+        if (target < first) first = target;
+        if (target >= first + lines) first = target - lines + 1;
+        s->first_visible = first * g.span;
+        return;
+    }
     RECT client;GetClientRect(s->hwnd,&client);int visible=(client.bottom-LV_HEADER_HEIGHT)/LV_ROW_HEIGHT;
     if(visible<1)visible=1;if(row<s->first_visible)s->first_visible=row;
     if(row>=s->first_visible+visible)s->first_visible=row-visible+1;
@@ -228,16 +323,88 @@ LRESULT SvListViewProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
     LISTVIEW_STATE *s=find_state(hwnd);
     if(msg==WM_NCCREATE){
         CREATESTRUCTW *cs=(CREATESTRUCTW *)lp;
-        if(!cs||(((DWORD)cs->style&3u)!=LVS_REPORT))return FALSE;
+        if(!cs)return FALSE;
         s=SvComctlAlloc(sizeof(*s));if(!s)return FALSE;
         s->hwnd=hwnd;s->parent=cs->hwndParent;s->id=(UINT)(UINT_PTR)cs->hMenu;s->style=(DWORD)cs->style;
+        s->list_width=120;s->small_width=s->small_height=0;
+        s->images[0]=s->images[1]=s->images[2]=NULL;
+        s->background=GetSysColor(5);s->foreground=GetSysColor(8);
         s->extended_style=0;s->columns=NULL;s->column_count=s->column_capacity=0;
         s->rows=NULL;s->row_count=s->row_capacity=0;s->first_visible=0;
         lock_states();s->next=states;states=s;unlock_states();return TRUE;
     }
     if(!s)return DefWindowProcW(hwnd,msg,wp,lp);
     switch(msg){
-    case WM_PAINT:draw_listview(hwnd,s);return 0;
+    case WM_PAINT:
+        if ((s->style & 3) != LVS_REPORT) draw_icons(hwnd, s);
+        else draw_listview(hwnd, s);
+        return 0;
+    case LVM_FIRST: return s->background;
+    case LVM_FIRST+1: s->background=(COLORREF)lp; InvalidateRect(hwnd,NULL,TRUE); return TRUE;
+    case LVM_FIRST+2: return wp > 2 ? 0 : (LRESULT)s->images[wp];
+    case LVM_FIRST+3: {
+        if (wp > 2) return 0;
+        HANDLE old=s->images[wp];
+        s->images[wp]=(HANDLE)lp;
+        if (wp == 1 && !ImageList_GetIconSize((HANDLE)lp,&s->small_width,&s->small_height))
+            s->small_width=s->small_height=0;
+        InvalidateRect(hwnd,NULL,FALSE);
+        return (LRESULT)old;
+    }
+    case LVM_FIRST+35: return s->foreground;
+    case LVM_FIRST+36: s->foreground=(COLORREF)lp; InvalidateRect(hwnd,NULL,FALSE); return TRUE;
+    case LVM_GETTOPINDEX: return s->first_visible;
+    case LVM_GETCOUNTPERPAGE: {
+        LV_GRID g = item_grid(s);
+        if ((s->style&3)==LVS_REPORT)
+            return g.client.bottom > LV_HEADER_HEIGHT ? (g.client.bottom-LV_HEADER_HEIGHT)/LV_ROW_HEIGHT : 0;
+        if ((s->style&3)==LVS_LIST) return g.span * (g.client.right / g.width);
+        return s->row_count;
+    }
+    case LVM_GETCOLUMNWIDTH:
+        if ((s->style&3)==LVS_LIST) return s->list_width;
+        return wp < (UINT)s->column_count ? s->columns[wp].width : 0;
+    case LVM_SETCOLUMNWIDTH: {
+        int width = (short)LOWORD(lp);
+        if (width <= 0) return FALSE;
+        if ((s->style&3)==LVS_LIST) s->list_width=width;
+        else if ((s->style&3)==LVS_REPORT && wp < (UINT)s->column_count) s->columns[wp].width=width;
+        else return FALSE;
+        InvalidateRect(hwnd,NULL,FALSE);
+        return TRUE;
+    }
+    case LVM_GETITEMPOSITION:
+    case LVM_GETITEMRECT: {
+        if (!lp || wp >= (UINT)s->row_count) return FALSE;
+        LV_GRID g = item_grid(s);
+        int index = (int)wp - s->first_visible;
+        RECT r;
+        if ((s->style&3)==LVS_REPORT) {
+            int y = LV_HEADER_HEIGHT + index*LV_ROW_HEIGHT;
+            r = (RECT){0,y,column_x(s,s->column_count),y+LV_ROW_HEIGHT};
+        } else r = grid_rect(&g,index);
+        if (msg==LVM_GETITEMPOSITION) {
+            *(POINT *)lp=(POINT){r.left,r.top};
+            return TRUE;
+        }
+        int part=((RECT *)lp)->left;
+        if (part<0 || part>LVIR_SELECTBOUNDS) return FALSE;
+        if ((s->style&3)==LVS_ICON) {
+            if (part==LVIR_LABEL) r.top+=43;
+            if (part==LVIR_ICON) {
+                r.left+=(ICON_WIDTH-32)/2;
+                r.right=r.left+32;
+                r.top+=9;
+                r.bottom=r.top+32;
+            }
+        } else {
+            int icon=s->images[1] ? s->small_width+4 : 0;
+            if (part==LVIR_ICON) r.right=r.left+icon;
+            if (part==LVIR_LABEL) r.left+=icon;
+        }
+        *(RECT *)lp=r;
+        return TRUE;
+    }
     case WM_ERASEBKGND:return 1;
     case LVM_GETITEMCOUNT:return s->row_count;
     case LVM_INSERTCOLUMNW:{int index=(int)wp;return insert_column(s,index,(const LVCOLUMNW *)lp)?index:-1;}
@@ -289,18 +456,59 @@ LRESULT SvListViewProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         if(!mask)mask=0xffffffffu;s->extended_style=(old&~mask)|(value&mask);InvalidateRect(hwnd,NULL,FALSE);return old;}
     case LVM_GETEXTENDEDLISTVIEWSTYLE:return s->extended_style;
     case LVM_ENSUREVISIBLE:{int i=(int)wp;if(i<0||i>=s->row_count)return FALSE;ensure_visible(s,i);InvalidateRect(hwnd,NULL,FALSE);return TRUE;}
-    case LVM_HITTEST:{LVHITTESTINFO *hit=(LVHITTESTINFO *)lp;if(!hit)return -1;hit->iItem=hit_row(s,hit->pt.y);hit->iSubItem=hit_column(s,hit->pt.x);hit->flags=hit->iItem>=0?LVHT_ONITEMLABEL:LVHT_NOWHERE;return hit->iItem;}
+    case LVM_HITTEST: {
+        LVHITTESTINFO *hit=(LVHITTESTINFO *)lp;
+        if (!hit) return -1;
+        BOOL report=(s->style&3)==LVS_REPORT;
+        hit->iItem=report ? hit_row(s,hit->pt.y) : icon_hit(s,hit->pt.x,hit->pt.y);
+        hit->iSubItem=report ? hit_column(s,hit->pt.x) : 0;
+        hit->flags=hit->iItem>=0 ? LVHT_ONITEMLABEL : LVHT_NOWHERE;
+        if (!report && hit->iItem>=0) {
+            LV_GRID g=item_grid(s);
+            RECT r=grid_rect(&g,hit->iItem-s->first_visible);
+            if ((s->style&3)==LVS_ICON ? hit->pt.y-r.top<43 :
+                s->images[1] && hit->pt.x-r.left<s->small_width+4)
+                hit->flags=LVHT_ONITEMICON;
+        }
+        return hit->iItem;
+    }
     case LVM_GETSUBITEMRECT:{RECT *r=(RECT *)lp;int row=(int)wp;if(!r||r->left!=LVIR_BOUNDS||row<0||row>=s->row_count)return FALSE;
         int subitem=(int)r->top;if(subitem<0||subitem>=s->column_count)return FALSE;*r=cell_rect(s,row,subitem);return TRUE;}
     case WM_LBUTTONDOWN:{int x=(short)LOWORD(lp),y=(short)HIWORD(lp);SetFocus(hwnd);
+        if ((s->style&3)!=LVS_REPORT) {
+            int row=icon_hit(s,x,y);
+            if(row>=0)select_row(s,row);
+            else {
+                for(int i=0;i<s->row_count;++i)s->rows[i].state&=~(LVIS_SELECTED|LVIS_FOCUSED);
+                InvalidateRect(hwnd,NULL,FALSE);
+            }
+            return 0;
+        }
         if(y<LV_HEADER_HEIGHT){int col=column_click(s,x);if(col>=0)notify_simple(s,-1,col,LVN_COLUMNCLICK,0);return 0;}
         int row=hit_row(s,y);if(row>=0){select_row(s,row);return 0;}return 0;}
     case WM_SIZE:InvalidateRect(hwnd,NULL,FALSE);return 0;
-    case WM_LBUTTONDBLCLK:{int row=hit_row(s,(short)HIWORD(lp));if(row>=0)notify_simple(s,row,0,LVN_ITEMACTIVATE,s->rows[row].param);return 0;}
+    case WM_LBUTTONDBLCLK:{int row=(s->style&3)!=LVS_REPORT?icon_hit(s,(short)LOWORD(lp),(short)HIWORD(lp)):hit_row(s,(short)HIWORD(lp));if(row>=0)notify_simple(s,row,0,LVN_ITEMACTIVATE,s->rows[row].param);return 0;}
     case WM_KEYDOWN:{int selected=find_selected(s,-1),next;
-        if(wp==VK_UP)next=selected>0?selected-1:0;else if(wp==VK_DOWN)next=selected<0?0:selected+1;
-        else if(wp==VK_HOME)next=0;else if(wp==VK_END)next=s->row_count-1;else break;
-        if(next>=0&&next<s->row_count){select_row(s,next);ensure_visible(s,next);InvalidateRect(hwnd,NULL,FALSE);}return 0;}
+        if(wp==13 && selected>=0){notify_simple(s,selected,0,LVN_ITEMACTIVATE,s->rows[selected].param);return 0;}
+        if (wp==VK_HOME) next=0;
+        else if (wp==VK_END) next=s->row_count-1;
+        else if (wp==VK_UP || wp==VK_DOWN || wp==VK_LEFT || wp==VK_RIGHT) {
+            BOOL horizontal=wp==VK_LEFT || wp==VK_RIGHT;
+            int step=1;
+            if ((s->style&3)==LVS_REPORT) {
+                if (horizontal) break;
+            } else {
+                LV_GRID g=item_grid(s);
+                if (horizontal==g.vertical) step=g.span;
+            }
+            next=selected<0 ? 0 : selected+((wp==VK_UP || wp==VK_LEFT) ? -step : step);
+        } else break;
+        if (next>=0 && next<s->row_count) {
+            ensure_visible(s,next);
+            select_row(s,next);
+        }
+        return 0;
+    }
     case WM_NCDESTROY:{lock_states();LISTVIEW_STATE **link=&states;while(*link&&*link!=s)link=&(*link)->next;if(*link)*link=s->next;unlock_states();
         for(int i=0;i<s->row_count;++i)free_row(&s->rows[i]);for(int i=0;i<s->column_count;++i)SvComctlFree(s->columns[i].text);
         SvComctlFree(s->rows);SvComctlFree(s->columns);SvComctlFree(s);return 0;}
@@ -309,7 +517,7 @@ LRESULT SvListViewProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
 }
 BOOL SvRegisterListView(void)
 {
-    WNDCLASSEXW cls;cls.cbSize=sizeof(cls);cls.style=0;cls.lpfnWndProc=SvListViewProc;
+    WNDCLASSEXW cls;cls.cbSize=sizeof(cls);cls.style=8;cls.lpfnWndProc=SvListViewProc;
     cls.cbClsExtra=0;cls.cbWndExtra=0;cls.hInstance=NULL;cls.hIcon=NULL;cls.hCursor=NULL;
     cls.hbrBackground=NULL;cls.lpszMenuName=NULL;cls.lpszClassName=WC_LISTVIEWW;cls.hIconSm=NULL;
     return RegisterClassExW(&cls)!=0;

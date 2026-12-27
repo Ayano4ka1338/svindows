@@ -1152,3 +1152,11 @@ __declspec(dllexport) int _resetstkoflw(void)
     g_errno = 38; /* ENOSYS */
     return 0;
 }
+
+__declspec(dllexport) float log10f(float value)
+{
+    if (__builtin_isnan(value) || value == __builtin_inff()) return value;
+    if (value == 0) { g_errno = 34; return -__builtin_inff(); }
+    if (value < 0) { g_errno = 33; return __builtin_nanf(""); }
+    return (float)log10((double)value);
+}

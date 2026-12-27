@@ -1,10 +1,13 @@
-/* Modeless dialogs from standard and extended Win32 resource templates. */
+/* Dialogs from standard and extended Win32 resource templates. */
 __declspec(dllimport) HANDLE FindResourceW(HINSTANCE,const WCHAR*,const WCHAR*);
 __declspec(dllimport) HANDLE LoadResource(HINSTANCE,HANDLE);
 __declspec(dllimport) void *LockResource(HANDLE);
 __declspec(dllimport) DWORD SizeofResource(HINSTANCE,HANDLE);
-typedef struct { HWND Window; WNDPROC Proc; } SV_DIALOG;
+typedef struct { BOOL Ended; INT_PTR Result; } SV_MODAL_DIALOG;
+typedef struct { HWND Window; WNDPROC Proc; SV_MODAL_DIALOG *Modal; } SV_DIALOG;
 static SV_DIALOG g_dialogs[32];
+USER32_API BOOL EndDialog(HWND dialog, INT_PTR result);
+
 static LRESULT sv_dialog_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
 {
     SV_DIALOG *d=0;
@@ -19,6 +22,13 @@ static LRESULT sv_dialog_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
     if(msg==0x4e)SetWindowLongPtrW(hwnd,0,0);
     LRESULT handled=d&&d->Proc?d->Proc(hwnd,msg,wp,lp):0;
     if(msg==0x4e&&handled)return GetWindowLongPtrW(hwnd,0);
+    if (!handled && d && d->Modal) {
+        UINT command = (UINT)wp & 0xffff;
+        if (msg == WM_CLOSE || (msg == WM_COMMAND && (command == 1 || command == 2))) {
+            EndDialog(hwnd, msg == WM_CLOSE ? 2 : command);
+            return TRUE;
+        }
+    }
     if(msg==0x82&&d)*d=(SV_DIALOG){0};
     return handled?handled:DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -32,8 +42,8 @@ static const unsigned char *sv_dialog_string(const unsigned char *p,
     do {if(p+2>end)return 0; p+=2;} while(*(const WORD*)(p-2));
     return p;
 }
-USER32_API HWND CreateDialogParamW(HINSTANCE instance,const WCHAR *resource,
-        HWND parent,WNDPROC proc,LPARAM param)
+static HWND sv_create_resource_dialog(HINSTANCE instance,const WCHAR *resource,
+        HWND parent,WNDPROC proc,LPARAM param, SV_MODAL_DIALOG *modal)
 {
     HANDLE r=FindResourceW(instance,resource,(const WCHAR*)(UINT_PTR)5);
     if(!r)return 0;
@@ -51,9 +61,11 @@ USER32_API HWND CreateDialogParamW(HINSTANCE instance,const WCHAR *resource,
     p=sv_dialog_string(p,end,&title);if(!p)return 0;
     if(style&0x40){if(p+(ext?6:2)>end)return 0;p+=ext?6:2;p=sv_dialog_string(p,end,0);if(!p)return 0;}
     SV_DIALOG *d=0;for(UINT i=0;i<32;i++)if(!g_dialogs[i].Window&&!g_dialogs[i].Proc){d=&g_dialogs[i];break;}
-    if(!d)return 0;d->Proc=proc;
+    if(!d)return 0;
+    d->Proc=proc;
+    d->Modal=modal;
     WNDCLASSEXW cls={0};cls.cbSize=sizeof(cls);cls.lpfnWndProc=sv_dialog_proc;cls.hInstance=instance;cls.lpszClassName=L"SvDialogCompat";
-    if(!RegisterClassExW(&cls)){d->Proc=0;return 0;}
+    if(!RegisterClassExW(&cls)){*d=(SV_DIALOG){0};return 0;}
     HWND hwnd=CreateWindowExW(ex,cls.lpszClassName,title,style,x*2,y*2,cx*2,cy*2,parent,0,instance,d);
     if(!hwnd){*d=(SV_DIALOG){0};return 0;}
     static const WCHAR *classes[]={L"BUTTON",L"EDIT",L"STATIC",L"LISTBOX",L"SCROLLBAR",L"COMBOBOX"};
@@ -73,6 +85,55 @@ USER32_API HWND CreateDialogParamW(HINSTANCE instance,const WCHAR *resource,
     }
     if(proc)proc(hwnd,0x110,0,param);
     return hwnd;
+}
+
+USER32_API HWND CreateDialogParamW(HINSTANCE instance,const WCHAR *resource,
+        HWND parent,WNDPROC proc,LPARAM param)
+{
+    return sv_create_resource_dialog(instance, resource, parent, proc, param, NULL);
+}
+
+USER32_API INT_PTR DialogBoxParamW(HINSTANCE instance, const WCHAR *resource,
+    HWND parent, WNDPROC proc, LPARAM param)
+{
+    SV_MODAL_DIALOG modal = {FALSE, -1};
+    BOOL enabled = parent && IsWindowEnabled(parent);
+    if (enabled) EnableWindow(parent, FALSE);
+    HWND dialog = sv_create_resource_dialog(instance, resource, parent, proc, param, &modal);
+    if (dialog && !modal.Ended && IsWindow(dialog)) {
+        ShowWindow(dialog, SW_SHOW);
+        while (!modal.Ended && IsWindow(dialog)) {
+            MSG message;
+            int status = GetMessageW(&message, NULL, 0, 0);
+            if (status <= 0) {
+                if (!status) PostQuitMessage((int)message.wParam);
+                break;
+            }
+            if (!IsDialogMessageW(dialog, &message)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+    if (dialog && IsWindow(dialog)) DestroyWindow(dialog);
+    if (enabled && IsWindow(parent)) {
+        EnableWindow(parent, TRUE);
+        SetActiveWindow(parent);
+    }
+    return modal.Result;
+}
+
+USER32_API BOOL EndDialog(HWND dialog, INT_PTR result)
+{
+    for (UINT i = 0; i < 32; ++i) {
+        if (!dialog || g_dialogs[i].Window != dialog || !g_dialogs[i].Modal) continue;
+        if (g_dialogs[i].Modal->Ended) return TRUE;
+        g_dialogs[i].Modal->Result = result;
+        g_dialogs[i].Modal->Ended = TRUE;
+        ShowWindow(dialog, SW_HIDE);
+        return TRUE;
+    }
+    return DestroyWindow(dialog);
 }
 
 USER32_API HWND CreateDialogIndirectParamW(HINSTANCE instance,const void *template,

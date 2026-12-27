@@ -60,3 +60,15 @@ USER32_API BOOL TranslateAcceleratorW(HWND hwnd, HACCEL accel, MSG *message)
     }
     return FALSE;
 }
+
+USER32_API BOOL DestroyAcceleratorTable(HACCEL accel)
+{
+    for (unsigned i = 0; i < 32; ++i) {
+        if (accel != (HACCEL)&g_sv_accels[i] || !g_sv_accels[i].Resource) continue;
+        /* The entries are borrowed from the PE resource directory. */
+        g_sv_accels[i] = (SV_ACCEL_TABLE){0};
+        return TRUE;
+    }
+    SetLastError(6);
+    return FALSE;
+}

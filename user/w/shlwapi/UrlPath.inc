@@ -317,3 +317,57 @@ __declspec(dllexport) long UrlCanonicalizeW(const WCHAR *url, WCHAR *out,
     HeapFree(heap, 0, work);
     return result;
 }
+
+/* ParseURL returns spans into the caller's buffer, including for unknown
+ * schemes. Scheme numbers follow URL_SCHEME in Wine's shlwapi.h. */
+typedef struct {
+    unsigned size;
+    const void *protocol;
+    unsigned protocol_len;
+    const void *suffix;
+    unsigned suffix_len, scheme;
+} SHELL_PARSED_URL;
+
+static WCHAR url_unit(const void *s, unsigned index, int wide)
+{
+    return wide ? ((const WCHAR *)s)[index] : ((const unsigned char *)s)[index];
+}
+
+static long parse_url(const void *s, SHELL_PARSED_URL *result, int wide)
+{
+    static const char *const names[] = {
+        "", "ftp", "http", "gopher", "mailto", "news", "nntp", "telnet",
+        "wais", "file", "mk", "https", "shell", "snews", "local",
+        "javascript", "vbscript", "about", "res"
+    };
+    if (!result || result->size != sizeof(*result) || !s) return (long)0x80070057u;
+    unsigned n = 0;
+    for (;;) {
+        WCHAR c = url_unit(s, n, wide);
+        if (c == ':' && n > 1) break;
+        if (!url_alpha(c) && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.') {
+            result->protocol = 0;
+            return (long)0x80041001u;
+        }
+        ++n;
+    }
+    result->protocol = s;
+    result->protocol_len = n;
+    result->suffix = (const unsigned char *)s + (n + 1) * (wide ? sizeof(WCHAR) : 1);
+    unsigned length = 0;
+    while (url_unit(result->suffix, length, wide)) ++length;
+    result->suffix_len = length;
+    result->scheme = 0;
+    for (unsigned i = 1; i < sizeof(names) / sizeof(*names); ++i) {
+        unsigned j = 0;
+        while (j < n && names[i][j] && (url_unit(s, j, wide) | 32) == names[i][j]) ++j;
+        if (j == n && !names[i][j]) {
+            result->scheme = i;
+            break;
+        }
+    }
+    return 0;
+}
+
+long ParseURLA(const char *s, SHELL_PARSED_URL *result) { return parse_url(s, result, 0); }
+long ParseURLW(const WCHAR *s, SHELL_PARSED_URL *result) { return parse_url(s, result, 1); }

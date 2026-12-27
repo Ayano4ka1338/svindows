@@ -11,6 +11,11 @@ typedef struct {
 static SV_USER_ICON g_user_icons[256];
 USER32_API HANDLE CopyImage(HANDLE, UINT, int, int, UINT);
 
+USER32_API HICON CopyIcon(HICON source)
+{
+    return (HICON)CopyImage(source, 1 /* IMAGE_ICON */, 0, 0, 0);
+}
+
 static HICON load_icon_resource(HINSTANCE instance, const WCHAR *name, BOOL shared)
 {
     if (!name) return NULL;
@@ -185,6 +190,42 @@ USER32_API BOOL GetIconInfo(HICON icon, SV_ICON_INFO *info)
     return FALSE;
 }
 
+static BOOL sv_icon_bitmap_equal(HBITMAP left, HBITMAP right)
+{
+    if (left == right) return TRUE;
+    BITMAP a, b;
+    if (GetObjectW(left, sizeof(a), &a) != sizeof(a) ||
+        GetObjectW(right, sizeof(b), &b) != sizeof(b) ||
+        !a.bmBits || !b.bmBits || a.bmWidth != b.bmWidth ||
+        a.bmHeight <= 0 || a.bmHeight != b.bmHeight ||
+        a.bmWidthBytes <= 0 || a.bmWidthBytes != b.bmWidthBytes ||
+        a.bmBitsPixel != b.bmBitsPixel)
+        return FALSE;
+    UINT_PTR size = (UINT_PTR)a.bmWidthBytes * a.bmHeight;
+    const BYTE *first = a.bmBits, *second = b.bmBits;
+    for (UINT_PTR i = 0; i < size; ++i)
+        if (first[i] != second[i]) return FALSE;
+    return TRUE;
+}
+
+USER32_API BOOL SvUserIconsEqual(HICON left, HICON right)
+{
+    if (left == right) return TRUE;
+    if (!left || !right) return FALSE;
+    const SV_USER_ICON *first = NULL, *second = NULL;
+    for (UINT i = 0; i < 256; ++i) {
+        if (g_user_icons[i].Handle == left) first = &g_user_icons[i];
+        if (g_user_icons[i].Handle == right) second = &g_user_icons[i];
+    }
+    if (!first || !second || first->Icon != second->Icon ||
+        first->HotX != second->HotX || first->HotY != second->HotY)
+        return FALSE;
+    if (!first->Color && !second->Color)
+        return first->Instance == second->Instance && first->Resource == second->Resource;
+    return sv_icon_bitmap_equal(first->Color, second->Color) &&
+           sv_icon_bitmap_equal(first->Mask, second->Mask);
+}
+
 __declspec(dllimport) BOOL GdiTransparentBlt(HDC, int, int, int, int, HDC,
                                              int, int, int, int, COLORREF);
 __declspec(dllimport) COLORREF GetPixel(HDC, int, int);
@@ -237,5 +278,80 @@ cleanup:
     if (mask_dc) DeleteDC(mask_dc);
     if (bitmap) DeleteObject(bitmap);
     if (mask) DeleteObject(mask);
+    return result;
+}
+
+USER32_API BOOL DestroyCursor(HCURSOR cursor)
+{
+    for (unsigned i = 0; cursor && i < 256; ++i) {
+        if (g_user_icons[i].Handle == cursor)
+            return !g_user_icons[i].Icon && DestroyIcon(cursor);
+    }
+    return cursor && NtUserDestroyCursor(cursor) != 0;
+}
+
+__declspec(dllimport) HANDLE CreateFileW(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+__declspec(dllimport) DWORD GetFileSize(HANDLE, DWORD *);
+__declspec(dllimport) BOOL ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
+__declspec(dllimport) BOOL CloseHandle(HANDLE);
+
+static HCURSOR cursor_file_image(const BYTE *file, DWORD size)
+{
+    if (size < 22 || icon_u16(file) || icon_u16(file + 2) != 2) return NULL;
+    unsigned count = icon_u16(file + 4);
+    if (count > (size - 6) / 16) return NULL;
+    const BYTE *best = NULL;
+    unsigned distance = ~0u;
+    for (unsigned i = 0; i < count; ++i) {
+        const BYTE *e = file + 6 + i * 16;
+        unsigned offset = icon_u32(e + 12), length = icon_u32(e + 8);
+        if (offset < 6 + 16 * count || offset > size || length > size - offset || length < 40)
+            continue;
+        unsigned w = e[0] ? e[0] : 256, h = e[1] ? e[1] : 256;
+        if (icon_u16(e + 4) >= w || icon_u16(e + 6) >= h) continue;
+        unsigned difference = (w > 32 ? w - 32 : 32 - w) + (h > 32 ? h - 32 : 32 - h);
+        if (difference < distance) { best = e; distance = difference; }
+    }
+    if (!best) return NULL;
+    int w = best[0] ? best[0] : 256, h = best[1] ? best[1] : 256;
+    struct {
+        DWORD Size; LONG Width, Height; WORD Planes, Bits;
+        DWORD Compression, Bytes; LONG X, Y; DWORD Used, Important;
+    } header = {40, w, -h, 1, 32};
+    void *black = NULL, *white = NULL;
+    HBITMAP color = CreateDIBSection(0, &header, 0, &black, 0, 0);
+    HBITMAP mask = CreateDIBSection(0, &header, 0, &white, 0, 0);
+    const BYTE *dib = file + icon_u32(best + 12);
+    unsigned length = icon_u32(best + 8);
+    HCURSOR result = NULL;
+    if (color && mask && sv_icon_dib(dib, length, w, h, 0, black) &&
+        sv_icon_dib(dib, length, w, h, 0xffffff, white)) {
+        for (int i = 0; i < w*h; ++i)
+            ((DWORD *)white)[i] = ((DWORD *)white)[i] != ((DWORD *)black)[i] ? ~0u : 0;
+        SV_ICON_INFO info = {FALSE, icon_u16(best + 4), icon_u16(best + 6), mask, color};
+        result = CreateIconIndirect(&info);
+    }
+    if (mask) DeleteObject(mask);
+    if (color) DeleteObject(color);
+    return result;
+}
+
+USER32_API HCURSOR LoadCursorFromFileW(const WCHAR *path)
+{
+    if (!path || IS_INTRESOURCE(path)) { SetLastError(87); return NULL; }
+    HANDLE f = CreateFileW(path, 0x80000000u, 1, NULL, 3, 0, NULL);
+    if (f == (HANDLE)(UINT_PTR)-1) return NULL;
+    DWORD high = 0, size = GetFileSize(f, &high), read = 0;
+    HCURSOR result = NULL;
+    if (!high && size >= 22 && size != 0xffffffffu) {
+        BYTE *file = HeapAlloc(GetProcessHeap(), 0, size);
+        if (file) {
+            if (ReadFile(f, file, size, &read, NULL) && read == size)
+                result = cursor_file_image(file, size);
+            HeapFree(GetProcessHeap(), 0, file);
+        }
+    }
+    CloseHandle(f);
+    if (!result) SetLastError(13);
     return result;
 }

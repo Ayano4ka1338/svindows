@@ -76,6 +76,7 @@ EXPORTS
     NtQueryTimer
     NtQueryDirectoryFile
     NtQuerySystemInformation
+    NtSetSystemInformation
     NtQueryFileInfo
     NtWaitForMultipleObjects
     NtResetEvent
@@ -146,6 +147,13 @@ EXPORTS
     SvNtUserIsIconic
     SvNtUserCreateIconHandle
     SvNtUserDestroyIcon
+    SvNtUserGetShellWindow
+    SvNtUserSetShellWindow
+    SvNtLoadResourceImage
+    SvNtUserAppBar
+    SvNtUserGetQueueStatus
+    SvNtUserSetForegroundWindow
+    SvNtUserUpdateLayeredWindow
     SvNtUserGetDesktopWindow
     SvNtUserChildWindowFromPoint
     NtUserSetFocus
@@ -302,6 +310,7 @@ EXPORTS
     CsrAllocateMessagePointer
     CsrClientCallServer
     EtwRegisterTraceGuidsW
+    EtwRegisterTraceGuidsA
     EtwUnregisterTraceGuids
     EtwEventRegister
     EtwEventUnregister
@@ -359,6 +368,9 @@ EXPORTS
     RtlDosPathNameToRelativeNtPathName_U
     RtlReleaseRelativeName
     WinSqmStartSession
+    WinSqmEventEnabled
+    WinSqmIsOptedIn
+    RtlGetProductInfo
     WinSqmEndSession
     WinSqmSetDWORD64
     WinSqmSetString
@@ -371,6 +383,7 @@ EXPORTS
     NtUserCallOneParam
     NtUserGetProcessWindowStation
     NtUserOpenDesktop
+    NtUserGetCaretBlinkTime
     NtUserCloseDesktop
     NtUserGetObjectInformation
     SvNtUserEnumDesktopWindows
@@ -393,6 +406,12 @@ EXPORTS
     SvNtUserGetMessageTime
     SvNtUserGetCapture
     SvNtUserDoubleClickTime
+    SvNtUserSetShellHookWindow
+    SvNtUserFlashTaskbar
+    SvNtUserLayeredAttributes
+    SvNtUserLastInputTime
+    SvNtQueryDiskSpace
+    SvNtShellGlobalCounter
     RtlTimeToElapsedTimeFields
     SvNtQueryThreadExitStatus
     SvNtReadProcessMemory

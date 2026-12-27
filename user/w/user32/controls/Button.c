@@ -50,6 +50,33 @@ static void paint_owner_button(SV_CONTROL *control, HDC dc, RECT bounds)
     SendMessageW(control->parent, 0x002b /* WM_DRAWITEM */, control->id, (LPARAM)&item);
 }
 
+static BOOL is_split(SV_CONTROL *c)
+{
+    UINT type=c->style&BS_TYPEMASK;
+    return type==BS_SPLITBUTTON || type==BS_DEFSPLITBUTTON;
+}
+
+static int split_position(RECT bounds)
+{
+    int width=GetSystemMetrics(2);
+    return bounds.right>width ? bounds.right-width : 0;
+}
+
+static void split_dropdown(SV_CONTROL *c)
+{
+    struct { struct { HWND from; UINT_PTR id; UINT code; } header; RECT bounds; } note =
+        {{c->hwnd,c->id,BCN_DROPDOWN},{0}};
+    _Static_assert(__builtin_offsetof(__typeof__(note),bounds)==24,"Win64 NMBCDROPDOWN");
+    GetClientRect(c->hwnd,&note.bounds);
+    c->dropdown=TRUE;
+    SvControlInvalidate(c);
+    SendMessageW(c->parent,0x004e /* WM_NOTIFY */,c->id,(LPARAM)&note);
+    if (!c->dead) {
+        c->dropdown=FALSE;
+        SvControlInvalidate(c);
+    }
+}
+
 static void paint(SV_CONTROL *c)
 {
     PAINTSTRUCT ps; HDC dc = BeginPaint(c->hwnd, &ps);
@@ -63,7 +90,8 @@ static void paint(SV_CONTROL *c)
     LRESULT custom=custom_draw(c,dc,r,1);
     if(custom&4){EndPaint(c->hwnd,&ps);return;}
     int state = c->style & WS_DISABLED ? PBS_DISABLED : c->pressed ? PBS_PRESSED :
-                c->hot ? PBS_HOT : (c->style & 15) == BS_DEFPUSHBUTTON ? PBS_DEFAULTED : PBS_NORMAL;
+                c->hot ? PBS_HOT : ((c->style & 15) == BS_DEFPUSHBUTTON ||
+                                     (c->style & 15) == BS_DEFSPLITBUTTON) ? PBS_DEFAULTED : PBS_NORMAL;
     int type = c->style & 15;
     SelectObject(dc, c->font); SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, c->style & WS_DISABLED ? RGB(131,131,131) : RGB(0,0,0));
@@ -96,6 +124,17 @@ static void paint(SV_CONTROL *c)
         SvGdiDrawTextW(dc,c->model.text,c->model.length,&r,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
     } else {
         DrawThemeBackground(c->theme, dc, BP_PUSHBUTTON, state, &r, NULL);
+        if (is_split(c)) {
+            int x=split_position(r), center=(x+r.right)/2, y=r.bottom/2;
+            if (c->dropdown) {
+                RECT button={x,0,r.right,r.bottom};
+                DrawThemeBackground(c->theme,dc,BP_PUSHBUTTON,PBS_PRESSED,&button,NULL);
+            }
+            SvControlFill(dc,x,3,1,r.bottom-6,GetSysColor(16));
+            COLORREF ink=GetSysColor(c->style & WS_DISABLED ? 17 : 18);
+            for (int i=0;i<4;++i) SvControlFill(dc,center-3+i,y-2+i,7-2*i,1,ink);
+            r.right=x;
+        }
         SV_IMAGELIST *list=(SV_IMAGELIST*)c->image_list;
         if(list&&list->Magic==SV_IMAGE_LIST_MAGIC&&list->Count){
             int index=state-1;if(index>=list->Count)index=0;
@@ -130,6 +169,11 @@ LRESULT SvButtonMessage(SV_CONTROL *c, UINT msg, WPARAM wp, LPARAM lp)
         c->image_list=images->Images;c->image_margin=images->Margin;c->image_align=images->Align;
         SvControlInvalidate(c);return TRUE;
     }
+    case BCM_SETDROPDOWNSTATE:
+        if (!is_split(c)) return FALSE;
+        c->dropdown=!!wp;
+        SvControlInvalidate(c);
+        return TRUE;
     case WM_PAINT: paint(c); return 0;
     case BM_GETCHECK: return c->checked ? BST_CHECKED : BST_UNCHECKED;
     case BM_SETCHECK: c->checked = wp == BST_CHECKED; SvControlInvalidate(c); return 0;
@@ -144,16 +188,30 @@ LRESULT SvButtonMessage(SV_CONTROL *c, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_MOUSELEAVE: c->hot = 0; SvControlInvalidate(c); return 0;
     case WM_LBUTTONDOWN:
+        if (is_split(c) && !(c->style & WS_DISABLED)) {
+            RECT bounds;
+            GetClientRect(c->hwnd,&bounds);
+            if ((short)LOWORD(lp)>=split_position(bounds)) {
+                SetFocus(c->hwnd);
+                if (!c->dead) split_dropdown(c);
+                return 0;
+            }
+        }
         if (!(c->style & WS_DISABLED)) { c->pressed = 1; SetFocus(c->hwnd); SetCapture(c->hwnd); SvControlInvalidate(c); }
         return 0;
     case WM_LBUTTONUP: {
-        int activate = c->pressed && inside(c, lp);
+        if (!c->pressed) return 0;
+        int activate = inside(c, lp);
         c->pressed = 0; ReleaseCapture(); SvControlInvalidate(c);
         if (activate) click(c);
         return 0;
     }
     case WM_CAPTURECHANGED: c->pressed = 0; SvControlInvalidate(c); return 0;
     case WM_KEYDOWN:
+        if (wp==VK_DOWN && is_split(c) && !(c->style & WS_DISABLED)) {
+            split_dropdown(c);
+            return 0;
+        }
         if (wp == VK_SPACE && !(c->style & WS_DISABLED)) { c->pressed = 1; SvControlInvalidate(c); }
         return 0;
     case WM_KEYUP:

@@ -683,6 +683,41 @@ UINT64 SvNtGdiTransparentBlt(UINT64 *a)
     return stretch_blt(a, BlitColorKey);
 }
 
+/* Snapshot the source DC. Store straight framebuffer RGB with inverse
+ * opacity, as used by transparent window surfaces. AC_SRC_ALPHA sources
+ * supply premultiplied components and must not be multiplied twice. */
+BOOLEAN W32kReadLayer(UINT64 source, INT32 x, INT32 y, UINT32 width, UINT32 height,
+                      UINT32 *pixels, UINT32 blend, BOOLEAN keyed, UINT32 key)
+{
+    W32K_DC *dc = dc_from_handle(source);
+    if (!dc || !dc->Surface || !dc->Surface->Bits || (blend & 0xfe00ffffu)) return FALSE;
+    INT64 sx = (INT64)x + dc->OrgX + dc->ViewX, sy = (INT64)y + dc->OrgY + dc->ViewY;
+    if (sx < 0 || sy < 0 || sx + width > dc->Surface->Width || sy + height > dc->Surface->Height)
+        return FALSE;
+    UINT32 mask = gdi_inverse_alpha_mask();
+    if (!mask || (mask >> __builtin_ctz(mask)) != 255) return FALSE;
+    UINT32 shift = __builtin_ctz(mask), opacity = (blend >> 16) & 255;
+    UINT32 color = gdi_pixel(key);
+    for (UINT32 row = 0; row < height; ++row) {
+        const UINT32 *src = dc->Surface->Bits + (sy + row) * dc->Surface->Stride + sx;
+        for (UINT32 col = 0; col < width; ++col) {
+            UINT32 pixel = src[col], rgb = pixel & ~mask;
+            UINT32 alpha = (blend >> 24) ? (pixel & mask) >> shift : 255;
+            if (keyed && rgb == color) alpha = 0;
+            if (alpha && alpha != 255) {
+                rgb = 0;
+                for (UINT32 bit = 0; bit < 32; bit += 8) {
+                    if (bit == shift) continue;
+                    UINT32 c = (((pixel >> bit) & 255) * 255 + alpha/2) / alpha;
+                    rgb |= (c > 255 ? 255 : c) << bit;
+                }
+            }
+            *pixels++ = rgb | ((255 - (alpha * opacity + 127) / 255) << shift);
+        }
+    }
+    return TRUE;
+}
+
 UINT64 SvNtGdiAlphaBlend(UINT64 *a)
 {
     return stretch_blt(a, BlitAlpha);

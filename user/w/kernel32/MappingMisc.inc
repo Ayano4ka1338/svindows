@@ -918,26 +918,52 @@ __declspec(dllexport) BOOL GetFileSizeEx(HANDLE file, long long *size)
     return 1;
 }
 
-__declspec(dllexport) BOOL GetDiskFreeSpaceExW(const WCHAR *path,
-                                                ULONGLONG *available,
-                                                ULONGLONG *total,
-                                                ULONGLONG *free_bytes)
+__declspec(dllimport) NTSTATUS SvNtQueryDiskSpace(DWORD *geometry);
+
+static BOOL query_disk_geometry(const WCHAR *path, DWORD geometry[4])
 {
-    (void)path;
-    if (available) *available = 512ULL * 1024 * 1024;
-    if (total) *total = 1024ULL * 1024 * 1024;
-    if (free_bytes) *free_bytes = 512ULL * 1024 * 1024;
+    if (path) {
+        if (!*path || (path[1] == ':' && path[0] != 'C' && path[0] != 'c') ||
+            (path[0] == '\\' && path[1] == '\\')) {
+            SetLastError(3);
+            return 0;
+        }
+        if (!(path[0] && path[1] == ':' && (!path[2] ||
+              ((path[2] == '\\' || path[2] == '/') && !path[3]))) &&
+            !((path[0] == '\\' || path[0] == '/') && !path[1])) {
+            DWORD attributes = GetFileAttributesW(path);
+            if (attributes == (DWORD)-1 || !(attributes & 0x10)) {
+                SetLastError(3);
+                return 0;
+            }
+        }
+    }
+    NTSTATUS status = SvNtQueryDiskSpace(geometry);
+    if (status < 0) { SetLastError(ntstatus_to_win32(status)); return 0; }
     return 1;
 }
-__declspec(dllexport) BOOL GetDiskFreeSpaceW(const WCHAR *root,DWORD *sectors_per_cluster,
-    DWORD *bytes_per_sector,DWORD *free_clusters,DWORD *total_clusters)
+
+__declspec(dllexport) BOOL GetDiskFreeSpaceExW(const WCHAR *path,
+    ULONGLONG *available, ULONGLONG *total, ULONGLONG *free_bytes)
 {
-    ULONGLONG free_bytes=0,total_bytes=0;
-    if(!GetDiskFreeSpaceExW(root,&free_bytes,&total_bytes,0))return 0;
-    if(sectors_per_cluster)*sectors_per_cluster=8;
-    if(bytes_per_sector)*bytes_per_sector=512;
-    if(free_clusters)*free_clusters=(DWORD)(free_bytes/4096);
-    if(total_clusters)*total_clusters=(DWORD)(total_bytes/4096);
+    DWORD geometry[4];
+    if (!query_disk_geometry(path, geometry)) return 0;
+    ULONGLONG cluster = (ULONGLONG)geometry[0] * geometry[2];
+    if (available) *available = cluster * geometry[1];
+    if (total) *total = cluster * geometry[3];
+    if (free_bytes) *free_bytes = cluster * geometry[1];
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetDiskFreeSpaceW(const WCHAR *root, DWORD *sectors_per_cluster,
+    DWORD *bytes_per_sector, DWORD *free_clusters, DWORD *total_clusters)
+{
+    DWORD geometry[4];
+    if (!query_disk_geometry(root, geometry)) return 0;
+    if (sectors_per_cluster) *sectors_per_cluster = geometry[0];
+    if (bytes_per_sector) *bytes_per_sector = geometry[2];
+    if (free_clusters) *free_clusters = geometry[1];
+    if (total_clusters) *total_clusters = geometry[3];
     return 1;
 }
 
@@ -1002,4 +1028,23 @@ __declspec(dllexport) BOOL FindVolumeClose(HANDLE find)
 {
     (void)find;
     return 1;
+}
+
+__declspec(dllexport) BOOL UnregisterWait(HANDLE wait)
+{ return UnregisterWaitEx(wait, 0); }
+
+extern DWORD GetProcessId(HANDLE);
+extern DWORD GetCurrentProcessId(void);
+
+__declspec(dllexport) SIZE_T VirtualQueryEx(HANDLE process, const void *address,
+                                            MBI_K *buffer, SIZE_T length)
+{
+    /* NtQueryVirtualMemory currently resolves addresses in the caller's
+     * address space. Never return local mappings for a foreign process. */
+    if (process != NT_INVALID_HANDLE) {
+        DWORD pid = GetProcessId(process);
+        if (!pid) { SetLastError(6); return 0; }
+        if (pid != GetCurrentProcessId()) { SetLastError(50); return 0; }
+    }
+    return VirtualQuery(address, buffer, length);
 }

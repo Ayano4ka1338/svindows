@@ -14,10 +14,79 @@ __declspec(dllimport) UINT64 NtUserMenuBar(HWND,UINT,HMENU,const WCHAR*,UINT);
 #define MF_DISABLED_ 3u
 #define MF_CHECKED_ 8u
 typedef struct { UINT Type, State, Id; HMENU Sub; ULONG_PTR Data; HBITMAP Checked,Unchecked,Bitmap; WCHAR Text[SV_MENU_TEXT]; } SV_MENU_ITEM;
-typedef struct { BOOL Used; UINT Count; SV_MENU_ITEM Items[SV_MENU_ITEMS]; } SV_USER_MENU;
+typedef struct {
+    DWORD size, mask, style, max_height;
+    HBRUSH background;
+    DWORD help;
+    ULONG_PTR data;
+} SV_MENU_PROPERTIES;
+typedef struct {
+    BOOL Used;
+    UINT Count;
+    SV_MENU_ITEM Items[SV_MENU_ITEMS];
+    SV_MENU_PROPERTIES properties;
+} SV_USER_MENU;
 typedef struct { UINT cbSize,fMask,fType,fState,wID; HMENU hSubMenu; HBITMAP hbmpChecked,hbmpUnchecked; ULONG_PTR dwItemData; WCHAR *dwTypeData; UINT cch; HBITMAP hbmpItem; } SV_MENU_INFO;
 _Static_assert(sizeof(SV_MENU_INFO)==80,"MENUITEMINFOW x64");
 static SV_USER_MENU g_sv_menus[SV_MENU_MAX];
+
+static LONG sv_popup_origin(long long origin, LONG extent, LONG screen)
+{
+    if (extent >= screen || origin < 0) return 0;
+    if (origin > screen - extent) return screen - extent;
+    return (LONG)origin;
+}
+
+USER32_API BOOL CalculatePopupWindowPosition(const POINT *anchor,
+    const SIZE *size, UINT flags, const RECT *exclude, RECT *position)
+{
+    enum {
+        Center = 4, Right = 8, VCenter = 16, Bottom = 32,
+        Vertical = 64, WorkArea = 0x10000
+    };
+    if (!anchor || !size || !position || size->cx <= 0 || size->cy <= 0 ||
+        (flags & ~(Center | Right | VCenter | Bottom | Vertical | WorkArea))) {
+        SetLastError(87);
+        return FALSE;
+    }
+
+    /* The current single-monitor desktop reserves no separate work area. */
+    LONG width = GetSystemMetrics(SM_CXSCREEN), height = GetSystemMetrics(SM_CYSCREEN);
+    long long x = anchor->x, y = anchor->y;
+    if (flags & Right) x -= size->cx;
+    else if (flags & Center) x -= size->cx / 2;
+    if (flags & Bottom) y -= size->cy;
+    else if (flags & VCenter) y -= size->cy / 2;
+
+    LONG left = sv_popup_origin(x, size->cx, width);
+    LONG top = sv_popup_origin(y, size->cy, height);
+    RECT result = {left, top, left + size->cx, top + size->cy};
+    RECT overlap;
+    if (exclude && IntersectRect(&overlap, &result, exclude)) {
+        /* Try changing the less preferred alignment first. */
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            BOOL horizontal = (attempt >= 2) != ((flags & Vertical) != 0);
+            long long edge = horizontal ?
+                (attempt & 1 ? (long long)exclude->left - size->cx : exclude->right) :
+                (attempt & 1 ? (long long)exclude->top - size->cy : exclude->bottom);
+            RECT alternative = result;
+            if (horizontal) {
+                alternative.left = sv_popup_origin(edge, size->cx, width);
+                alternative.right = alternative.left + size->cx;
+            } else {
+                alternative.top = sv_popup_origin(edge, size->cy, height);
+                alternative.bottom = alternative.top + size->cy;
+            }
+            if (!IntersectRect(&overlap, &alternative, exclude)) {
+                result = alternative;
+                break;
+            }
+        }
+    }
+    *position = result;
+    return TRUE;
+}
+
 static SV_USER_MENU *sv_menu(HMENU handle)
 {
     for(UINT i=0;i<SV_MENU_MAX;i++)if(handle==(HMENU)&g_sv_menus[i]&&g_sv_menus[i].Used)return &g_sv_menus[i];
@@ -253,6 +322,27 @@ USER32_API BOOL SetMenuDefaultItem(HMENU handle, UINT id, UINT by_position)
     for (UINT i = 0; i < menu->Count; i++) menu->Items[i].State &= ~0x1000u;
     if (item) item->State |= 0x1000; /* MFS_DEFAULT */
     return TRUE;
+}
+
+USER32_API UINT GetMenuDefaultItem(HMENU handle, UINT by_position, UINT flags)
+{
+    const UINT use_disabled = 1, go_into_popups = 2;
+    UINT result = (UINT)-1;
+    for (UINT depth = 0; handle && depth < SV_MENU_MAX; ++depth) {
+        const SV_USER_MENU *menu = sv_menu(handle);
+        if (!menu) break;
+        handle = NULL;
+        for (UINT i = 0; i < menu->Count; ++i) {
+            const SV_MENU_ITEM *item = &menu->Items[i];
+            if (!(item->State & 0x1000u)) continue; /* MFS_DEFAULT */
+            if ((flags & use_disabled) || !(item->State & MF_DISABLED_)) {
+                result = by_position ? i : item->Id;
+                if (flags & go_into_popups) handle = item->Sub;
+            }
+            break;
+        }
+    }
+    return result;
 }
 
 USER32_API BOOL RemoveMenu(HMENU menu,UINT id,UINT flags)
@@ -567,9 +657,51 @@ static void sv_user_forget_window(HWND hwnd)
             const WCHAR *name = g_sv_windows[i].Props[j].Name;
             if (!IS_INTRESOURCE(name)) HeapFree(GetProcessHeap(), 0, (void *)name);
         }
+        if (g_sv_windows[i].ThemeNames) HeapFree(GetProcessHeap(),0,g_sv_windows[i].ThemeNames);
+        void *store = g_sv_windows[i].PropertyStore;
+        void (*release)(void *) = g_sv_windows[i].ReleaseStore;
         g_sv_windows[i]=(SV_USER_WINDOW_STATE){0};
+        if (store) release(store);
         if(sv_menu(owned))DestroyMenu(owned);
         if(sv_menu(system))DestroyMenu(system);
         return;
     }
+}
+
+static void copy_menu_properties(SV_MENU_PROPERTIES *dst, const SV_MENU_PROPERTIES *src, DWORD mask)
+{
+    if (mask & 1) dst->max_height = src->max_height;
+    if (mask & 2) dst->background = src->background;
+    if (mask & 4) dst->help = src->help;
+    if (mask & 8) dst->data = src->data;
+    if (mask & 16) dst->style = src->style;
+}
+
+USER32_API BOOL GetMenuInfo(HMENU handle, SV_MENU_PROPERTIES *info)
+{
+    SV_USER_MENU *menu = sv_menu(handle);
+    if (!menu || !info || info->size != sizeof(*info)) return FALSE;
+    copy_menu_properties(info, &menu->properties, info->mask);
+    return TRUE;
+}
+
+USER32_API BOOL SetMenuInfo(HMENU handle, const SV_MENU_PROPERTIES *info)
+{
+    SV_USER_MENU *menu = sv_menu(handle);
+    if (!menu || !info || info->size != sizeof(*info)) return FALSE;
+    SV_USER_MENU *queue[SV_MENU_MAX] = {menu};
+    UINT count = 1;
+    for (UINT i = 0; i < count; ++i) {
+        menu = queue[i];
+        copy_menu_properties(&menu->properties, info, info->mask);
+        if (!(info->mask & 0x80000000u)) break;
+        for (UINT j = 0; j < menu->Count; ++j) {
+            SV_USER_MENU *child = sv_menu(menu->Items[j].Sub);
+            if (!child) continue;
+            UINT k = 0;
+            while (k < count && queue[k] != child) ++k;
+            if (k == count && count < SV_MENU_MAX) queue[count++] = child;
+        }
+    }
+    return TRUE;
 }

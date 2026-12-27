@@ -67,21 +67,7 @@ GDI32_API BOOL OffsetViewportOrgEx(HDC dc, int dx, int dy, POINT *previous)
     return offset_origin(dc, dx, dy, previous, 0);
 }
 
-GDI32_API BOOL LPtoDP(HDC dc, POINT *points, int count)
-{
-    POINT origin;
-    if (count < 0 || (count && !points) || !SvNtGdiViewportOrigin(dc, 0, &origin, 2))
-        return FALSE;
-    const LONG min = -(1L << 26);
-    const LONG max = (1L << 26) - 1;
-    for (int i = 0; i < count; i++) {
-        INT64 x = (INT64)points[i].x + origin.x;
-        INT64 y = (INT64)points[i].y + origin.y;
-        if (x < min || x > max || y < min || y > max) return FALSE;
-        points[i] = (POINT){(LONG)x, (LONG)y};
-    }
-    return TRUE;
-}
+#include "GdiTransforms.inc"
 
 static BOOL fixed_dc_extents(HDC dc, SIZE *previous)
 {

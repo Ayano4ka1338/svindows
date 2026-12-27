@@ -11,6 +11,10 @@ __declspec(dllimport) void Sleep(DWORD milliseconds);
 __declspec(dllimport) UINT64 NtUserCallOneParam(UINT64 value, UINT64 routine);
 __declspec(dllimport) UINT64 NtUserGetProcessWindowStation(void);
 __declspec(dllimport) UINT64 NtUserOpenDesktop(const WCHAR *, DWORD, BOOL, DWORD);
+__declspec(dllimport) UINT64 NtUserGetCaretBlinkTime(void);
+__declspec(dllimport) UINT64 SvNtUserSetShellHookWindow(HWND, BOOL);
+__declspec(dllimport) UINT64 SvNtUserFlashTaskbar(HWND);
+__declspec(dllimport) UINT64 SvNtUserLastInputTime(void);
 __declspec(dllimport) UINT64 NtUserCloseDesktop(HANDLE);
 __declspec(dllimport) UINT64 NtUserGetObjectInformation(HANDLE, int, void *, DWORD, DWORD *);
 
@@ -18,8 +22,67 @@ USER32_API HANDLE GetProcessWindowStation(void)
 { return (HANDLE)(UINT_PTR)NtUserGetProcessWindowStation(); }
 USER32_API HANDLE OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inherit, DWORD access)
 { return (HANDLE)(UINT_PTR)NtUserOpenDesktop(name, flags, inherit, access); }
+USER32_API HANDLE OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access)
+{
+    /* WinSta0 has one desktop, which always receives input. */
+    return OpenDesktopW(L"Default", flags, inherit, access);
+}
 USER32_API BOOL CloseDesktop(HANDLE desktop)
 { return NtUserCloseDesktop(desktop) != 0; }
+
+USER32_API UINT GetCaretBlinkTime(void)
+{
+    return (UINT)NtUserGetCaretBlinkTime();
+}
+
+USER32_API BOOL RegisterShellHookWindow(HWND window)
+{
+    return SvNtUserSetShellHookWindow(window, TRUE) != 0;
+}
+
+USER32_API BOOL DeregisterShellHookWindow(HWND window)
+{
+    return SvNtUserSetShellHookWindow(window, FALSE) != 0;
+}
+
+typedef struct {
+    UINT Size;
+    HWND Window;
+    DWORD Flags;
+    UINT Count;
+    DWORD Timeout;
+} SV_FLASHWINFO;
+
+typedef struct {
+    UINT Size;
+    DWORD Time;
+} SV_LASTINPUTINFO;
+
+USER32_API BOOL GetLastInputInfo(SV_LASTINPUTINFO *info)
+{
+    if (!info || info->Size != sizeof(*info)) {
+        SetLastError(87);
+        return FALSE;
+    }
+    info->Time = (DWORD)SvNtUserLastInputTime();
+    return TRUE;
+}
+
+USER32_API BOOL FlashWindowEx(const SV_FLASHWINFO *info)
+{
+    if (!info || info->Size != sizeof(*info) || (info->Flags & ~0x0fu)) {
+        SetLastError(87);
+        return FALSE;
+    }
+    if (!IsWindow(info->Window)) {
+        SetLastError(1400);
+        return FALSE;
+    }
+    /* A taskbar notification requests attention from the shell. Caption
+       drawing and timed repetitions are not handled by this API yet. */
+    if (info->Flags & 2u) SvNtUserFlashTaskbar(info->Window);
+    return GetForegroundWindow() == info->Window;
+}
 USER32_API BOOL GetUserObjectInformationW(HANDLE object, int index, void *info,
     DWORD bytes, DWORD *needed)
 { return NtUserGetObjectInformation(object, index, info, bytes, needed) != 0; }
@@ -62,6 +125,50 @@ USER32_API BOOL AllowSetForegroundWindow(DWORD pid)
     return TRUE;
 }
 
+USER32_API BOOL LockSetForegroundWindow(UINT command)
+{
+    if (command != 1 /* LSFW_LOCK */ && command != 2 /* LSFW_UNLOCK */) {
+        SetLastError(87); /* ERROR_INVALID_PARAMETER */
+        return FALSE;
+    }
+
+    /* As in Wine, acknowledge requests while foreground locking is absent. */
+    return TRUE;
+}
+
+USER32_API BOOL ShutdownBlockReasonCreate(HWND window, const WCHAR *reason)
+{
+    DWORD thread = GetWindowThreadProcessId(window, NULL);
+    if (!thread) {
+        SetLastError(1400); /* ERROR_INVALID_WINDOW_HANDLE */
+        return FALSE;
+    }
+    if (thread != GetCurrentThreadId()) {
+        SetLastError(5); /* ERROR_ACCESS_DENIED */
+        return FALSE;
+    }
+    if (!reason) {
+        SetLastError(87); /* ERROR_INVALID_PARAMETER */
+        return FALSE;
+    }
+    SetLastError(50); /* No session shutdown coordinator. */
+    return FALSE;
+}
+
+USER32_API BOOL ExitWindowsEx(UINT flags, DWORD reason)
+{
+    (void)flags;
+    (void)reason;
+    SetLastError(50); /* No session shutdown coordinator. */
+    return FALSE;
+}
+
+USER32_API BOOL LockWorkStation(void)
+{
+    SetLastError(50); /* No workstation lock service. */
+    return FALSE;
+}
+
 USER32_API BOOL ShowWindowAsync(HWND window, int command)
 {
     if (!IsWindow(window)) { SetLastError(1400); return FALSE; }
@@ -78,6 +185,32 @@ USER32_API BOOL ShowWindowAsync(HWND window, int command)
     return FALSE;
 }
 
+USER32_API BOOL SendMessageCallbackW(HWND window, UINT message, WPARAM wparam,
+                                    LPARAM lparam,
+                                    void (*callback)(HWND, UINT, ULONG_PTR, LRESULT),
+                                    ULONG_PTR data)
+{
+    DWORD thread = GetWindowThreadProcessId(window, NULL);
+    if (!thread) {
+        SetLastError(1400); /* ERROR_INVALID_WINDOW_HANDLE */
+        return FALSE;
+    }
+    if (thread != GetCurrentThreadId()) {
+        /* The owner queue has no mechanism to return a completion. */
+        SetLastError(50); /* ERROR_NOT_SUPPORTED */
+        return FALSE;
+    }
+    LRESULT result = SendMessageW(window, message, wparam, lparam);
+    if (callback) callback(window, message, data, result);
+    return TRUE;
+}
+
+USER32_API BOOL SendNotifyMessageW(HWND window, UINT message, WPARAM wparam,
+                                  LPARAM lparam)
+{
+    return SendMessageCallbackW(window, message, wparam, lparam, NULL, 0);
+}
+
 USER32_API BOOL OpenIcon(HWND window)
 {
     if (!IsWindow(window)) { SetLastError(1400); return FALSE; }
@@ -92,8 +225,12 @@ USER32_API void SwitchToThisWindow(HWND window, BOOL alt_tab)
     SetForegroundWindow(window);
 }
 
+__declspec(dllimport) UINT64 SvNtUserGetShellWindow(void);
 USER32_API HWND GetShellWindow(void)
-{ return NULL; /* There is no Explorer shell window in this session. */ }
+{ return (HWND)(UINT_PTR)SvNtUserGetShellWindow(); }
+__declspec(dllimport) UINT64 SvNtUserSetShellWindow(HWND);
+USER32_API BOOL SetShellWindow(HWND window)
+{ return SvNtUserSetShellWindow(window) != 0; }
 USER32_API HWND GhostWindowFromHungWindow(HWND window)
 { (void)window; return NULL; /* No ghost-window service is active. */ }
 USER32_API HWND HungWindowFromGhostWindow(HWND window)

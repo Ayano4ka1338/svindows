@@ -7,16 +7,21 @@ EXPORTS
     TaskDialogIndirect @345
     InitCommonControls @17
     ImageList_Draw
+    ImageList_SetOverlayImage
     ImageList_GetImageCount
+    ImageList_GetIconSize
     ImageList_Remove
     ImageList_ReplaceIcon
     PropertySheetW
     CreatePropertySheetPageW
-    LoadIconWithScaleDown @381 NONAME
+    LoadIconWithScaleDown @381
     Str_SetPtrW @236
     DPA_Destroy @329
     DPA_Create @328
-    DPA_GetPtr @331
+    DPA_Clone @331
+    DPA_GetPtr @332
+    DPA_EnumCallback @385
+    DPA_DestroyCallback @386
     DPA_DeletePtr @336
     DPA_InsertPtr @334
     DPA_DeleteAllPtrs @337
@@ -24,3 +29,19 @@ EXPORTS
     DPA_CreateEx @340
     GetEffectiveClientRect @4
     MenuHelp @2
+    DSA_Create @320
+    DSA_Destroy @321
+    DSA_GetItem @322
+    DSA_GetItemPtr @323
+    DSA_InsertItem @324
+    DSA_SetItem @325
+    DSA_DeleteItem @326
+    DSA_DeleteAllItems @327
+    DSA_EnumCallback @387
+    DSA_DestroyCallback @388
+    DPA_Grow @330
+    DPA_GetPtrIndex @333
+    DPA_SetPtr @335
+    DPA_Search @339
+    GetWindowSubclass @411
+    RemoveWindowSubclass @412

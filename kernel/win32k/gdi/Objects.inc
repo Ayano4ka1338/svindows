@@ -73,7 +73,8 @@ typedef struct _W32K_SAVED_DC {
     W32K_CLIP_RECT AppClip;
     BOOLEAN HasAppClip;
     UINT64 Brush, Pen, Font, Bitmap;
-    UINT8 Attr[0x60 - DCATTR_CRBACKGND];
+    /* Includes graphics mode and world transform at 0x60..0x7f. */
+    UINT8 Attr[0x80 - DCATTR_CRBACKGND];
 } W32K_SAVED_DC;
 
 typedef struct _W32K_DC {

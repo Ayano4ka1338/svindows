@@ -686,6 +686,14 @@ GDI32_API int GetClipBox(HDC dc, RECT *bounds)
     return bounds ? (int)SvNtGdiClipRect(dc, 2, bounds) : 0;
 }
 
+__declspec(dllexport) BOOL SvGdiUpdateLayer(HANDLE window, HDC source, int x, int y,
+                                            DWORD blend, BOOL keyed, COLORREF key)
+{
+    __declspec(dllimport) UINT64 SvNtUserUpdateLayeredWindow(HANDLE,HDC,int,int,DWORD,BOOL,COLORREF);
+    sv_flush_dib(source);
+    return SvNtUserUpdateLayeredWindow(window,source,x,y,blend,keyed,key) != 0;
+}
+
 GDI32_API BOOL GdiAlphaBlend(HDC destination, int x, int y, int width,
                              int height, HDC source, int source_x,
                              int source_y, int source_width,
@@ -1104,8 +1112,11 @@ GDI32_API HGDIOBJ SelectObject(HDC hdc, HGDIOBJ object)
     }
     case SV_GDI_TYPE_PEN:
         return (HGDIOBJ)(ULONG_PTR)NtGdiSelectPen(hdc, (HPEN)object);
-    case SV_GDI_TYPE_FONT:
-        return (HGDIOBJ)(ULONG_PTR)NtGdiSelectFont(hdc, (HFONT)object);
+    case SV_GDI_TYPE_FONT: {
+        if (!dc_attr(hdc)) return NULL;
+        HGDIOBJ previous = (HGDIOBJ)(ULONG_PTR)NtGdiSelectFont(hdc, (HFONT)object);
+        return previous ? previous : GetStockObject(SYSTEM_FONT);
+    }
     case SV_GDI_TYPE_BITMAP:
     {
         HGDIOBJ previous=(HGDIOBJ)(ULONG_PTR)NtGdiSelectBitmap(hdc,(HBITMAP)object);
@@ -1135,7 +1146,10 @@ GDI32_API HGDIOBJ GetCurrentObject(HDC dc, UINT type)
     case 7: native_type = SV_GDI_TYPE_BITMAP; break; /* OBJ_BITMAP */
     default: RtlSetLastWin32Error(87); return NULL;
     }
-    return (HGDIOBJ)(ULONG_PTR)NtGdiGetDCObject(dc, (int)native_type);
+    HGDIOBJ selected = (HGDIOBJ)(ULONG_PTR)NtGdiGetDCObject(dc, (int)native_type);
+    if (!selected && native_type == SV_GDI_TYPE_FONT && dc_attr(dc))
+        return GetStockObject(SYSTEM_FONT);
+    return selected;
 }
 
 /* Stock objects this DLL materialised, so DeleteObject can leave them alone

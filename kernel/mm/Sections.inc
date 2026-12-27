@@ -18,6 +18,8 @@ static POBJECT_TYPE g_section_type;
 static void MiDeleteSection(POBJECT object)
 {
     MM_SECTION *section = (MM_SECTION *)object;
+    if (!section->Pages)
+        return;
     for (UINT64 i = 0; i < section->PageCount; ++i)
         if (section->Pages[i] != MM_INVALID_PHYS)
             MmFreePages(section->Pages[i], 1);
@@ -151,7 +153,7 @@ static UINT64 NtMapViewOfSection(UINT64 *a)
 {
     /* The current address space is required until remote-process mapping is
      * implemented. NtCurrentProcess is the -1 pseudo handle. */
-    if (a[1] != ~(UINT64)0 || a[3] || a[4] || a[7] > 2 || a[8])
+    if (a[1] != ~(UINT64)0 || a[3] || a[4] || (ULONG)a[7] > 2 || (ULONG)a[8])
         return (UINT64)STATUS_NOT_SUPPORTED;
     PVOID *base_ptr = (PVOID *)a[2];
     SIZE_T *size_ptr = (SIZE_T *)a[6];
@@ -169,14 +171,17 @@ static UINT64 NtMapViewOfSection(UINT64 *a)
         return (UINT64)STATUS_INVALID_PAGE_PROTECTION;
     if (!g_section_type)
         return (UINT64)STATUS_INVALID_HANDLE;
+    BOOLEAN wants_write = (BOOLEAN)(MiProtectionFlags(protect) & PTE_WRITE);
+    BOOLEAN wants_execute = (BOOLEAN)(!(MiProtectionFlags(protect) & PTE_NX));
+    ACCESS_MASK access = SECTION_MAP_READ_LOCAL;
+    if (wants_write) access |= SECTION_MAP_WRITE_LOCAL;
+    if (wants_execute) access |= SECTION_MAP_EXEC_LOCAL;
     POBJECT object;
-    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)a[0], 0,
+    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)a[0], access,
                                                  g_section_type, &object);
     if (!NT_SUCCESS(status)) return (UINT64)status;
     MM_SECTION *section = (MM_SECTION *)object;
-    BOOLEAN wants_write = (BOOLEAN)(MiProtectionFlags(protect) & PTE_WRITE);
     BOOLEAN allows_write = (BOOLEAN)(MiProtectionFlags(section->Protection) & PTE_WRITE);
-    BOOLEAN wants_execute = (BOOLEAN)(!(MiProtectionFlags(protect) & PTE_NX));
     BOOLEAN allows_execute = (BOOLEAN)(!(MiProtectionFlags(section->Protection) & PTE_NX));
     if ((wants_write && !allows_write) ||
         (wants_execute && !allows_execute)) {

@@ -1,4 +1,6 @@
 #include "Uxtheme.h"
+__declspec(dllimport) HANDLE GetModuleHandleW(const WCHAR *);
+__declspec(dllimport) void *GetProcAddress(HANDLE, const char *);
 
 /* Theme handles own only a class identity. Painting is shared by every
  * process using the standard controls; applications do not carry a theme or
@@ -6,7 +8,7 @@
 __declspec(dllimport) HANDLE GetProcessHeap(void);
 __declspec(dllimport) void *HeapAlloc(HANDLE heap, DWORD flags, ULONG_PTR size);
 __declspec(dllimport) BOOL HeapFree(HANDLE heap, DWORD flags, void *pointer);
-typedef struct THEME { struct THEME *next; int kind; } THEME;
+typedef struct THEME { struct THEME *next; void *window; int kind; } THEME;
 static THEME *themes;
 static unsigned theme_lock;
 static void lock(void) { while (__atomic_exchange_n(&theme_lock, 1, __ATOMIC_ACQUIRE)) {} }
@@ -32,12 +34,18 @@ static int kind(HTHEME handle)
 }
 UXTHEME_API HTHEME OpenThemeData(void *hwnd, const WCHAR *name)
 {
-    (void)hwnd;
+    WCHAR classes[256];
+    if (hwnd) {
+        HANDLE user = GetModuleHandleW(L"user32.dll");
+        BOOL (*get)(void *,WCHAR *) = user ? GetProcAddress(user,"SvGetThemeClasses") : NULL;
+        if (get && get(hwnd,classes)) name = classes;
+    }
     if (!name || !*name) return NULL;
     int id = equal(name, L"BUTTON") ? 1 : equal(name, L"EDIT") ? 2 :
              equal(name, L"STATIC") ? 3 : 4;
     THEME *theme = HeapAlloc(GetProcessHeap(), 0, sizeof(*theme));
     if (!theme) return NULL;
+    theme->window = hwnd;
     theme->kind = id;
     lock(); theme->next = themes; themes = theme; unlock();
     return theme;
@@ -252,15 +260,16 @@ UXTHEME_API HRESULT DrawThemeBackgroundEx(HTHEME theme, HDC dc, int part,
 UXTHEME_API HRESULT SetWindowTheme(void *window, const WCHAR *application,
                                     const WCHAR *classes)
 {
-    (void)window;
-    /* Themes currently select their renderer through OpenThemeData's class
-     * argument. Per-window renderer overrides need window-manager storage. */
-    if (!application && !classes) return S_OK;
-    return (HRESULT)0x80004001u; /* E_NOTIMPL */
+    if (!window) return E_HANDLE;
+    HANDLE user = GetModuleHandleW(L"user32.dll");
+    BOOL (*set)(void *,const WCHAR *,const WCHAR *) =
+        user ? GetProcAddress(user,"SvSetThemeNames") : NULL;
+    return set && set(window,application,classes) ? S_OK : E_HANDLE;
 }
 
 typedef struct {
     HDC target, memory;
+    int format;
     HBITMAP bitmap;
     RECT rect;
     void *bits;
@@ -295,6 +304,7 @@ UXTHEME_API HANDLE BeginBufferedPaint(HDC target, const RECT *rect, int format,
         return NULL;
     PAINT_BUFFER *buffer = HeapAlloc(GetProcessHeap(), 8, sizeof(*buffer));
     if (!buffer) return NULL;
+    buffer->format = format;
     buffer->target = target;
     buffer->rect = *rect;
     buffer->memory = CreateCompatibleDC(target);
@@ -344,4 +354,164 @@ UXTHEME_API HRESULT EndBufferedPaint(PAINT_BUFFER *buffer, BOOL update)
     DeleteObject(buffer->bitmap);
     HeapFree(GetProcessHeap(), 0, buffer);
     return ok ? S_OK : (HRESULT)0x80004005u;
+}
+
+UXTHEME_API HTHEME GetWindowTheme(void *window)
+{
+    if (!window) return NULL;
+    lock();
+    THEME *t = themes;
+    while (t && t->window != window) t = t->next;
+    unlock();
+    return t;
+}
+
+UXTHEME_API BOOL IsCompositionActive(void)
+{ return FALSE; /* DwmIsCompositionEnabled reports the same state. */ }
+
+UXTHEME_API BOOL IsThemePartDefined(HTHEME theme, int part, int state)
+{
+    int id = kind(theme);
+    if (!id || part < 0 || state < 0) return FALSE;
+    if (!part) return TRUE;
+    if (id == 1) return part == BP_PUSHBUTTON || part == BP_RADIOBUTTON || part == BP_CHECKBOX;
+    if (id == 2) return part == EP_EDITTEXT || part == EP_EDITBORDER_NOSCROLL;
+    return id == 3 || id == 4;
+}
+
+UXTHEME_API HRESULT GetThemeBackgroundExtent(HTHEME theme, HDC dc, int part, int state,
+                                             const RECT *content, RECT *extent)
+{
+    (void)dc; (void)part; (void)state;
+    if (!kind(theme)) return E_HANDLE;
+    if (!content || !extent || content->left < -2147483646 || content->top < -2147483646 ||
+        content->right > 2147483645 || content->bottom > 2147483645) return E_INVALIDARG;
+    *extent = (RECT){content->left - 2, content->top - 2, content->right + 2, content->bottom + 2};
+    return S_OK;
+}
+
+UXTHEME_API HRESULT GetThemeBackgroundRegion(HTHEME theme, HDC dc, int part, int state,
+                                             const RECT *bounds, HRGN *out)
+{
+    (void)dc; (void)part; (void)state;
+    if (!out || !bounds) return E_INVALIDARG;
+    *out = NULL;
+    if (!kind(theme)) return E_HANDLE;
+    *out = CreateRectRgnIndirect(bounds);
+    return *out ? S_OK : (HRESULT)0x8007000eu;
+}
+
+#define THEME_PROPERTY_ABSENT ((HRESULT)0x80070490u)
+UXTHEME_API HRESULT GetThemeBool(HTHEME theme, int part, int state, int property, BOOL *out)
+{
+    (void)part; (void)state;
+    if (!kind(theme)) return E_HANDLE;
+    if (!out) return E_INVALIDARG;
+    if (property == 2201 || property == 2203) { *out = FALSE; return S_OK; }
+    return THEME_PROPERTY_ABSENT;
+}
+
+UXTHEME_API HRESULT GetThemeMetric(HTHEME theme, HDC dc, int part, int state,
+                                    int property, int *out)
+{
+    (void)dc; (void)part; (void)state;
+    int id = kind(theme);
+    if (!id) return E_HANDLE;
+    if (!out) return E_INVALIDARG;
+    if (property != 2403) return THEME_PROPERTY_ABSENT; /* TMT_BORDERSIZE */
+    *out = id == 3 ? 0 : 1;
+    return S_OK;
+}
+
+UXTHEME_API HRESULT GetThemeRect(HTHEME theme, int part, int state, int property, RECT *out)
+{
+    (void)part; (void)state; (void)property;
+    if (!kind(theme)) return E_HANDLE;
+    if (!out) return E_INVALIDARG;
+    return THEME_PROPERTY_ABSENT; /* Renderer has no atlas rectangles. */
+}
+
+UXTHEME_API HRESULT DrawThemeText(HTHEME theme, HDC dc, int part, int state,
+                                  const WCHAR *text, int count, DWORD flags,
+                                  DWORD flags2, const RECT *rect)
+{
+    DTTOPTS opts = {0};
+    opts.size = sizeof(opts);
+    opts.flags = 1;
+    HRESULT hr = GetThemeColor(theme, part, state, TMT_TEXTCOLOR, &opts.text_color);
+    if (hr < 0) return hr;
+    if (flags2 & 1) opts.text_color = RGB(131,131,131);
+    return DrawThemeTextEx(theme, dc, part, state, text, count, flags, rect, &opts);
+}
+
+UXTHEME_API HRESULT BufferedPaintClear(PAINT_BUFFER *buffer, const RECT *area)
+{
+    if (!buffer) return E_HANDLE;
+    RECT r = buffer->rect;
+    if (area) {
+        if (area->left > r.left) r.left = area->left;
+        if (area->top > r.top) r.top = area->top;
+        if (area->right < r.right) r.right = area->right;
+        if (area->bottom < r.bottom) r.bottom = area->bottom;
+    }
+    if (r.left >= r.right || r.top >= r.bottom) return S_OK;
+    if (!buffer->bits)
+        return PatBlt(buffer->memory, r.left, r.top, r.right - r.left,
+                      r.bottom - r.top, 0x42 /* BLACKNESS */) ? S_OK : (HRESULT)0x80004005u;
+    int stride = buffer->rect.right - buffer->rect.left;
+    for (LONG y = r.top; y < r.bottom; ++y) {
+        int row = buffer->format == 1 ? buffer->rect.bottom - y - 1 : y - buffer->rect.top;
+        DWORD *pixels = (DWORD *)buffer->bits + row * stride;
+        for (LONG x = r.left; x < r.right; ++x) pixels[x - buffer->rect.left] = 0;
+    }
+    return S_OK;
+}
+
+/* USER32 and COMCTL32 import UXTHEME themselves. Resolve calls into those
+ * clients only after their DLLs have been initialized. */
+
+__declspec(dllimport) int SaveDC(HDC);
+__declspec(dllimport) BOOL RestoreDC(HDC, int);
+__declspec(dllimport) int IntersectClipRect(HDC, int, int, int, int);
+
+UXTHEME_API HRESULT DrawThemeIcon(HTHEME theme, HDC dc, int part, int state,
+                                  const RECT *rect, HANDLE list, int index)
+{
+    (void)part; (void)state;
+    if (!kind(theme)) return E_HANDLE;
+    if (!rect || !dc || !list) return E_INVALIDARG;
+    HANDLE module = GetModuleHandleW(L"comctl32.dll");
+    BOOL (*draw)(HANDLE,int,HDC,int,int,UINT) = module ? GetProcAddress(module, "ImageList_Draw") : NULL;
+    if (!draw) return E_NOTIMPL;
+    return draw(list, index, dc, rect->left, rect->top, 1) ? S_OK : (HRESULT)0x80004005u;
+}
+
+UXTHEME_API HRESULT DrawThemeParentBackground(void *window, HDC dc, const RECT *rect)
+{
+    if (!window || !dc) return E_INVALIDARG;
+    HANDLE user = GetModuleHandleW(L"user32.dll");
+    if (!user) return E_NOTIMPL;
+    void *(*parent_of)(void *) = GetProcAddress(user, "GetParent");
+    int (*map)(void *,void *,POINT *,UINT) = GetProcAddress(user, "MapWindowPoints");
+    long long (*send)(void *,UINT,ULONG_PTR,long long) = GetProcAddress(user, "SendMessageW");
+    if (!parent_of || !map || !send) return E_NOTIMPL;
+    void *parent = parent_of(window);
+    if (!parent) return 1;
+    POINT origin = {0,0};
+    map(parent, window, &origin, 1);
+    int saved = SaveDC(dc);
+    if (!saved) return E_HANDLE;
+    if (rect) IntersectClipRect(dc, rect->left, rect->top, rect->right, rect->bottom);
+    if (!SetViewportOrgEx(dc, origin.x, origin.y, NULL)) { RestoreDC(dc, saved); return E_HANDLE; }
+    send(parent, 0x14, (ULONG_PTR)dc, 0);
+    send(parent, 0x318, (ULONG_PTR)dc, 4); /* WM_PRINTCLIENT, PRF_CLIENT */
+    RestoreDC(dc, saved);
+    return S_OK;
+}
+
+/* Win7 Explorer queries a window before walking its root/owner chain.
+ * Svindows uses the window's live theme association for this predicate. */
+BOOL UxThemeWindowActive(void *window)
+{
+    return window && IsThemeActive() && GetWindowTheme(window) != NULL;
 }

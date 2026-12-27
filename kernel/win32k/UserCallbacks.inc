@@ -735,8 +735,12 @@ static UINT64 NtCallbackReturn(UINT64 *a)
     if (t->CallbackContinue == CB_CONT_CREATE_WMCREATE) {
         UINT16 slot = (UINT16)(t->CallbackWindow & 0xFFFF);
         if ((INT64)result == -1) {
-            KeLog("[user] WM_CREATE refused window %p\n",
-                    (void *)t->CallbackWindow);
+            USER_CLASS_LOCAL *cls = g_window_classes[slot];
+            char name[33] = {0};
+            for (UINT32 i = 0; cls && i < 32 && cls->Name[i]; ++i)
+                name[i] = cls->Name[i] < 128 ? (char)cls->Name[i] : '?';
+            KeLog("[user] WM_CREATE refused window %p class=%s proc=%p\n",
+                  (void *)t->CallbackWindow, name, (void *)KiWindowProcOf(t->CallbackWindow));
             /* A failed parent creation still tears down its controls through
              * their window procedures; CreateWindowEx must finally return NULL. */
             UINT64 hwnd = t->CallbackWindow, proc = KiWindowProcOf(hwnd);
@@ -747,6 +751,8 @@ static UINT64 NtCallbackReturn(UINT64 *a)
             return KiContinueDestroy(t, slot, root);
         }
         UINT64 created = t->CallbackWindow;
+        g_window_shell_ready[slot] = TRUE;
+        KiUserUpdateShellWindow(slot);
         KiFinishCallbackToCaller(t, created);
         return created;
     }
@@ -965,6 +971,8 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
         return 0; /* allocation/dispatch failure must not report successful creation */
     }
 
+    g_window_shell_ready[index] = TRUE;
+    KiUserUpdateShellWindow(index);
     return hwnd;
 }
 
@@ -1083,6 +1091,9 @@ static void KiUserDropOneWindow(UINT16 slot)
 {
     UINT64 handle = KiUserWindowHandle(slot);
     UINT32 owner = g_window_owner[slot];
+    g_window_shell_hook[slot] = FALSE;
+    g_window_shell_ready[slot] = FALSE;
+    KiUserUpdateShellWindow(slot);
     (void)W32kClearSharedHandle(g_window_process[slot], FALSE, slot);
     W32kScreenWindowDestroyed(slot);
     W32kCleanupWindowDc(g_window_process[slot], handle);
@@ -1090,6 +1101,9 @@ static void KiUserDropOneWindow(UINT16 slot)
         if (g_user_props[i].Used && g_user_props[i].Hwnd == handle)
             memset(&g_user_props[i], 0, sizeof(g_user_props[i]));
     g_window_destroying[slot] = FALSE;
+    UINT64 registered = handle;
+    __atomic_compare_exchange_n(&g_user_shell_hwnd, &registered, 0, FALSE,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     g_window_owner[slot] = 0;
     g_window_process[slot] = NULL;
     g_window_update[slot] = 0;

@@ -405,7 +405,7 @@ static UINT64 KiWindowProcOf(UINT64 hwnd);
 static UINT64 NtUserGetWindowLong(UINT64 *a)
 {
     UINT16 slot = (UINT16)(a[0] & 0xffff);
-    if (!KiUserWindowValid(a[0], TRUE)) return 0;
+    if (!KiUserWindowValid(a[0], (INT32)a[1] == -4)) return 0;
     if ((INT32)a[1] == -4) return KiWindowProcOf(a[0]);
     if ((INT32)a[1] == -16) return W32kWindowStyle(slot);
     if ((INT32)a[1] == -20) return W32kWindowExStyle(slot);

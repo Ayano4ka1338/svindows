@@ -59,15 +59,6 @@ static int class_kind(const WCHAR *name)
 {
     const WCHAR *names[] = {L"BUTTON", L"EDIT", L"STATIC", L"COMBOBOX", L"SCROLLBAR"};
     if (IS_INTRESOURCE(name)) return 0;
-    static const WCHAR tooltip[] = L"tooltips_class32";
-    unsigned ti = 0;
-    for (;; ++ti) {
-        WCHAR a=name[ti], b=tooltip[ti];
-        if(a>='A'&&a<='Z')a+=32;
-        if(b>='A'&&b<='Z')b+=32;
-        if(a!=b)break;
-        if(!a)return SV_STATIC;
-    }
     for (int k = 0; k < sizeof(names) / sizeof(names[0]); ++k) {
         unsigned i = 0;
         for (;; ++i) {
@@ -90,7 +81,8 @@ static LRESULT ControlWndProc(int kind, HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         UINT type = (UINT)cs->style & 15;
         if (kind == SV_BUTTON && type != BS_PUSHBUTTON && type != BS_DEFPUSHBUTTON &&
             type != BS_CHECKBOX && type != BS_AUTOCHECKBOX && type != BS_RADIOBUTTON &&
-            type != BS_GROUPBOX && type != BS_AUTORADIOBUTTON && type != BS_OWNERDRAW) return FALSE;
+            type != BS_GROUPBOX && type != BS_AUTORADIOBUTTON &&
+            type != BS_SPLITBUTTON && type != BS_DEFSPLITBUTTON && type != BS_OWNERDRAW) return FALSE;
         if(kind==SV_COMBO&&((cs->style&3)!=3||(cs->style&0x30)))return FALSE;
         if (kind == SV_EDIT && (cs->style & ES_PASSWORD)) return FALSE;
         if (kind == SV_STATIC && type != SS_LEFT && type != SS_CENTER &&
@@ -185,7 +177,8 @@ static int register_common_control(const WCHAR *name)
     static const struct {const WCHAR *name;DWORD flag;} classes[]={
         {L"SysDateTimePick32",0x100},{L"SysMonthCal32",0x100},{L"msctls_updown32",0x10},
         {L"msctls_progress32",0x2000},{L"msctls_statusbar32",4},{L"msctls_trackbar32",4},
-        {L"SysTabControl32",8},{L"SysListView32",1},{L"ToolbarWindow32",0x400}
+        {L"SysTabControl32",8},{L"SysListView32",1},{L"ToolbarWindow32",0x400},{L"ReBarWindow32",0x400},{L"SysLink",0x8000},{L"SysPager",0x1000},
+        {L"tooltips_class32",4}
     };
     for(UINT i=0;i<sizeof(classes)/sizeof(classes[0]);i++){
         UINT j=0;while(name[j]&&classes[i].name[j]){

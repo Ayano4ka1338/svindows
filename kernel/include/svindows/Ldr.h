@@ -78,6 +78,7 @@ void LdrBuildProcessModuleList(struct _PEB *peb, UINT64 ldr_va, UINT64 ldr_size)
 /* Load a DLL by name at runtime and link it into PEB->Ldr; returns the load
  * base (0 on failure). Backs kernel32's LoadLibraryA. */
 UINT64 LdrLoadLibrary(const char *name);
+UINT64 LdrLoadResourceImage(const char *name);
 
 /* If @addr falls inside a loaded module's image, report the module's cache
  * name and base (for user-stack symbolization in diagnostics). */

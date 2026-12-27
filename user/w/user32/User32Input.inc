@@ -26,8 +26,6 @@ USER32_API HCURSOR LoadCursorW(HINSTANCE instance, const WCHAR *name)
     resource.buffer = name;
     return (HCURSOR)(UINT_PTR)NtUserFindExistingCursorIcon(instance, &resource, NULL);
 }
-USER32_API BOOL DestroyCursor(HCURSOR cursor)
-{ return cursor && NtUserDestroyCursor(cursor)!=0; }
 
 USER32_API HCURSOR SetCursor(HCURSOR cursor)
 {
@@ -434,4 +432,30 @@ USER32_API BOOL GetTouchInputInfo(HANDLE input, UINT count,
 {
     (void)count; (void)contacts; (void)size; (void)input;
     SetLastError(6); return FALSE;
+}
+
+USER32_API BOOL CallMsgFilterW(MSG *message, int code)
+{
+    if (!message || __atomic_load_n(&msgfilter_hook.State, __ATOMIC_ACQUIRE) != 2)
+        return FALSE;
+    SV_CBT_PROC hook = (SV_CBT_PROC)TlsGetValue(msgfilter_hook.Slot);
+    return hook && hook(code, 0, (LPARAM)message) != 0;
+}
+
+USER32_API BOOL GetGestureInfo(HANDLE gesture, void *info)
+{
+    /* No touch input driver publishes HGESTUREINFO handles yet. */
+    SetLastError(gesture && !info ? 87 : 6);
+    return FALSE;
+}
+
+USER32_API BOOL CloseGestureInfoHandle(HANDLE gesture)
+{ (void)gesture; SetLastError(6); return FALSE; }
+
+USER32_API BOOL AttachThreadInput(DWORD from, DWORD to, BOOL attach)
+{
+    (void)attach;
+    /* Queues are still owned by individual kernel threads. */
+    SetLastError(!from || !to || from == to ? 87 : 50);
+    return FALSE;
 }

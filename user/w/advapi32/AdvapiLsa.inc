@@ -203,3 +203,38 @@ __declspec(dllexport) NTSTATUS LsaLookupSids(HANDLE policy, DWORD count,
     return mapped == count ? 0 :
            mapped ? (NTSTATUS)0x00000107u : (NTSTATUS)0xC0000073u;
 }
+
+/* Resolve both name APIs through the same SID table as LsaLookupSids. */
+__declspec(dllexport) int SvQueryAccountName(WCHAR *buffer, DWORD *count, int format)
+{
+    static const WCHAR *domains[] = {L"WORLD",L"NT AUTHORITY",L"BUILTIN",L"SVINDOWS"};
+    if (!count) { SetLastError(87); return 0; }
+    if (format != -1 && format != 2 && format != 3) { SetLastError(1332); return 0; }
+    HANDLE token;
+    if (!OpenProcessToken((HANDLE)-1, 8, &token)) return 0;
+    union { void *sid; BYTE data[128]; } user;
+    DWORD bytes, use, domain;
+    int ok = GetTokenInformation(token, 1, user.data, sizeof(user.data), &bytes);
+    NtClose(token);
+    if (!ok) return 0;
+    const WCHAR *name;
+    if (!lsa_classify(user.sid, &name, &use, &domain)) { SetLastError(1332); return 0; }
+    const WCHAR *prefix = domains[domain];
+    unsigned size = wide_len(name) + 1;
+    if (format == 2) size += wide_len(prefix) + 1;
+    if (!buffer || *count < size) {
+        *count = size;
+        SetLastError(format < 0 ? 122 : 234);
+        return 0;
+    }
+    if (format == 2) {
+        while (*prefix) *buffer++ = *prefix++;
+        *buffer++ = '\\';
+    }
+    while (*name) *buffer++ = *name++;
+    *buffer = 0;
+    *count = size - (format >= 0);
+    return 1;
+}
+__declspec(dllexport) int GetUserNameW(WCHAR *buffer, DWORD *count)
+{ return SvQueryAccountName(buffer, count, -1); }

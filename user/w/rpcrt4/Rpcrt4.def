@@ -25,3 +25,9 @@ EXPORTS
     NdrDllRegisterProxy
     IUnknown_AddRef_Proxy
     IUnknown_QueryInterface_Proxy
+    RpcStringBindingComposeW
+    RpcBindingFromStringBindingW
+    RpcBindingFree
+    RpcBindingSetAuthInfoExW
+    I_RpcExceptionFilter
+    NdrClientCall3

@@ -420,6 +420,13 @@ SYSCALL_STUB SvNtGdiClipRect,        0x1F0F
 SYSCALL_STUB SvNtUserIsIconic,      0x1F10
 SYSCALL_STUB SvNtUserCreateIconHandle, 0x1F11
 SYSCALL_STUB SvNtUserDestroyIcon,   0x1F12
+SYSCALL_STUB SvNtUserGetShellWindow, 0x1F35
+SYSCALL_STUB SvNtUserSetShellWindow, 0x1F37
+SYSCALL_STUB SvNtLoadResourceImage, 0x1F38
+SYSCALL_STUB SvNtUserAppBar, 0x1F39
+SYSCALL_STUB SvNtUserGetQueueStatus, 0x1F3A
+SYSCALL_STUB SvNtUserSetForegroundWindow, 0x1F3B
+SYSCALL_STUB SvNtUserUpdateLayeredWindow, 0x1F3C
 SYSCALL_STUB SvNtUserGetDesktopWindow, 0x1F13
 SYSCALL_STUB SvNtUserSetCursorPos,  0x1F14
 SYSCALL_STUB SvNtUserGetMessagePos, 0x1F15
@@ -547,6 +554,7 @@ SYSCALL_STUB NtUserSetThreadDesktop, 0x1093
 SYSCALL_STUB NtUserCallOneParam, 0x1005
 SYSCALL_STUB NtUserGetProcessWindowStation, 0x1025
 SYSCALL_STUB NtUserOpenDesktop, 0x10A9
+SYSCALL_STUB NtUserGetCaretBlinkTime, 0x10F5
 SYSCALL_STUB NtUserCloseDesktop, 0x10A8
 SYSCALL_STUB NtUserGetObjectInformation, 0x106E
 SYSCALL_STUB SvNtUserEnumDesktopWindows, 0x1F1C
@@ -569,6 +577,12 @@ SYSCALL_STUB SvNtUserGetKeyboardState,          0x1F2C
 SYSCALL_STUB SvNtUserGetMessageTime,            0x1F2D
 SYSCALL_STUB SvNtUserGetCapture,                0x1F2E
 SYSCALL_STUB SvNtUserDoubleClickTime,           0x1F2F
+SYSCALL_STUB SvNtUserSetShellHookWindow,         0x1F30
+SYSCALL_STUB SvNtUserFlashTaskbar,               0x1F31
+SYSCALL_STUB SvNtUserLayeredAttributes,          0x1F32
+SYSCALL_STUB SvNtUserLastInputTime,              0x1F33
+SYSCALL_STUB SvNtQueryDiskSpace,                 0x1F36
+SYSCALL_STUB SvNtShellGlobalCounter,             0x1F34
 SYSCALL_STUB SvNtQueryThreadExitStatus, 0x1F19
 SYSCALL_STUB SvNtReadProcessMemory, 0x1F1A
 SYSCALL_STUB NtGdiGetDCObject, 0x1038

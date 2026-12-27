@@ -229,3 +229,74 @@ __declspec(dllexport) HRESULT InitPropVariantFromPropVariantVectorElem(
     }
     return DISP_E_TYPEMISMATCH;
 }
+
+extern HRESULT PropVariantClear(PROPVARIANT *);
+extern void *CoTaskMemAlloc(size_t);
+#define VT_BSTR 8
+#define E_OUTOFMEMORY ((HRESULT)0x8007000eu)
+
+HRESULT PropVariantToInt64(const PROPVARIANT *pv, int64_t *out)
+{
+    if (!pv || !out) return E_INVALIDARG;
+    if (pv->vt == VT_UI8 && pv->value.u64 > INT64_MAX) return (HRESULT)0x8002000au;
+    return pv_i64(pv, out) ? S_OK : DISP_E_TYPEMISMATCH;
+}
+
+HRESULT PropVariantToUInt64(const PROPVARIANT *pv, uint64_t *out)
+{
+    if (!pv || !out) return E_INVALIDARG;
+    if (pv->vt == VT_UI8) { *out = pv->value.u64; return S_OK; }
+    int64_t value;
+    if (!pv_i64(pv, &value)) return DISP_E_TYPEMISMATCH;
+    if (value < 0) return (HRESULT)0x8002000au;
+    *out = (uint64_t)value;
+    return S_OK;
+}
+
+BOOL VariantToBooleanWithDefault(const PROPVARIANT *pv, BOOL fallback)
+{
+    BOOL value;
+    return PropVariantToBoolean(pv, &value) == S_OK ? value : fallback;
+}
+
+LONG VariantToInt32WithDefault(const PROPVARIANT *pv, LONG fallback)
+{ return PropVariantToInt32WithDefault(pv, fallback); }
+
+PCWSTR VariantToStringWithDefault(const PROPVARIANT *pv, PCWSTR fallback)
+{ return pv && pv->vt == VT_BSTR && pv->value.ptr ? pv->value.ptr : fallback; }
+
+HRESULT PropVariantToStringAlloc(const PROPVARIANT *pv, PWSTR *out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (!pv) return E_INVALIDARG;
+    uint16_t number[24];
+    PCWSTR source;
+    if (pv->vt == VT_BSTR || pv->vt == VT_LPWSTR) source = pv->value.ptr;
+    else if (pv->vt == VT_EMPTY) source = NULL;
+    else if (pv->vt == VT_BOOL) source = (PCWSTR)((int16_t)pv->value.i64 ? L"True" : L"False");
+    else {
+        int64_t value;
+        if (!pv_i64(pv, &value)) return DISP_E_TYPEMISMATCH;
+        int negative = pv->vt != VT_UI8 && value < 0;
+        uint64_t magnitude = negative ? 0 - (uint64_t)value : (uint64_t)value;
+        unsigned n = 23;
+        number[n] = 0;
+        do { number[--n] = '0' + magnitude % 10; magnitude /= 10; } while (magnitude);
+        if (negative) number[--n] = '-';
+        source = number + n;
+    }
+    size_t length = 0;
+    while (source && source[length]) ++length;
+    PWSTR copy = CoTaskMemAlloc((length + 1) * sizeof(*copy));
+    if (!copy) return E_OUTOFMEMORY;
+    for (size_t i = 0; i < length; ++i) copy[i] = source[i];
+    copy[length] = 0;
+    *out = copy;
+    return S_OK;
+}
+
+HRESULT VariantToStringAlloc(const PROPVARIANT *pv, PWSTR *out)
+{ return PropVariantToStringAlloc(pv, out); }
+
+#include "PropertyStore.inc"

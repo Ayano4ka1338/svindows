@@ -599,10 +599,6 @@ GDI32_API int GetMapMode(HDC hdc)
 {
     return dc_attr(hdc)?1:0; /* MM_TEXT */
 }
-GDI32_API BOOL DPtoLP(HDC hdc,LPPOINT points,int count)
-{
-    return dc_attr(hdc)!=0&&points&&count>=0;
-}
 GDI32_API BOOL GetViewportExtEx(HDC hdc,LPSIZE extent)
 {
     if(!dc_attr(hdc)||!extent)return FALSE;*extent=(SIZE){1,1};return TRUE;
@@ -1062,4 +1058,43 @@ GDI32_API BOOL PolylineTo(HDC hdc,const POINT *points,DWORD count)
 GDI32_API BOOL PolyDraw(HDC hdc,const POINT *points,const BYTE *types,int count)
 {
     (void)points;(void)types;(void)count;return dc_attr(hdc)!=0;
+}
+
+GDI32_API BOOL GetTextExtentExPointW(HDC dc, const WCHAR *text, int count,
+                                     int limit, int *fit, int *widths, SIZE *size)
+{
+    if (!text || count < 0 || !size) { RtlSetLastWin32Error(87); return FALSE; }
+    if (!GetTextExtentPoint32W(dc, text, count, size)) return FALSE;
+    if (fit) *fit = 0;
+    if (!fit && !widths) return TRUE;
+    for (int i = 0; i < count; ++i) {
+        SIZE prefix;
+        if (!GetTextExtentPoint32W(dc, text, i + 1, &prefix)) return FALSE;
+        if (widths) widths[i] = prefix.cx;
+        if (fit && prefix.cx <= limit) *fit = i + 1;
+    }
+    return TRUE;
+}
+
+GDI32_API LONG GdiGetCharDimensions(HDC dc, TEXTMETRICW *metrics, LONG *height)
+{
+    TEXTMETRICW tm;
+    if (!GetTextMetricsW(dc, &tm)) return 0;
+    if (metrics) *metrics = tm;
+    if (height) *height = tm.tmHeight;
+    if (!(tm.tmPitchAndFamily & 1)) return tm.tmAveCharWidth;
+    SIZE extent;
+    if (!GetTextExtentPoint32W(dc, L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                               52, &extent)) return 0;
+    return (extent.cx / 26 + 1) / 2;
+}
+
+GDI32_API HBITMAP CreateBitmapFromDxSurface(HANDLE surface, UINT width, UINT height,
+                                           UINT format, void *options)
+{
+    (void)format; (void)options;
+    /* A DX allocation cannot be used as a GDI bitmap without a shared
+     * surface provider. A blank bitmap would lose the caller's pixels. */
+    RtlSetLastWin32Error(surface && width && height ? 50 : 87);
+    return NULL;
 }

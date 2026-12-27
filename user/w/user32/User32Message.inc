@@ -234,3 +234,15 @@ USER32_API BOOL WaitMessage(void)
 {
     return NtUserWaitMessage()!=0;
 }
+
+USER32_API BOOL GetMessageA(MSG *message, HWND hwnd, UINT first, UINT last)
+{
+    BOOL status = GetMessageW(message, hwnd, first, last);
+    if (status > 0 && (message->message == 0x102 || message->message == 0x106) &&
+        message->wParam > 255) message->wParam = '?';
+    return status;
+}
+USER32_API LRESULT DispatchMessageA(const MSG *message)
+{ return DispatchMessageW(message); }
+USER32_API LRESULT CallWindowProcA(WNDPROC proc, HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
+{ return CallWindowProcW(proc, hwnd, message, wp, lp); }

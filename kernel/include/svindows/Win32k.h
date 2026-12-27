@@ -89,8 +89,11 @@ void W32kDestroyWindowDc(UINT64 hwnd);
 
 void W32kScreenCompose(void);
 void W32kScreenDamage(INT32 x, INT32 y, INT32 width, INT32 height);
+void W32kPresentWindowDamage(UINT16 slot, INT32 x, INT32 y, INT32 width, INT32 height);
 BOOLEAN W32kBeginWindowPaint(UINT64 hdc, UINT64 hwnd);
 BOOLEAN W32kEndWindowPaint(UINT64 hdc, UINT64 hwnd);
+BOOLEAN W32kReadLayer(UINT64 source, INT32 x, INT32 y, UINT32 width, UINT32 height,
+                      UINT32 *pixels, UINT32 blend, BOOLEAN keyed, UINT32 key);
 void W32kCopyWindowClient(UINT16 slot, UINT32 *target, UINT32 stride,
                           INT32 x, INT32 y, INT32 width, INT32 height);
 BOOLEAN W32kScreenPixelVisible(UINT64 hwnd, INT32 x, INT32 y);

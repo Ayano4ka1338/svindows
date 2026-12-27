@@ -124,3 +124,10 @@ done:
     __builtin_va_end(args);
     return !assigned && !consumed && input_failure ? -1 : assigned;
 }
+
+__declspec(dllexport) int _ultow_s(unsigned long value, WCHAR *out,
+                                   SIZE_T capacity, int radix)
+{
+    /* Windows unsigned long is 32 bits on both x86 and x64. */
+    return _ui64tow_s((unsigned int)value, out, capacity, radix);
+}

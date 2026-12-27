@@ -200,6 +200,55 @@ static BYTE *res_mui_base(BYTE *module)
     return mui;
 }
 
+typedef BOOL (*RES_NAME_CALLBACK)(HANDLE, const WCHAR *, WCHAR *, long long);
+
+__declspec(dllexport) BOOL EnumResourceNamesW(HANDLE module, const WCHAR *type,
+                                              RES_NAME_CALLBACK callback, long long param)
+{
+    if (!callback || !type) { SetLastError(87); return 0; }
+    BYTE *base = module ? (BYTE *)module : (BYTE *)NtCurrentPeb()->ImageBaseAddress;
+    BYTE *root = res_section(base);
+    const RES_ENTRY *entry = root ? res_find_entry(root, (const RES_DIRECTORY *)root, type) : 0;
+    if (!entry) {
+        base = res_mui_base(base);
+        root = base ? res_section(base) : 0;
+        entry = root ? res_find_entry(root, (const RES_DIRECTORY *)root, type) : 0;
+    }
+    if (!entry || !(entry->OffsetToData & RES_SUBDIR)) { SetLastError(1813); return 0; }
+    BYTE *opt = base + *(DWORD *)(base + 0x3c) + 24;
+    DWORD size = *(DWORD *)(opt + 56);
+    DWORD rva = (DWORD)(root - base);
+    DWORD offset = entry->OffsetToData & ~RES_SUBDIR;
+    if (rva >= size || offset > size - rva || size - rva - offset < sizeof(RES_DIRECTORY)) {
+        SetLastError(13); return 0;
+    }
+    const RES_DIRECTORY *dir = (const RES_DIRECTORY *)(root + offset);
+    const RES_ENTRY *names = (const RES_ENTRY *)(dir + 1);
+    DWORD count = (DWORD)dir->NumberOfNamedEntries + dir->NumberOfIdEntries;
+    if (count > (size - rva - offset - sizeof(*dir)) / sizeof(*names)) {
+        SetLastError(13); return 0;
+    }
+    for (DWORD i = 0; i < count; ++i) {
+        DWORD id = names[i].NameOrId;
+        WCHAR *name = (WCHAR *)(ULONGLONG)(WORD)id;
+        if (id & RES_NAME_IS_STRING) {
+            DWORD start = id & ~RES_NAME_IS_STRING;
+            if (start > size - rva - 2) { SetLastError(13); return 0; }
+            const WCHAR *source = (const WCHAR *)(root + start);
+            DWORD length = *source++;
+            if (length > (size - rva - start - 2) / 2) { SetLastError(13); return 0; }
+            name = HeapAlloc(GetProcessHeap(), 0, (length + 1) * sizeof(*name));
+            if (!name) { SetLastError(8); return 0; }
+            for (DWORD j = 0; j < length; ++j) name[j] = source[j];
+            name[length] = 0;
+        }
+        BOOL more = callback(module, type, name, param);
+        if (id & RES_NAME_IS_STRING) HeapFree(GetProcessHeap(), 0, name);
+        if (!more) { SetLastError(15106); return 0; }
+    }
+    return 1;
+}
+
 __declspec(dllexport) HANDLE FindResourceExW(HANDLE module, const WCHAR *type,
                                              const WCHAR *name, WORD lang)
 {

@@ -4,6 +4,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../../user/w/user32/User32.c"
+
+HANDLE GetProcessHeap(void) { return (HANDLE)1; }
+BOOL HeapFree(HANDLE heap, DWORD flags, void *memory)
+{
+    (void)heap;
+    (void)flags;
+    free(memory);
+    return TRUE;
+}
+
+UINT64 NtUserGetSystemMetrics(int index)
+{
+    return index == SM_CXSCREEN ? 1024 : 768;
+}
+
+void SetLastError(DWORD error) { (void)error; }
+
 #define CHECK(x) do { if(!(x)){fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x);exit(1);} } while(0)
 int main(void)
 {
@@ -13,6 +30,19 @@ int main(void)
     CHECK(AppendMenuW(sub,0,101,L"&Two"));
     CHECK(AppendMenuW(root,MF_POP,(UINT_PTR)sub,L"&View"));
     CHECK(GetSubMenu(root,0)==sub&&GetMenuItemCount(root)==1);
+    SV_MENU_PROPERTIES props = {sizeof(props), 0x8000001f, 0x4000000, 217,
+                                (HBRUSH)3, 73, 0x1234567887654321ull};
+    CHECK(SetMenuInfo(root, &props));
+    SV_MENU_PROPERTIES child = {sizeof(child), 0x1f};
+    CHECK(GetMenuInfo(sub, &child) && child.background == props.background &&
+          child.style == props.style && child.max_height == 217 &&
+          child.help == 73 && child.data == props.data);
+    child.mask = 4;
+    child.help = 99;
+    CHECK(SetMenuInfo(sub, &child));
+    CHECK(GetMenuInfo(root, &child) && child.help == 73);
+    child.size = 0;
+    CHECK(!SetMenuInfo(root, &child) && !GetMenuInfo(sub, &child));
     CHECK(GetMenuState(root,100,0)==0);
     CHECK(CheckMenuRadioItem(root,100,101,101,0));
     CHECK(!(GetMenuState(root,100,0)&8));CHECK(GetMenuState(root,101,0)&8);
@@ -57,6 +87,18 @@ int main(void)
     old->Longs[0]=42;old->Menu=CreateMenu();HMENU stale=old->Menu;
     SV_USER_WINDOW_STATE *fresh=sv_user_state((HWND)0x20011);CHECK(fresh&&fresh->Longs[0]==0);
     CHECK(!sv_menu(stale));
-    puts("USER menus: nested resources, state, radio groups, insertion, removal, invalid handles and truncation passed");
+    POINT anchor = {1000, 750};
+    SIZE popup = {100, 80};
+    RECT position;
+    CHECK(CalculatePopupWindowPosition(&anchor, &popup, 0, NULL, &position));
+    CHECK(position.left == 924 && position.top == 688);
+    CHECK(position.right == 1024 && position.bottom == 768);
+    anchor = (POINT){100, 100};
+    RECT exclude = {100, 100, 180, 130};
+    CHECK(CalculatePopupWindowPosition(&anchor, &popup, 0, &exclude, &position));
+    CHECK(position.left == 100 && position.top == 130);
+    CHECK(CalculatePopupWindowPosition(&anchor, &popup, 0x40, &exclude, &position));
+    CHECK(position.left == 180 && position.top == 100);
+    puts("USER menus: resources, menu state, invalid handles and popup placement passed");
     return 0;
 }

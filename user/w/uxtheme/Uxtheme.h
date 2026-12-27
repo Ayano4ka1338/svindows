@@ -43,6 +43,8 @@ typedef struct {
     int callback, callback_param;
 } DTTOPTS;
 typedef struct { DWORD size, flags; RECT clip; } DTBGOPTS;
+UXTHEME_API HRESULT SetWindowTheme(void *, const WCHAR *, const WCHAR *);
+UXTHEME_API HRESULT DrawThemeParentBackground(void *, HDC, const RECT *);
 UXTHEME_API HTHEME OpenThemeData(void *hwnd, const WCHAR *class_list);
 UXTHEME_API HRESULT CloseThemeData(HTHEME theme);
 UXTHEME_API BOOL IsThemeActive(void);

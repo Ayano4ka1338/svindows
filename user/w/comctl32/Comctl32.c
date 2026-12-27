@@ -9,6 +9,11 @@ void *SvComctlAlloc(ULONG_PTR bytes)
 void SvComctlFree(void *memory)
 { if (memory) HeapFree(GetProcessHeap(), 0, memory); }
 #include "PointerArray.inc"
+#include "StructureArray.inc"
+#include "SysLink.inc"
+#include "Pager.inc"
+#include "Tooltip.inc"
+#include "Rebar.inc"
 #include "ClientRect.inc"
 #include "MenuHelp.inc"
 
@@ -30,6 +35,27 @@ COMCTL32_API BOOL InitCommonControlsEx(const INITCOMMONCONTROLSEX *controls)
 {
     if (!controls || controls->dwSize != sizeof(*controls)) return FALSE;
     DWORD flags = controls->dwICC;
+    static BOOL link_registered, pager_registered, tooltip_registered;
+    if ((flags & (ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | 2)) && !tooltip_registered) {
+        WNDCLASSEXW wc = {0};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = tooltip_proc;
+        wc.lpszClassName = L"tooltips_class32";
+        if (!RegisterClassExW(&wc)) return FALSE;
+        tooltip_registered = TRUE;
+    }
+    if ((flags & 0x1000) && !pager_registered) {
+        WNDCLASSEXW wc = {0};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = pager_proc;
+        wc.lpszClassName = L"SysPager";
+        if (!RegisterClassExW(&wc)) return FALSE;
+        pager_registered = TRUE;
+    }
+    if ((flags & 0x8000) && !link_registered) {
+        if (!register_link()) return FALSE;
+        link_registered = TRUE;
+    }
     if ((flags & 2) && !tree_registered) {
         if (!SvRegisterTreeView()) return FALSE;
         tree_registered = TRUE;
@@ -58,6 +84,11 @@ COMCTL32_API BOOL InitCommonControlsEx(const INITCOMMONCONTROLSEX *controls)
     }
     if ((flags & ICC_COOL_CLASSES) && !toolbar_registered) {
         if (!SvRegisterToolbar()) return FALSE;
+        WNDCLASSEXW wc = {0};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = rebar_proc;
+        wc.lpszClassName = L"ReBarWindow32";
+        if (!RegisterClassExW(&wc)) return FALSE;
         toolbar_registered = TRUE;
     }
     return TRUE;
@@ -80,6 +111,8 @@ COMCTL32_API HWND CreateStatusWindowW(LONG style, const WCHAR *text,
 }
 
 #include <SvImageList.h>
+static const void *const image_methods[44];
+static UINT image_release(SV_IMAGELIST *list);
 static SV_IMAGELIST g_image_lists[256];
 __declspec(dllimport) HANDLE GetModuleHandleA(const char*);
 __declspec(dllimport) void *GetProcAddress(HANDLE,const char*);
@@ -98,6 +131,7 @@ __declspec(dllexport) HANDLE ImageList_Create(int width,int height,UINT flags,in
     if(width<=0||height<=0||initial<0||grow<0)return 0;
     for(UINT i=0;i<256;i++)if(!g_image_lists[i].Magic){
         SV_IMAGELIST *list=&g_image_lists[i];sv_image_list_clear(list);
+        list->Methods=image_methods;list->References=1;
         list->Magic=SV_IMAGE_LIST_MAGIC;list->Width=width;list->Height=height;
         list->Background=0xffffffffu;
         list->Flags=flags;list->Capacity=SV_IMAGE_LIST_MAX;return list;
@@ -129,8 +163,27 @@ __declspec(dllexport) BOOL ImageList_Destroy(HANDLE handle)
 {
     SV_IMAGELIST *list=(SV_IMAGELIST*)handle;
     if(!list||list->Magic!=SV_IMAGE_LIST_MAGIC)return FALSE;
-    for(int i=0;i<list->Count;i++)DeleteObject(list->Images[i]);
-    sv_image_list_clear(list);return TRUE;
+    image_release(list);
+    return TRUE;
+}
+
+__declspec(dllexport) BOOL ImageList_GetIconSize(HANDLE handle, int *width, int *height)
+{
+    if (!width || !height) return FALSE;
+    for (unsigned i = 0; i < sizeof(g_image_lists) / sizeof(*g_image_lists); ++i) {
+        SV_IMAGELIST *list = &g_image_lists[i];
+        if (handle != list || list->Magic != SV_IMAGE_LIST_MAGIC) continue;
+        *width = list->Width;
+        *height = list->Height;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+__declspec(dllexport) UINT ImageList_GetFlags(HANDLE handle)
+{
+    int width,height;
+    return ImageList_GetIconSize(handle,&width,&height) ? ((SV_IMAGELIST *)handle)->Flags : 0;
 }
 
 __declspec(dllexport) int ImageList_GetImageCount(HANDLE handle)
@@ -139,10 +192,24 @@ __declspec(dllexport) int ImageList_GetImageCount(HANDLE handle)
     return list&&list->Magic==SV_IMAGE_LIST_MAGIC?list->Count:0;
 }
 
+__declspec(dllimport) BOOL GdiTransparentBlt(HDC,int,int,int,int,HDC,int,int,int,int,COLORREF);
+
+__declspec(dllexport) BOOL ImageList_SetOverlayImage(HANDLE handle, int index, int overlay)
+{
+    if (overlay < 1 || overlay > 15) return FALSE;
+    for (unsigned i = 0; i < sizeof(g_image_lists) / sizeof(*g_image_lists); ++i) {
+        SV_IMAGELIST *list = &g_image_lists[i];
+        if (handle != list || list->Magic != SV_IMAGE_LIST_MAGIC) continue;
+        if (index < -1 || index >= list->Count) return FALSE;
+        list->Overlay[overlay - 1] = index + 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 __declspec(dllexport) BOOL ImageList_Draw(HANDLE handle,int index,HDC target,
                                            int x,int y,UINT style)
 {
-    (void)style;
     SV_IMAGELIST *list=(SV_IMAGELIST*)handle;
     if(!list||list->Magic!=SV_IMAGE_LIST_MAGIC||index<0||index>=list->Count||!target)
         return FALSE;
@@ -150,6 +217,14 @@ __declspec(dllexport) BOOL ImageList_Draw(HANDLE handle,int index,HDC target,
     if(!source)return FALSE;
     HGDIOBJ previous=SelectObject(source,list->Images[index]);
     BOOL result=BitBlt(target,x,y,list->Width,list->Height,source,0,0,SRCCOPY);
+    UINT overlay = (style >> 8) & 15;
+    if (result && overlay && list->Overlay[overlay - 1]) {
+        int image = list->Overlay[overlay - 1] - 1;
+        SelectObject(source, list->Images[image]);
+        COLORREF key = list->Background == 0xffffffffu ? GetSysColor(5) : list->Background;
+        result = GdiTransparentBlt(target, x, y, list->Width, list->Height,
+                                   source, 0, 0, list->Width, list->Height, key);
+    }
     if(previous)SelectObject(source,previous);
     DeleteDC(source);
     return result;
@@ -170,6 +245,10 @@ __declspec(dllexport) BOOL ImageList_Remove(HANDLE handle, int index)
         if (handle == &g_image_lists[i] && g_image_lists[i].Magic == SV_IMAGE_LIST_MAGIC)
             list = &g_image_lists[i];
     if (!list || index < -1 || index >= list->Count) return FALSE;
+    for (int i = 0; i < 15; ++i) {
+        if (index == -1 || list->Overlay[i] == index + 1) list->Overlay[i] = 0;
+        else if (list->Overlay[i] > index + 1) --list->Overlay[i];
+    }
     if (index == -1) {
         while (list->Count) {
             DeleteObject(list->Images[--list->Count]);
@@ -226,7 +305,8 @@ static LRESULT sv_subclass_dispatch(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         SV_SUBCLASS_WINDOW *w=&g_subclass_windows[i];
         if (w->Window != hwnd) continue;
         LRESULT result=sv_subclass_call(w,(int)w->Count-1,message,wp,lp);
-        if (message==0x82) *w=(SV_SUBCLASS_WINDOW){0};
+        if (message==0x82 || (!w->Count && !g_subclass_depth))
+            *w=(SV_SUBCLASS_WINDOW){0};
         return result;
     }
     return DefWindowProcW(hwnd,message,wp,lp);
@@ -253,6 +333,44 @@ __declspec(dllexport) BOOL SetWindowSubclass(HWND hwnd,
     UINT i=w->Count++; w->Items[i].Proc=callback;
     w->Items[i].Id=id;w->Items[i].Ref=reference;return TRUE;
 }
+__declspec(dllexport) BOOL GetWindowSubclass(HWND hwnd, SV_SUBCLASSPROC callback,
+                                           UINT_PTR id, ULONG_PTR *ref)
+{
+    for (UINT i = 0; i < 128; ++i) {
+        SV_SUBCLASS_WINDOW *w = &g_subclass_windows[i];
+        if (w->Window != hwnd) continue;
+        for (UINT j = 0; j < w->Count; ++j) {
+            if (w->Items[j].Proc != callback || w->Items[j].Id != id) continue;
+            if (ref) *ref = w->Items[j].Ref;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+__declspec(dllexport) BOOL RemoveWindowSubclass(HWND hwnd, SV_SUBCLASSPROC callback,
+                                              UINT_PTR id)
+{
+    for (UINT i = 0; i < 128; ++i) {
+        SV_SUBCLASS_WINDOW *w = &g_subclass_windows[i];
+        if (w->Window != hwnd) continue;
+        for (UINT j = 0; j < w->Count; ++j) {
+            if (w->Items[j].Proc != callback || w->Items[j].Id != id) continue;
+            for (UINT k = j + 1; k < w->Count; ++k) w->Items[k - 1] = w->Items[k];
+            --w->Count;
+            for (UINT k = 0; k < g_subclass_depth; ++k)
+                if (g_subclass_calls[k].Window == w && g_subclass_calls[k].Index > (int)j)
+                    --g_subclass_calls[k].Index;
+            if (!w->Count && (WNDPROC)GetWindowLongPtrW(hwnd,-4) == sv_subclass_dispatch) {
+                SetWindowLongPtrW(hwnd, -4, (LONG_PTR)w->Original);
+                if (!g_subclass_depth) *w = (SV_SUBCLASS_WINDOW){0};
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 __declspec(dllexport) LRESULT DefSubclassProc(HWND hwnd, UINT message,
                                                WPARAM wp, LPARAM lp)
 {
@@ -328,3 +446,5 @@ __declspec(dllexport) int ImageList_ReplaceIcon(HANDLE handle, int index, HICON 
     list->Images[index] = bitmap;
     return index;
 }
+
+#include "ImageListCom.inc"

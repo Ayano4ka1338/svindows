@@ -1510,3 +1510,8 @@ __declspec(dllexport) int wsprintfA(char *out, const char *fmt, ...)
     __builtin_va_end(ap);
     return o;
 }
+
+__declspec(dllexport) WORD GetThreadUILanguage(void)
+{
+    return GetUserDefaultUILanguage();
+}

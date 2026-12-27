@@ -906,6 +906,17 @@ static UINT64 NtQueryVirtualMemory(UINT64 *a)
 
 /* NtLoadLibrary(name) - load a DLL by name at runtime; returns its base or 0.
  * (Not a real NT service name; our loader hook for kernel32's LoadLibraryA.) */
+static UINT64 SvNtLoadResourceImage(UINT64 *a)
+{
+    char path[260];
+    for (SIZE_T i = 0; i < sizeof(path); ++i) {
+        if (!MmProbeForRead(a[0] + i, 1)) return 0;
+        path[i] = *(const char *)(a[0] + i);
+        if (!path[i]) return LdrLoadResourceImage(path);
+    }
+    return 0;
+}
+
 static UINT64 NtLoadLibrary(UINT64 *a)
 {
     if (a[0] == 0)
@@ -1171,6 +1182,35 @@ static KI_SERVICE KiServiceTable[SVINDOWS_MAX_SYSCALL];
 #define SN_NtUserGetDCEx                  0x1094
 #define SN_NtUserGetWindowDC              0x1066
 
+/* The mounted FAT volume also backs the DOS and Linux filesystem APIs. */
+static UINT64 SvNtQueryDiskSpace(UINT64 *arguments)
+{
+    UINT32 geometry[4];
+    if (!MmProbeForWrite(arguments[0], sizeof(geometry)))
+        return (UINT64)STATUS_ACCESS_VIOLATION;
+    NTSTATUS status = FatQueryDiskSpace(&geometry[0], &geometry[1],
+                                        &geometry[2], &geometry[3]);
+    if (NT_SUCCESS(status)) memcpy((void *)arguments[0], geometry, sizeof(geometry));
+    return (UINT64)status;
+}
+
+static UINT64 SvNtShellGlobalCounter(UINT64 *arguments)
+{
+    static UINT32 counters[128];
+    UINT32 index = (UINT32)arguments[0];
+    UINT32 operation = (UINT32)arguments[1];
+    if (index >= sizeof(counters) / sizeof(counters[0])) return 0;
+    UINT32 *counter = &counters[index];
+    UINT32 value = __atomic_load_n(counter, __ATOMIC_RELAXED);
+    if (operation == 1) return __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+    if (operation == 2) {
+        while (value && !__atomic_compare_exchange_n(counter, &value, value - 1,
+                      FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        return value ? value - 1 : 0;
+    }
+    return value;
+}
+
 void KiInitializeServiceTable(void)
 {
     KiServiceTable[SN_NtWaitForSingleObject]   = NtWaitForSingleObject;
@@ -1408,6 +1448,19 @@ void KiInitializeServiceTable(void)
     KiServiceTable[0x1F2D] = SvNtUserGetMessageTime;
     KiServiceTable[0x1F2E] = SvNtUserGetCapture;
     KiServiceTable[0x1F2F] = SvNtUserDoubleClickTime;
+    KiServiceTable[0x1F30] = SvNtUserSetShellHookWindow;
+    KiServiceTable[0x1F31] = SvNtUserFlashTaskbar;
+    KiServiceTable[0x1F32] = SvNtUserLayeredAttributes;
+    KiServiceTable[0x1F33] = SvNtUserLastInputTime;
+    KiServiceTable[0x1F34] = SvNtShellGlobalCounter;
+    KiServiceTable[0x1F35] = SvNtUserGetShellWindow;
+    KiServiceTable[0x1F37] = SvNtUserSetShellWindow;
+    KiServiceTable[0x1F38] = SvNtLoadResourceImage;
+    KiServiceTable[0x1F39] = SvNtUserAppBar;
+    KiServiceTable[0x1F3A] = SvNtUserGetQueueStatus;
+    KiServiceTable[0x1F3B] = SvNtUserSetForegroundWindow;
+    KiServiceTable[0x1F3C] = SvNtUserUpdateLayeredWindow;
+    KiServiceTable[0x1F36] = SvNtQueryDiskSpace;
     KiServiceTable[SN_NtGdiRectangle] = NtGdiRectangle;
     KiServiceTable[SN_NtGdiMoveTo] = NtGdiMoveTo;
     KiServiceTable[SN_NtGdiLineTo] = NtGdiLineTo;

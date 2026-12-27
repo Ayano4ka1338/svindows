@@ -248,7 +248,8 @@ static NTSTATUS cm_resolve_oa(POBJECT_ATTRIBUTES oa, BOOLEAN create,
     if (!parent)
         return STATUS_INVALID_HANDLE;
 
-    char name[128];
+    /* ADVAPI supplies up to 255 UTF-16 units including the root path. */
+    char name[3 * 255 + 1];
     if (!MmCaptureUnicodeName((UINT64)oa->ObjectName, name, sizeof(name)))
         return STATUS_ACCESS_VIOLATION;
 
@@ -599,6 +600,34 @@ void CmInitialize(void)
     CM_KEY *classes = cm_walk(g_cm_root,
         "\\Registry\\Machine\\Software\\Classes\\CLSID", TRUE, NULL);
     if (classes) {
+        /* ExplorerFrame supplies both the rebar band site and its menu. */
+        static const char *const band_classes[] = {
+            "{ECD4FC4D-521C-11D0-B792-00A0C90312E1}",
+            "{ECD4FC4E-521C-11D0-B792-00A0C90312E1}",
+        };
+        static const char *const shell_classes[] = {
+            "{A2A9545D-A0C2-42B4-9708-A0B2BADD77C8}", /* StartMenuPin */
+            "{90AA3A4E-1CBA-4233-B8BB-535773D48449}", /* TaskbandPin */
+            "{660B90C8-73A9-4B58-8CAE-355B7F55341B}", /* StartMenuCache */
+        };
+        static const UINT16 shell_server[] = u"C:\\Windows\\System32\\shell32.dll";
+        static const UINT16 band_server[] = u"C:\\Windows7\\ExplorerFrame.dll";
+        static const UINT16 apartment[] = u"Apartment";
+        for (SIZE_T i = 0; i < sizeof(shell_classes) / sizeof(*shell_classes); ++i) {
+            CM_KEY *clsid = cm_walk(classes, shell_classes[i], TRUE, NULL);
+            CM_KEY *server = clsid ? cm_walk(clsid, "InprocServer32", TRUE, NULL) : NULL;
+            if (!server) continue;
+            cm_set_value(server, "", REG_SZ, shell_server, sizeof(shell_server));
+            cm_set_value(server, "ThreadingModel", REG_SZ, apartment, sizeof(apartment));
+        }
+        for (SIZE_T i = 0; i < sizeof(band_classes) / sizeof(band_classes[0]); ++i) {
+            CM_KEY *clsid = cm_walk(classes, band_classes[i], TRUE, NULL);
+            if (!clsid) continue;
+            CM_KEY *band = cm_walk(clsid, "InprocServer32", TRUE, NULL);
+            if (!band) continue;
+            cm_set_value(band, "", REG_SZ, band_server, sizeof(band_server));
+            cm_set_value(band, "ThreadingModel", REG_SZ, apartment, sizeof(apartment));
+        }
         for (SIZE_T i = 0; i < sizeof(ribbon_classes) / sizeof(ribbon_classes[0]); ++i) {
             CM_KEY *clsid = cm_walk(classes, ribbon_classes[i], TRUE, NULL);
             if (!clsid)

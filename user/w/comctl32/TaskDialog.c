@@ -1,36 +1,12 @@
 #include "Internal.h"
+#include "TaskDialog.h"
+
+__declspec(dllimport) BOOL DrawIconEx(HDC, int, int, HICON, int, int, UINT, HBRUSH, UINT);
 
 __declspec(dllimport) LONG_PTR GetWindowLongPtrW(HWND, int);
 __declspec(dllimport) LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR);
 __declspec(dllimport) BOOL EnableWindow(HWND, BOOL);
 __declspec(dllimport) BOOL IsWindowEnabled(HWND);
-
-#pragma pack(push, 1)
-typedef struct {
-    int Id;
-    const WCHAR *Text;
-} SV_TASK_BUTTON;
-
-typedef struct {
-    UINT Size;
-    HWND Owner;
-    HINSTANCE Instance;
-    UINT Flags, CommonButtons;
-    const WCHAR *Title, *Icon, *Instruction, *Content;
-    UINT ButtonCount;
-    const SV_TASK_BUTTON *Buttons;
-    int DefaultButton;
-    UINT RadioCount;
-    const SV_TASK_BUTTON *Radio;
-    int DefaultRadio;
-    const WCHAR *Verification, *Expanded, *ExpandedLabel, *CollapsedLabel;
-    const WCHAR *FooterIcon, *Footer;
-    LONG (*Callback)(HWND, UINT, WPARAM, LPARAM, LONG_PTR);
-    LONG_PTR Data;
-    UINT Width;
-} SV_TASK_CONFIG;
-#pragma pack(pop)
-_Static_assert(sizeof(SV_TASK_CONFIG) == 160, "TASKDIALOGCONFIG x64");
 
 typedef struct {
     const SV_TASK_CONFIG *Config;
@@ -58,6 +34,15 @@ static LRESULT task_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam
         return TRUE;
     }
     SV_TASK_STATE *state = (SV_TASK_STATE *)GetWindowLongPtrW(window, -21);
+    if (state && message == WM_PAINT &&
+        (state->Config->Flags & TDF_USE_HICON_MAIN) && state->Config->MainIcon) {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(window, &paint);
+        if (dc)
+            DrawIconEx(dc, 14, 12, state->Config->MainIcon, 32, 32, 0, 0, 3 /* DI_NORMAL */);
+        EndPaint(window, &paint);
+        return 0;
+    }
     if (state && message == WM_CLOSE) {
         if (state->CanCancel) task_select(window, state, IDCANCEL);
         return 0;
@@ -120,7 +105,7 @@ COMCTL32_API LONG TaskDialogIndirect(const SV_TASK_CONFIG *config, int *button,
         if (config->CommonButtons & (1u << i)) buttons[count++] = common[i];
     if (!count) buttons[count++] = common[0];
 
-    SV_TASK_STATE state = {config, 0, 0, FALSE, (config->Flags & 8) != 0};
+    SV_TASK_STATE state = {config, 0, 0, FALSE, (config->Flags & TDF_ALLOW_DIALOG_CANCELLATION) != 0};
     for (UINT i = 0; i < count; i++)
         if (buttons[i].Id == IDCANCEL) state.CanCancel = TRUE;
     const int width = count > 5 ? 672 : 540;
@@ -147,13 +132,15 @@ COMCTL32_API LONG TaskDialogIndirect(const SV_TASK_CONFIG *config, int *button,
     if (!window) return (LONG)0x80004005u;
 
     int y = 12;
+    int text_x = (config->Flags & TDF_USE_HICON_MAIN) && config->MainIcon ? 58 : 14;
+    int text_width = width - text_x - 18;
     if (config->Instruction) {
         task_control(window, L"STATIC", task_text(config, config->Instruction, text, 1024),
-            0, 14, y, width - 32, 24, 0);
+            0, text_x, y, text_width, 24, 0);
         y += 28;
     }
     task_control(window, L"STATIC", task_text(config, config->Content, text, 1024),
-        0, 14, y, width - 32, 69, 0);
+        0, text_x, y, text_width, 69, 0);
     y += 74;
     if (config->Footer) {
         task_control(window, L"STATIC", task_text(config, config->Footer, text, 1024),
@@ -190,10 +177,17 @@ COMCTL32_API LONG TaskDialogIndirect(const SV_TASK_CONFIG *config, int *button,
     MSG message;
     int status = -1;
     while (!state.Selected && (status = GetMessageW(&message, 0, 0, 0)) > 0) {
-        if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE &&
-            state.CanCancel && (message.hwnd == window || GetParent(message.hwnd) == window)) {
-            task_select(window, &state, IDCANCEL);
-            continue;
+        if (message.message == WM_KEYDOWN &&
+            (message.hwnd == window || GetParent(message.hwnd) == window)) {
+            if (message.wParam == VK_ESCAPE && state.CanCancel) {
+                task_select(window, &state, IDCANCEL);
+                continue;
+            }
+            if (message.wParam == VK_RETURN) {
+                int button_id = focused ? default_button : buttons[0].Id;
+                task_select(window, &state, button_id);
+                continue;
+            }
         }
         TranslateMessage(&message);
         DispatchMessageW(&message);

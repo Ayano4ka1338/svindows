@@ -25,7 +25,7 @@ typedef struct SV_CONTROL {
     HTHEME theme;
     EDIT_MODEL model;
     void *private_data;
-    int dead, focused, hot, pressed, checked, dragging;
+    int dead, focused, hot, pressed, dropdown, checked, dragging;
     int first_line, scroll_x;
     SV_SCROLLINFO scroll;
     int scroll_drag_offset;

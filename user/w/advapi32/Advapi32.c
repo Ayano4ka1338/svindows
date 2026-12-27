@@ -368,14 +368,6 @@ __declspec(dllexport) LONG RegCreateKeyA(HKEY hKey, const char *subKey,
                            result, &disposition);
 }
 
-/* Account names are not exposed until the logon subsystem owns identity. */
-__declspec(dllexport) int GetUserNameW(WCHAR *buffer, DWORD *size)
-{
-    (void)buffer;
-    if (size) *size = 0;
-    return 0;
-}
-
 __declspec(dllexport) LONG RegCreateKeyExW(HKEY hKey, const WCHAR *subKey,
                                            DWORD res, WCHAR *cls, DWORD options,
                                            DWORD sam, void *sa, HKEY *result,
@@ -417,6 +409,27 @@ __declspec(dllexport) LONG RegSetValueExW(HKEY hKey, const WCHAR *valueName,
     return NT_SUCCESS(st) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
 
+/* NtQueryValueKey can return a partial payload with the full DataLength.
+ * Retry with ResultLength before either A or W copies any of that payload. */
+static LONG read_registry_value(HKEY key, UNICODE_STRING *name, BYTE **out)
+{
+    DWORD capacity = 256;
+    for (;;) {
+        BYTE *buf = HeapAlloc(GetProcessHeap(), 0, capacity);
+        if (!buf) return 8;
+        DWORD needed = 0;
+        NTSTATUS status = NtQueryValueKey((HANDLE)key, name, KeyValuePartialInformation,
+                                           buf, capacity, &needed);
+        if (NT_SUCCESS(status) && needed <= capacity) {
+            *out = buf;
+            return ERROR_SUCCESS;
+        }
+        HeapFree(GetProcessHeap(), 0, buf);
+        if (needed <= capacity) return ERROR_FILE_NOT_FOUND;
+        capacity = needed;
+    }
+}
+
 __declspec(dllexport) LONG RegQueryValueExA(HKEY hKey, const char *valueName,
                                             DWORD *res, DWORD *type,
                                             BYTE *data, DWORD *cbData)
@@ -426,18 +439,9 @@ __declspec(dllexport) LONG RegQueryValueExA(HKEY hKey, const char *valueName,
     UNICODE_STRING name;
     init_ustr(&name, wbuf, widen(wbuf, valueName ? valueName : "", 128));
 
-    /* Leave room for normal UI state values such as the Paint Ribbon's
-     * persisted QAT markup (well above the old 512-byte cap). */
-    BYTE *buf = HeapAlloc(GetProcessHeap(), 0, 2048);
-    if (!buf) return 8;
-    DWORD resultLen = 0;
-    NTSTATUS st = NtQueryValueKey((HANDLE)hKey, &name, KeyValuePartialInformation,
-                                  buf, 2048, &resultLen);
-    if (!NT_SUCCESS(st)) {
-        HeapFree(GetProcessHeap(), 0, buf);
-        return ERROR_FILE_NOT_FOUND;
-    }
-
+    BYTE *buf;
+    LONG error = read_registry_value(hKey, &name, &buf);
+    if (error) return error;
     KEY_VALUE_PARTIAL_INFORMATION *kvpi = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
     if (type)
         *type = kvpi->Type;
@@ -463,16 +467,9 @@ __declspec(dllexport) LONG RegQueryValueExW(HKEY hKey, const WCHAR *valueName,
     init_ustr(&name, (WCHAR *)(valueName ? valueName : L""),
               wide_len(valueName));
 
-    BYTE *buf = HeapAlloc(GetProcessHeap(), 0, 2048);
-    if (!buf) return 8;
-    DWORD resultLen = 0;
-    NTSTATUS st = NtQueryValueKey((HANDLE)hKey, &name, KeyValuePartialInformation,
-                                  buf, 2048, &resultLen);
-    if (!NT_SUCCESS(st)) {
-        HeapFree(GetProcessHeap(), 0, buf);
-        return ERROR_FILE_NOT_FOUND;
-    }
-
+    BYTE *buf;
+    LONG error = read_registry_value(hKey, &name, &buf);
+    if (error) return error;
     KEY_VALUE_PARTIAL_INFORMATION *kvpi = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
     if (type)
         *type = kvpi->Type;

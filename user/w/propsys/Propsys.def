@@ -12,3 +12,11 @@ EXPORTS
     PropVariantToInt32WithDefault
     InitPropVariantFromUInt32Vector
     PropVariantToUInt32WithDefault
+    PSCreateMemoryPropertyStore
+    PropVariantToInt64
+    PropVariantToUInt64
+    PropVariantToStringAlloc
+    VariantToBooleanWithDefault
+    VariantToInt32WithDefault
+    VariantToStringAlloc
+    VariantToStringWithDefault
