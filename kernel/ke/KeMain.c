@@ -110,7 +110,6 @@ static void InputWorker(PVOID context)
 {
     (void)context;
 
-    UINT32 last_seq = (UINT32)-1;
     KTIMER poll_timer;
     KeInitializeTimerEx(&poll_timer, FALSE);
 
@@ -120,6 +119,7 @@ static void InputWorker(PVOID context)
         /* One ordered hardware stream: make, translated character, break.
          * Win32 receives it when a window owns focus; Linux evdev gets its
          * independent mirror and suppresses the native-console fallback. */
+        W32kAdvanceAnimations();
         BOOLEAN xorg_owns_win32_input = W32kXorgInputActive();
         BOOLEAN window_owns_keyboard = W32kKeyboardOwner() && !xorg_owns_win32_input;
         BOOLEAN linux_owns_keyboard = LinuxInputKeyboardActive();
@@ -166,10 +166,10 @@ static void InputWorker(PVOID context)
 
         /* Forward pointer motion to the window manager, which hit-tests,
          * activates, drags and posts the mouse messages itself. */
-        UINT32 seq = MouseState.Seq;
-        if (seq != last_seq && !xorg_owns_win32_input) {
-            last_seq = seq;
-            W32kInputMouse(MouseState.X, MouseState.Y, MouseState.Buttons);
+        MOUSE_STATE pointer;
+        while (MouseReadPointerEvent(&pointer)) {
+            if (!xorg_owns_win32_input)
+                W32kInputMouse(pointer.X, pointer.Y, pointer.Buttons);
         }
 
         ConUpdateCursor(KeGetTickCount());

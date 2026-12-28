@@ -16,7 +16,11 @@ int main(void)
     unsigned out[8];
     assert(sv_icon_dib(dib, 52, 2, 1, 0x0000ff, out));
     assert(out[0] == 0xff7f0080 && out[1] == 0xff00ff00);
+    assert(sv_icon_dib(dib, 52, 2, 1, 0xffffffffu, out));
+    assert(out[0] == 0x80000080 && out[1] == 0xff00ff00);
     dib[43] = dib[47] = 0;
+    assert(sv_icon_dib(dib, 52, 2, 1, 0xffffffffu, out));
+    assert(out[0] == 0 && out[1] == 0xff00ff00);
     assert(sv_icon_dib(dib, 52, 2, 1, 0x0000ff, out));
     assert(out[0] == 0xffff0000 && out[1] == 0xff00ff00);
     assert(sv_icon_dib(dib, 52, 4, 2, 0x0000ff, out));

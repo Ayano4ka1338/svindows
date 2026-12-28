@@ -23,6 +23,7 @@ typedef struct _USER_OBJECT_OWNER {
     BOOLEAN Icon, SharedIcon;
     BOOLEAN Closeable;
     UINT16 DesktopReferences;
+    UINT32 *IconPixels;
 } USER_OBJECT_OWNER;
 static USER_OBJECT_OWNER g_user_objects[USER_OBJECT_SLOTS];
 
@@ -247,6 +248,32 @@ static UINT64 NtUserFindExistingCursorIcon(UINT64 *a)
     return KiUserLoadCursorIcon(a[0], key, FALSE, TRUE);
 }
 
+/* A class HICON can be read by another process, but its resource pointers
+ * and GDI handles cannot. Publish a system-size, top-down XRGB snapshot. */
+static UINT64 SvNtUserIconPixels(UINT64 *a)
+{
+    UINT16 index = (UINT16)a[0];
+    const UINT32 bytes = 32 * 32 * sizeof(UINT32);
+    if (index < 200 || index >= USER_OBJECT_SLOTS || !KeGetCurrentThread()) return 0;
+    BOOLEAN publish = a[2] != 0;
+    if (publish ? !MmProbeForRead(a[1], bytes) : !MmProbeForWrite(a[1], bytes)) return 0;
+    UINT64 flags = KiIrqSave();
+    USER_OBJECT_OWNER *obj = &g_user_objects[index];
+    BOOLEAN ok = obj->Process && obj->Type == USER_TYPE_CURSOR && obj->Icon &&
+        a[0] == (((UINT64)obj->Generation << 16) | index);
+    if (ok && publish) {
+        ok = obj->Process == KeGetCurrentThread()->Process;
+        if (ok && !obj->IconPixels)
+            obj->IconPixels = ExAllocatePoolWithTag(NonPagedPool, bytes, 'nocI');
+        if (ok && obj->IconPixels) memcpy(obj->IconPixels, (void *)a[1], bytes);
+    } else if (ok && obj->IconPixels) {
+        memcpy((void *)a[1], obj->IconPixels, bytes);
+    }
+    ok = ok && obj->IconPixels;
+    KiIrqRestore(flags);
+    return ok;
+}
+
 static UINT64 SvNtUserCreateIconHandle(UINT64 *a)
 {
     return KiUserLoadCursorIcon(a[0], a[1], TRUE, a[2] != 0);
@@ -275,6 +302,8 @@ static UINT64 KiUserDestroyObject(UINT64 handle, UINT8 type)
     USER_OBJECT_OWNER *object = &g_user_objects[index];
     if (object->Process != caller->Process || object->Type != type ||
         handle != (((UINT64)object->Generation << 16) | index)) return 0;
+    if (object->IconPixels) ExFreePool(object->IconPixels);
+    object->IconPixels = NULL;
     object->Process = NULL;
     object->Type = 0;
     for (UINT32 i = 0; i < USER_CURSOR_CACHE; i++)
@@ -1169,6 +1198,8 @@ void W32kCleanupProcessUser(PKPROCESS process)
         if (g_user_classes[i].Process == process) memset(&g_user_classes[i], 0, sizeof(g_user_classes[i]));
     for (UINT32 i = 200; i < USER_OBJECT_SLOTS; i++)
         if (g_user_objects[i].Process == process) {
+            if (g_user_objects[i].IconPixels) ExFreePool(g_user_objects[i].IconPixels);
+            g_user_objects[i].IconPixels = NULL;
             g_user_objects[i].Process = NULL;
             g_user_objects[i].Type = 0;
         }

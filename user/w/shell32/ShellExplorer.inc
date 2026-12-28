@@ -140,13 +140,15 @@ __declspec(dllexport) BOOL Shell_GetImageLists(HANDLE *large, HANDLE *small)
     return TRUE;
 }
 
+static int cache_file_icon(const WCHAR *path, int index);
+
 __declspec(dllexport) int Shell_GetCachedImageIndexW(const WCHAR *path, int index, UINT flags)
 {
     (void)flags;
-    if (!path || !*path || index || !FileIconInit(TRUE)) return -1;
+    if (!path || !*path || !FileIconInit(TRUE)) return -1;
     DWORD attrs = GetFileAttributesW(path);
     if (attrs == (DWORD)-1) return -1;
-    return (attrs & 0x10) ? 1 : 0;
+    return (attrs & 0x10) ? 1 : cache_file_icon(path,index);
 }
 
 __declspec(dllimport) int GetMenuItemCount(HMENU);

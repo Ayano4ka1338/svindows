@@ -419,6 +419,9 @@ SYSCALL_STUB SvNtGdiViewportOrigin, 0x1F0E
 SYSCALL_STUB SvNtGdiClipRect,        0x1F0F
 SYSCALL_STUB SvNtUserIsIconic,      0x1F10
 SYSCALL_STUB SvNtUserCreateIconHandle, 0x1F11
+SYSCALL_STUB SvNtUserIconPixels, 0x1F3D
+SYSCALL_STUB SvNtUserSetMinRect, 0x1F3E
+SYSCALL_STUB SvNtUserSetNonClientTheme, 0x1F3F
 SYSCALL_STUB SvNtUserDestroyIcon,   0x1F12
 SYSCALL_STUB SvNtUserGetShellWindow, 0x1F35
 SYSCALL_STUB SvNtUserSetShellWindow, 0x1F37

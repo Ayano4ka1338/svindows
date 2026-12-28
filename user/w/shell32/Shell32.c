@@ -195,6 +195,9 @@ static BOOL shell_execute_failed(SHELLEXECUTEINFOW *info, DWORD error)
     return FALSE;
 }
 
+__declspec(dllimport) DWORD GetFileAttributesW(const WCHAR *);
+static HRESULT shell_open_directory(const WCHAR *path, int show);
+
 __declspec(dllexport) BOOL ShellExecuteExW(SHELLEXECUTEINFOW *info)
 {
     if (!info || info->cbSize != sizeof(*info)) {
@@ -203,12 +206,23 @@ __declspec(dllexport) BOOL ShellExecuteExW(SHELLEXECUTEINFOW *info)
     }
     info->hProcess = NULL;
     if (!info->lpFile || !*info->lpFile) return shell_execute_failed(info, 87);
+    DWORD attrs = GetFileAttributesW(info->lpFile);
+    BOOL directory = attrs != (DWORD)-1 && (attrs & 0x10);
     if ((info->fMask & 0x0f) ||
         (info->lpVerb && *info->lpVerb &&
-         CompareStringOrdinal(info->lpVerb, -1, L"open", -1, TRUE) != 2)) {
+         CompareStringOrdinal(info->lpVerb, -1, L"open", -1, TRUE) != 2 &&
+         !(directory && CompareStringOrdinal(info->lpVerb, -1, L"explore", -1, TRUE) == 2))) {
         DWORD error = info->lpVerb &&
             CompareStringOrdinal(info->lpVerb, -1, L"runas", -1, TRUE) == 2 ? 5 : 1155;
         return shell_execute_failed(info, error);
+    }
+
+    if (directory) {
+        HRESULT hr = shell_open_directory(info->lpFile, info->nShow);
+        if (hr < 0)
+            return shell_execute_failed(info, ((DWORD)hr >> 16) == 0x8007 ? (WORD)hr : 1155);
+        info->hInstApp = (HANDLE)(UINT_PTR)33;
+        return TRUE;
     }
 
     WCHAR executable[MAX_PATH];
@@ -332,7 +346,6 @@ __declspec(dllexport) void DragFinish(HANDLE drop)
 __declspec(dllimport) void *CoTaskMemAlloc(unsigned long long bytes);
 __declspec(dllimport) void CoTaskMemFree(void *memory);
 __declspec(dllimport) DWORD GetFullPathNameW(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-__declspec(dllimport) DWORD GetFileAttributesW(const WCHAR *);
 __declspec(dllimport) HICON LoadIconW(HANDLE, const WCHAR *);
 __declspec(dllimport) HANDLE CopyImage(HANDLE, unsigned, int, int, unsigned);
 
@@ -562,13 +575,7 @@ static HRESULT shell_item_query(SHELL_ITEM *item, const SHELL_GUID *iid, void **
     return S_OK;
 }
 
-static HRESULT shell_item_bind(SHELL_ITEM *item, void *ctx, const SHELL_GUID *handler,
-    const SHELL_GUID *iid, void **out)
-{
-    (void)item; (void)ctx; (void)handler; (void)iid;
-    if (out) *out = 0;
-    return SHELL_E_NOTIMPL;
-}
+
 
 __declspec(dllimport) int StringFromGUID2(const SHELL_GUID *, WCHAR *, int);
 
@@ -1016,12 +1023,12 @@ typedef struct {
     DWORD (*AddRef)(FS_FOLDER *);
     DWORD (*Release)(FS_FOLDER *);
     HRESULT (*ParseDisplayName)(FS_FOLDER *, ...);
-    HRESULT (*EnumObjects)(FS_FOLDER *, ...);
-    HRESULT (*BindToObject)(FS_FOLDER *, ...);
+    HRESULT (*EnumObjects)(FS_FOLDER *, HWND, DWORD, void **);
+    HRESULT (*BindToObject)(FS_FOLDER *, const FS_ITEM_ID *, void *, const SHELL_GUID *, void **);
     HRESULT (*BindToStorage)(FS_FOLDER *, ...);
     HRESULT (*CompareIDs)(FS_FOLDER *, ...);
-    HRESULT (*CreateViewObject)(FS_FOLDER *, ...);
-    HRESULT (*GetAttributesOf)(FS_FOLDER *, ...);
+    HRESULT (*CreateViewObject)(FS_FOLDER *, HWND, const SHELL_GUID *, void **);
+    HRESULT (*GetAttributesOf)(FS_FOLDER *, UINT, const FS_ITEM_ID *const *, DWORD *);
     HRESULT (*GetUIObjectOf)(FS_FOLDER *, ...);
     HRESULT (*GetDisplayNameOf)(FS_FOLDER *, const FS_ITEM_ID *, DWORD, FS_STRRET *);
     HRESULT (*SetNameOf)(FS_FOLDER *, ...);
@@ -1069,6 +1076,7 @@ static HRESULT fs_folder_name(FS_FOLDER *folder, const FS_ITEM_ID *id,
 {
     if (!out) return SHELL_E_POINTER;
     SHELL_ITEM item;
+    item.Attributes = 0x40000000u; /* SFGAO_FILESYSTEM */
     copy_path(item.Path, folder->Path);
     if (!id || !fs_append_path(item.Path, id, 0)) return E_FAIL;
     out->Type = 0; /* STRRET_WSTR */
@@ -1076,11 +1084,46 @@ static HRESULT fs_folder_name(FS_FOLDER *folder, const FS_ITEM_ID *id,
                            0x80058000u : 0, &out->Value.Wide);
 }
 
+static HRESULT fs_folder_attributes(FS_FOLDER *folder, UINT count,
+    const FS_ITEM_ID *const *items, DWORD *mask)
+{
+    if (!mask || (count && !items)) return (HRESULT)0x80070057u;
+    DWORD result = *mask ? *mask : 0xffffffffu;
+    for (UINT i = 0; i < (count ? count : 1); ++i) {
+        WCHAR path[MAX_PATH];
+        copy_path(path, folder->Path);
+        if (count && (!items[i] || !fs_append_path(path, items[i], FALSE)))
+            return (HRESULT)0x80070057u;
+        if (!path[0]) {
+            result &= 0x20000000u; /* the desktop namespace root */
+            continue;
+        }
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs == (DWORD)-1) return (HRESULT)0x80070002u;
+        DWORD flags = 0x40000000u; /* SFGAO_FILESYSTEM */
+        if (attrs & 0x10) flags |= 0x20000000u | 0x00800000u; /* FOLDER, FILESYSANCESTOR */
+        else flags |= 0x00400000u; /* STREAM */
+        if (attrs & 1) flags |= 0x40000u;
+        if (attrs & 2) flags |= 0x80000u;
+        if (attrs & 4) flags |= 0x1000u;
+        result &= flags;
+    }
+    *mask = result;
+    return S_OK;
+}
+
+static HRESULT fs_folder_bind(FS_FOLDER *folder, const FS_ITEM_ID *id,
+    void *context, const SHELL_GUID *iid, void **out);
+
+static HRESULT fs_folder_enum(FS_FOLDER *, HWND, DWORD, void **);
+
+static HRESULT fs_create_view(FS_FOLDER *, HWND, const SHELL_GUID *, void **);
+
 static const FS_FOLDER_VTABLE fs_folder_vtable = {
     fs_folder_query, fs_folder_retain, fs_folder_release,
-    fs_folder_unsupported, fs_folder_unsupported, fs_folder_unsupported,
-    fs_folder_unsupported, fs_folder_unsupported, fs_folder_unsupported,
-    fs_folder_unsupported, fs_folder_unsupported, fs_folder_name, fs_folder_unsupported
+    fs_folder_unsupported, fs_folder_enum, fs_folder_bind,
+    fs_folder_unsupported, fs_folder_unsupported, fs_create_view,
+    fs_folder_attributes, fs_folder_unsupported, fs_folder_name, fs_folder_unsupported
 };
 
 __declspec(dllexport) HRESULT SHBindToParent(const FS_ITEM_ID *id,
@@ -1211,6 +1254,26 @@ __declspec(dllexport) HRESULT SHBindToObject(FS_FOLDER *root,
     return status;
 }
 
+static HRESULT fs_folder_bind(FS_FOLDER *folder, const FS_ITEM_ID *id,
+    void *context, const SHELL_GUID *iid, void **out)
+{
+    if (!out) return SHELL_E_POINTER;
+    *out = NULL;
+    if (!id || !id->Size || !iid) return (HRESULT)0x80070057u;
+    if (!folder->Path[0]) return SHBindToObject(NULL, id, context, iid, out);
+    WCHAR path[MAX_PATH];
+    copy_path(path, folder->Path);
+    if (!fs_append_path(path, id, FALSE)) return (HRESULT)0x80070057u;
+    void *full = NULL;
+    HRESULT hr = SHParseDisplayName(path, context, &full, 0, NULL);
+    if (hr >= 0) {
+        hr = SHBindToObject(NULL, full, context, iid, out);
+        CoTaskMemFree(full);
+    }
+    return hr;
+}
+
+
 __declspec(dllexport) void ILFree(void *item_id_list)
 { CoTaskMemFree(item_id_list); }
 
@@ -1229,7 +1292,10 @@ __declspec(dllexport) void SHAddToRecentDocs(unsigned format, const void *item)
 
 #include "ShellNotify.inc"
 
-/* Svindows has no stock Shell icon resources or system icon cache yet. */
+__declspec(dllimport) HANDLE LoadImageW(HINSTANCE, const WCHAR *, UINT, int, int, UINT);
+__declspec(dllexport) UINT ExtractIconExW(const WCHAR *, int, HICON *, HICON *, UINT);
+BOOL FileIconInit(BOOL);
+static int cache_file_icon(const WCHAR *, int);
 typedef struct {
     DWORD Size;
     HANDLE Icon;
@@ -1241,10 +1307,25 @@ _Static_assert(sizeof(SHELL_STOCK_ICON_INFO) == 544, "SHSTOCKICONINFO x64");
 __declspec(dllexport) HRESULT SHGetStockIconInfo(int id, unsigned flags,
                                                 SHELL_STOCK_ICON_INFO *info)
 {
-    (void)flags;
     if (!info || info->Size != sizeof(*info) || id < 0 || id >= 181)
         return (HRESULT)0x80070057u;
-    return SHELL_E_NOTIMPL;
+    int resource = id == 3 || id == 4 ? 4 : 1;
+    info->Icon = NULL;
+    info->ResourceIndex = -resource;
+    info->SystemIndex = -1;
+    copy_path(info->Path, L"C:\\Windows\\System32\\shell32.dll");
+    if (flags & 0x4000) { /* SHGSI_SYSICONINDEX */
+        if (!FileIconInit(TRUE)) return (HRESULT)0x8007000eu;
+        info->SystemIndex = cache_file_icon(info->Path, -resource);
+        if (info->SystemIndex < 0) return (HRESULT)0x80004005u;
+    }
+    if (flags & 0x100) { /* SHGSI_ICON */
+        int size = flags & 1 ? 16 : 32;
+        info->Icon = LoadImageW(GetModuleHandleW(L"shell32.dll"),
+                                (const WCHAR *)(UINT_PTR)resource, 1, size, size, 0);
+        if (!info->Icon) return (HRESULT)0x80004005u;
+    }
+    return S_OK;
 }
 
 typedef struct {
@@ -1287,9 +1368,21 @@ __declspec(dllexport) unsigned long long SHGetFileInfoW(const WCHAR *path,
         if (file_attributes & 1) info->attributes |= 0x40000u; /* SFGAO_READONLY */
     }
     if (flags & Icon) {
-        info->icon = CopyImage(LoadIconW(0, (const WCHAR *)32512), 1, 0, 0, 0);
+        info->icon = NULL;
         info->icon_index = 0;
-        if (!info->icon) return 0;
+        unsigned n = 0;
+        while (leaf[n]) ++n;
+        if (!(flags & UseFileAttributes) && !(file_attributes & 16) && n > 4 &&
+            CompareStringOrdinal(leaf+n-4,-1,L".exe",-1,TRUE)==2)
+            ExtractIconExW(path, 0, flags & SmallIcon ? NULL : &info->icon,
+                           flags & SmallIcon ? &info->icon : NULL, 1);
+        if (!info->icon) {
+            SHELL_STOCK_ICON_INFO stock;
+            stock.Size = sizeof(stock);
+            if (SHGetStockIconInfo(file_attributes & 16 ? 3 : 0,
+                                   Icon | (flags & SmallIcon), &stock) != S_OK) return 0;
+            info->icon = stock.Icon;
+        }
     }
     return 1;
 }
@@ -1301,12 +1394,42 @@ __declspec(dllexport) unsigned long long SHGetFileInfoW(const WCHAR *path,
 #include "ShellServices.inc"
 #include "ShellWindowProperties.inc"
 #include "ShellCondition.inc"
+static HRESULT shell_item_bind(SHELL_ITEM *item, void *ctx, const SHELL_GUID *handler,
+                               const SHELL_GUID *iid, void **out)
+{
+    static const SHELL_GUID sf_object = {
+        0x3981e224,0xf559,0x11d3,{0x8e,0x3a,0,0xc0,0x4f,0x68,0x37,0xd5}
+    };
+    if (!out) return SHELL_E_POINTER;
+    *out = NULL;
+    if (!handler || !iid) return (HRESULT)0x80070057u;
+    SHELL_GUID sf_view = sf_object;
+    sf_view.Data1 = 0x3981e226;
+    BOOL view = equal_guid(handler, &sf_view);
+    if (!view && !equal_guid(handler, &sf_object)) return (HRESULT)0x800401e6u; /* MK_E_NOOBJECT */
+    void *pidl = NULL;
+    HRESULT hr = SHParseDisplayName(item->Path, ctx, &pidl, 0, NULL);
+    if (hr < 0) return hr;
+    if (view) {
+        FS_FOLDER *folder = NULL;
+        hr = SHBindToObject(NULL, pidl, ctx, &iid_shell_folder, (void **)&folder);
+        if (hr >= 0) {
+            hr = folder->Vtable->CreateViewObject(folder, NULL, iid, out);
+            folder->Vtable->Release(folder);
+        }
+    } else hr = SHBindToObject(NULL, pidl, ctx, iid, out);
+    CoTaskMemFree(pidl);
+    return hr;
+}
+
 #include "ShellItemProperties.inc"
 #include "ShellCommands.inc"
 #include "ShellIconExtract.inc"
 #include "ShellDesktopView.inc"
+#include "ShellFolderView.inc"
 #include "ShellLinks.inc"
 #include "ShellSelection.inc"
 #include "ShellFolderTypes.inc"
 #include "ShellCategories.inc"
 #include "ShellPins.inc"
+#include "ShellFolderEnum.inc"

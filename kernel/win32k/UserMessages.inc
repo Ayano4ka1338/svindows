@@ -133,6 +133,11 @@ static UINT16 g_window_generation[128];
 static BOOLEAN g_window_destroying[128];
 static BOOLEAN g_window_shell_hook[128];
 static BOOLEAN g_window_shell_ready[128];
+typedef struct {
+    UINT64 Listener, Window;
+    INT32 Left, Top, Right, Bottom;
+} USER_MIN_RECT;
+static USER_MIN_RECT g_shell_min_rect[128];
 static BOOLEAN g_window_shell_visible[128];
 static UINT16 g_shell_hook_message;
 static void KiUserDropWindow(UINT16 slot);
@@ -572,13 +577,31 @@ static UINT64 SvNtUserSetShellHookWindow(UINT64 *arguments)
     return 1;
 }
 
+/* SHELLHOOKINFO is filled on the listener's own stack. Only accept
+ * coordinates from a registered hook in the calling process. */
+static UINT64 SvNtUserSetMinRect(UINT64 *a)
+{
+    if (!KiUserWindowValid(a[0], TRUE) || !g_window_shell_hook[(UINT16)a[0]] ||
+        !KiUserWindowValid(a[1], FALSE) || !MmProbeForRead(a[2], 16)) return 0;
+    const INT32 *rc = (const INT32 *)a[2];
+    USER_MIN_RECT r = {a[0], a[1], rc[0], rc[1], rc[2], rc[3]};
+    if (r.Left < 0 || r.Top < 0 || r.Right <= r.Left || r.Bottom <= r.Top ||
+        r.Right > (INT32)GfxFramebuffer.Width || r.Bottom > (INT32)GfxFramebuffer.Height)
+        return 0;
+    UINT64 flags = KiIrqSave();
+    g_shell_min_rect[(UINT16)a[1]] = r;
+    KiIrqRestore(flags);
+    return 1;
+}
+
 static void KiUserNotifyShell(UINT16 slot, UINT32 event)
 {
     if (!g_shell_hook_message) return;
     for (UINT16 listener = 1; listener < 128; ++listener) {
         if (g_window_shell_hook[listener] && listener != slot)
-            KiUserEnqueueMessage(KiUserWindowHandle(listener), g_shell_hook_message,
-                                 event, (INT64)KiUserWindowHandle(slot), 0, 0);
+            KiUserEnqueueMessagePrivate(KiUserWindowHandle(listener), g_shell_hook_message,
+                event, (INT64)KiUserWindowHandle(slot), 0, 0,
+                event == 1 || event == 2 || event == 4 ? 0x40000u : 0, FALSE);
     }
 }
 

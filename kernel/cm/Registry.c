@@ -600,8 +600,14 @@ void CmInitialize(void)
     CM_KEY *classes = cm_walk(g_cm_root,
         "\\Registry\\Machine\\Software\\Classes\\CLSID", TRUE, NULL);
     if (classes) {
-        /* ExplorerFrame supplies both the rebar band site and its menu. */
+        /* ExplorerFrame supplies the rebar band site, menu and folder launcher. */
         static const char *const band_classes[] = {
+            "{056440FD-8568-48E7-A632-72157243B55B}", /* Docking window frame */
+            "{C4EC38BD-4E9E-4B5E-935A-D1BFF237D980}",
+            "{6D8BB3D3-9D87-4A91-AB56-4F30CFFEFE9F}",
+            "{1F849CCE-2546-4B9F-B03E-4004781BDC40}",
+            "{93A56381-E0CD-485A-B60E-67819E12F81B}", /* Explorer host */
+            "{AB0B37EC-56F6-4A0E-A8FD-7A8BF7C2DA96}", /* Explorer host factory */
             "{ECD4FC4D-521C-11D0-B792-00A0C90312E1}",
             "{ECD4FC4E-521C-11D0-B792-00A0C90312E1}",
         };
@@ -609,6 +615,10 @@ void CmInitialize(void)
             "{A2A9545D-A0C2-42B4-9708-A0B2BADD77C8}", /* StartMenuPin */
             "{90AA3A4E-1CBA-4233-B8BB-535773D48449}", /* TaskbandPin */
             "{660B90C8-73A9-4B58-8CAE-355B7F55341B}", /* StartMenuCache */
+            "{603D3800-BD81-11D0-A3A5-00C04FD706EC}", /* ShellTaskScheduler */
+            "{104846AB-42B1-4E38-A80D-136F78C3F258}", /* BrowserProgressAggregator */
+            "{BDE9EE7C-329F-4FCF-BA7A-F8C6E9B4579D}", /* Shell view frame */
+            "{C206F324-BB45-4765-93FF-3BCA7306FF2E}", /* Common layout definition */
         };
         static const UINT16 shell_server[] = u"C:\\Windows\\System32\\shell32.dll";
         static const UINT16 band_server[] = u"C:\\Windows7\\ExplorerFrame.dll";

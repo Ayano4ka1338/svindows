@@ -300,3 +300,66 @@ HRESULT VariantToStringAlloc(const PROPVARIANT *pv, PWSTR *out)
 { return PropVariantToStringAlloc(pv, out); }
 
 #include "PropertyStore.inc"
+
+__declspec(dllimport) void *SafeArrayCreateVector(USHORT, LONG, ULONG);
+__declspec(dllimport) HRESULT SafeArrayAccessData(void *, void **);
+__declspec(dllimport) HRESULT SafeArrayUnaccessData(void *);
+__declspec(dllimport) HRESULT SafeArrayDestroy(void *);
+__declspec(dllimport) HRESULT SafeArrayGetLBound(void *, ULONG, LONG *);
+__declspec(dllimport) HRESULT SafeArrayGetUBound(void *, ULONG, LONG *);
+__declspec(dllimport) ULONG SafeArrayGetElemsize(void *);
+
+/* Automation uses a SAFEARRAY, property stores use a counted byte vector. */
+HRESULT InitVariantFromBuffer(const void *src, ULONG bytes, PROPVARIANT *out)
+{
+    if (!out || (!src && bytes)) return E_INVALIDARG;
+    pv_init(out, VT_EMPTY);
+    void *array = SafeArrayCreateVector(VT_UI1, 0, bytes);
+    if (!array) return (HRESULT)0x8007000eu;
+    void *dst;
+    HRESULT hr = SafeArrayAccessData(array, &dst);
+    if (hr < 0) { SafeArrayDestroy(array); return hr; }
+    for (ULONG i=0;i<bytes;++i) ((uint8_t *)dst)[i]=((const uint8_t *)src)[i];
+    SafeArrayUnaccessData(array);
+    out->vt = VT_ARRAY | VT_UI1;
+    out->value.ptr = array;
+    return S_OK;
+}
+
+HRESULT VariantToBuffer(const PROPVARIANT *value, void *dst, ULONG bytes)
+{
+    if (!value || (!dst && bytes)) return E_INVALIDARG;
+    if (value->vt != (VT_ARRAY | VT_UI1)) return DISP_E_TYPEMISMATCH;
+    LONG lower, upper;
+    void *array = value->value.ptr, *src;
+    if (SafeArrayGetElemsize(array) != 1 || SafeArrayGetLBound(array,1,&lower) < 0 ||
+        SafeArrayGetUBound(array,1,&upper) < 0 || (int64_t)upper-lower+1 < bytes)
+        return E_INVALIDARG;
+    HRESULT hr = SafeArrayAccessData(array,&src);
+    if (hr < 0) return hr;
+    for (ULONG i=0;i<bytes;++i) ((uint8_t *)dst)[i]=((const uint8_t *)src)[i];
+    return SafeArrayUnaccessData(array);
+}
+
+HRESULT InitPropVariantFromBuffer(const void *src, ULONG bytes, PROPVARIANT *out)
+{
+    if (!out || (!src && bytes)) return E_INVALIDARG;
+    pv_init(out, VT_EMPTY);
+    uint8_t *copy = CoTaskMemAlloc(bytes ? bytes : 1);
+    if (!copy) return (HRESULT)0x8007000eu;
+    for (ULONG i=0;i<bytes;++i) copy[i]=((const uint8_t *)src)[i];
+    out->vt = VT_VECTOR | VT_UI1;
+    out->value.vec.count = bytes;
+    out->value.vec.data = copy;
+    return S_OK;
+}
+
+HRESULT PropVariantToBuffer(const PROPVARIANT *value, void *dst, ULONG bytes)
+{
+    if (!value || (!dst && bytes)) return E_INVALIDARG;
+    if (value->vt != (VT_VECTOR | VT_UI1) && value->vt != 65 /* VT_BLOB */)
+        return DISP_E_TYPEMISMATCH;
+    if (value->value.vec.count < bytes || (!value->value.vec.data && bytes)) return E_INVALIDARG;
+    for (ULONG i=0;i<bytes;++i) ((uint8_t *)dst)[i]=((uint8_t *)value->value.vec.data)[i];
+    return S_OK;
+}

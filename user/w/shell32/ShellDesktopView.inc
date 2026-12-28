@@ -4,22 +4,34 @@ __declspec(dllimport) HANDLE CreateFileW(const WCHAR *, DWORD, DWORD, void *, DW
 __declspec(dllimport) BOOL ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
 __declspec(dllimport) COLORREF ImageList_SetBkColor(HANDLE, COLORREF);
 
-static BOOL desktop_link_target(const WCHAR *path, WCHAR *target)
+static BOOL desktop_read_link(const WCHAR *path, WCHAR *target, WCHAR *icon, int *index)
 {
     /* MS-SHLLINK ShellLinkHeader and Unicode RelativePath StringData.
      * Do not interpret links containing arguments as bare executables. */
     static const BYTE signature[20] = {76,0,0,0,1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70};
     HANDLE file = CreateFileW(path, 0x80000000u, 7, NULL, 3, 0, NULL);
     if (!file || file == (HANDLE)-1) return FALSE;
-    WORD data[41 + MAX_PATH];
+    WORD data[42 + MAX_PATH * 2];
     DWORD bytes = 0;
     BOOL ok = ReadFile(file, data, sizeof(data), &bytes, NULL);
     CloseHandle(file);
-    if (!ok || bytes < 84 || data[10] != 0x88 || data[11] || !data[38] ||
-        data[38] >= MAX_PATH || bytes != 82u + 2u * data[38]) return FALSE;
+    if (!ok || bytes < 84 || (data[10] & ~0x40) != 0x88 || data[11] || !data[38] ||
+        data[38] >= MAX_PATH || bytes < 82u + 2u * data[38]) return FALSE;
     for (unsigned i = 0; i < sizeof(signature); ++i)
         if (((BYTE *)data)[i] != signature[i]) return FALSE;
-    if (data[39 + data[38]] || data[40 + data[38]]) return FALSE;
+    unsigned end = 39 + data[38];
+    if (data[10] & 0x40) {
+        unsigned count = data[end++];
+        if (!count || count >= MAX_PATH || bytes != 2u * (end + count + 2)) return FALSE;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!data[end + i]) return FALSE;
+            if (icon) icon[i] = data[end + i];
+        }
+        if (icon) icon[count] = 0;
+        if (index) *index = (int)(data[28] | ((DWORD)data[29] << 16));
+        end += count;
+    }
+    if (bytes != 2u * (end + 2) || data[end] || data[end + 1]) return FALSE;
     WCHAR joined[MAX_PATH];
     unsigned slash = 0;
     for (unsigned i = 0; path[i]; ++i) if (path[i] == '\\') slash = i + 1;
@@ -34,13 +46,18 @@ static BOOL desktop_link_target(const WCHAR *path, WCHAR *target)
     return length && length < MAX_PATH;
 }
 
+static BOOL desktop_link_target(const WCHAR *path, WCHAR *target)
+{
+    return desktop_read_link(path, target, NULL, NULL);
+}
+
 static void desktop_add_folder(HWND list, HANDLE images, const WCHAR *directory)
 {
     WCHAR path[MAX_PATH], target[MAX_PATH], icon_path[MAX_PATH];
     unsigned base = 0;
     while (directory[base] && base < MAX_PATH - 3) { path[base] = directory[base]; ++base; }
     if (directory[base]) return;
-    path[base++] = '\\';
+    if (base && path[base-1] != '\\') path[base++] = '\\';
     path[base] = '*';
     path[base+1] = 0;
     SHELL_FIND_DATA file;
@@ -53,45 +70,82 @@ static void desktop_add_folder(HWND list, HANDLE images, const WCHAR *directory)
         while (file.name[n]) ++n;
         if (base + n >= MAX_PATH) continue;
         for (unsigned i = 0; i <= n; ++i) path[base+i] = file.name[i];
+        icon_path[0] = 0;
+        int icon_index = 0;
         if (n > 4 && CompareStringOrdinal(file.name+n-4,-1,L".lnk",-1,TRUE)==2 &&
-            desktop_link_target(path, target)) file.name[n-4] = 0;
-        else copy_path(target, path);
+            desktop_read_link(path, target, icon_path, &icon_index)) file.name[n-4] = 0;
+        else {
+            icon_path[0] = 0;
+            copy_path(target, path);
+        }
         WCHAR *owned = CoTaskMemAlloc(sizeof(target));
         if (!owned) break;
         copy_path(owned, target);
-        copy_path(icon_path, target);
-        WORD index = 0;
-        HICON icon = (file.attributes & 16) ? NULL : ExtractAssociatedIconExW(NULL, icon_path, &index, NULL);
+        HICON icon = NULL;
+        if (icon_path[0]) ExtractIconExW(icon_path, icon_index, &icon, NULL, 1);
+        unsigned length = 0;
+        while (target[length]) ++length;
+        if (!icon && !(file.attributes & 16) && length > 4 &&
+            CompareStringOrdinal(target+length-4,-1,L".exe",-1,TRUE)==2) {
+            WORD index = 0;
+            copy_path(icon_path, target);
+            icon = ExtractAssociatedIconExW(NULL, icon_path, &index, NULL);
+        }
         LVITEMW item = {0};
         item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE;
         item.iItem = (int)SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
         item.pszText = file.name;
         item.lParam = (LPARAM)owned;
-        item.iImage = ImageList_ReplaceIcon(images, -1, icon ? icon : LoadIconW(NULL, (const WCHAR *)32512));
+        if (!icon) {
+            SHELL_STOCK_ICON_INFO stock;
+            stock.Size = sizeof(stock);
+            if (SHGetStockIconInfo(file.attributes & 16 ? 3 : 0, 0x100, &stock) == S_OK)
+                icon = stock.Icon;
+        }
+        item.iImage = icon ? ImageList_ReplaceIcon(images, -1, icon) : -1;
         if (icon) DestroyIcon(icon);
         if (SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&item) < 0) CoTaskMemFree(owned);
     } while (FindNextFileW(search, &file));
     FindClose(search);
 }
 
+static void folder_clear_list(HWND list)
+{
+    int count = (int)SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
+    for (int i = 0; i < count; ++i) {
+        LVITEMW item = {0};
+        item.mask = LVIF_PARAM;
+        item.iItem = i;
+        if (SendMessageW(list, LVM_GETITEMW, 0, (LPARAM)&item))
+            CoTaskMemFree((void *)item.lParam);
+    }
+    SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+}
+
 static LRESULT desktop_view_proc(HWND view, UINT msg, WPARAM wp, LPARAM lp)
 {
     HWND list = (HWND)GetWindowLongPtrW(view, 0);
     if (msg == WM_CREATE) {
+        const CREATESTRUCTW *create = (const CREATESTRUCTW *)lp;
+        const WCHAR *directory = create->lpCreateParams;
         RECT client;
         if (!GetClientRect(view, &client)) return -1;
         list = CreateWindowExW(0, WC_LISTVIEWW, L"FolderView",
-            WS_CHILD | WS_VISIBLE | LVS_ICON | 0x800 /* LVS_ALIGNLEFT */,
+            WS_CHILD | WS_VISIBLE | LVS_ICON | (directory ? 0 : 0x800) /* LVS_ALIGNLEFT */,
             0, 0, client.right, client.bottom, view, (HMENU)1, NULL, NULL);
         if (!list) return -1;
         SetWindowLongPtrW(view, 0, (LONG_PTR)list);
         HANDLE images = ImageList_Create(32, 32, 0x21, 4, 4);
-        ImageList_SetBkColor(images, GetSysColor(1));
-        SendMessageW(list, LVM_FIRST+1, 0, GetSysColor(1));
-        SendMessageW(list, LVM_FIRST+36, 0, 0xffffff);
+        COLORREF background = GetSysColor(directory ? 5 : 1);
+        ImageList_SetBkColor(images, background);
+        SendMessageW(list, LVM_FIRST+1, 0, background);
+        SendMessageW(list, LVM_FIRST+36, 0, directory ? GetSysColor(8) : 0xffffff);
         SendMessageW(list, LVM_FIRST+3, 0, (LPARAM)images);
-        desktop_add_folder(list, images, folder_path(0x10));
-        desktop_add_folder(list, images, folder_path(0x19));
+        if (directory) desktop_add_folder(list, images, directory);
+        else {
+            desktop_add_folder(list, images, folder_path(0x10));
+            desktop_add_folder(list, images, folder_path(0x19));
+        }
         return 0;
     }
     if (msg == WM_SIZE && list) {
@@ -105,14 +159,7 @@ static LRESULT desktop_view_proc(HWND view, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (msg == WM_DESTROY && list) {
-        int count = (int)SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
-        for (int i = 0; i < count; ++i) {
-            LVITEMW item = {0};
-            item.mask = LVIF_PARAM;
-            item.iItem = i;
-            if (SendMessageW(list, LVM_GETITEMW, 0, (LPARAM)&item))
-                CoTaskMemFree((void *)item.lParam);
-        }
+        folder_clear_list(list);
         HANDLE images = (HANDLE)SendMessageW(list, LVM_FIRST+3, 0, 0);
         if (images) ImageList_Destroy(images);
         SetWindowLongPtrW(view, 0, 0);
@@ -120,7 +167,8 @@ static LRESULT desktop_view_proc(HWND view, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(view, msg, wp, lp);
 }
 
-static HWND desktop_create_view(HWND parent)
+__declspec(dllimport) BOOL GetClassInfoExW(HINSTANCE, const WCHAR *, WNDCLASSEXW *);
+static HWND folder_create_window(HWND parent, const RECT *r, const WCHAR *path)
 {
     WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);
@@ -128,8 +176,16 @@ static HWND desktop_create_view(HWND parent)
     wc.hInstance = GetModuleHandleW(L"shell32.dll");
     wc.lpszClassName = L"SHELLDLL_DefView";
     wc.lpfnWndProc = desktop_view_proc;
-    RECT r;
-    if (!RegisterClassExW(&wc) || !GetClientRect(parent, &r)) return NULL;
+    WNDCLASSEXW existing; existing.cbSize = sizeof(existing);
+    if (!GetClassInfoExW(wc.hInstance, wc.lpszClassName, &existing) &&
+        !RegisterClassExW(&wc) && GetLastError() != 1410) return NULL;
     return CreateWindowExW(0, wc.lpszClassName, NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-                           0, 0, r.right, r.bottom, parent, (HMENU)1, wc.hInstance, NULL);
+                           r->left, r->top, r->right-r->left, r->bottom-r->top,
+                           parent, (HMENU)1, wc.hInstance, (void *)path);
+}
+
+static HWND desktop_create_view(HWND parent)
+{
+    RECT r;
+    return GetClientRect(parent, &r) ? folder_create_window(parent, &r, NULL) : NULL;
 }

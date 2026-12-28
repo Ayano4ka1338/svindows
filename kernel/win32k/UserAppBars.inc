@@ -49,18 +49,23 @@ static void remove_desktop_bar(UINT64 hwnd)
     bar_positions_changed(hwnd);
 }
 
+static void bar_clip_area(BAR_RECT *area, UINT32 edge, BAR_RECT rect)
+{
+    switch (edge) {
+    case 0: if (area->left < rect.right) area->left = rect.right; break;
+    case 1: if (area->top < rect.bottom) area->top = rect.bottom; break;
+    case 2: if (area->right > rect.left) area->right = rect.left; break;
+    case 3: if (area->bottom > rect.top) area->bottom = rect.top; break;
+    }
+}
+
 static BAR_RECT bar_work_area(UINT32 before)
 {
     BAR_RECT area = {0, 0, (INT32)GfxFramebuffer.Width, (INT32)GfxFramebuffer.Height};
     for (UINT32 i = 0; i < before; ++i) {
         const DESKTOP_BAR *bar = desktop_bars + i;
         if (!bar->reserved) continue;
-        switch (bar->edge) {
-        case 0: if (area.left < bar->rect.right) area.left = bar->rect.right; break;
-        case 1: if (area.top < bar->rect.bottom) area.top = bar->rect.bottom; break;
-        case 2: if (area.right > bar->rect.left) area.right = bar->rect.left; break;
-        case 3: if (area.bottom > bar->rect.top) area.bottom = bar->rect.top; break;
-        }
+        bar_clip_area(&area,bar->edge,bar->rect);
     }
     if (area.right < area.left) area.right = area.left;
     if (area.bottom < area.top) area.bottom = area.top;
@@ -74,11 +79,31 @@ static BOOLEAN taskbar_position(BAR_MESSAGE *data)
         W32K_WINDOW_STATE *w = &g_w32k[i];
         if (w->Kind != W32K_KIND_TASKBAR || !g_window_classes[i] ||
             !KiWideEqual(g_window_classes[i]->Name, tray)) continue;
+        data->hwnd = KiUserWindowHandle(i);
         data->rect = (BAR_RECT){w->X, w->Y, w->X + w->W, w->Y + w->H};
         data->edge = w->W >= w->H ? (w->Y <= 0 ? 1 : 3) : (w->X <= 0 ? 0 : 2);
         return TRUE;
     }
     return FALSE;
+}
+
+/* The shell owns the taskbar, so it need not register itself as a client
+ * of its own appbar service. Only a docked, visible bar reserves space. */
+static BAR_RECT desktop_work_area(void)
+{
+    BAR_RECT area = bar_work_area(desktop_bar_count);
+    BAR_MESSAGE bar = {0};
+    if (taskbar_position(&bar) && g_w32k[(UINT16)bar.hwnd].Visible &&
+        !auto_hide_bars[bar.edge]) {
+        BAR_RECT r = bar.rect;
+        INT32 sw = GfxFramebuffer.Width, sh = GfxFramebuffer.Height;
+        if ((bar.edge == 0 && r.left == 0 && r.right < sw) ||
+            (bar.edge == 1 && r.top == 0 && r.bottom < sh) ||
+            (bar.edge == 2 && r.right == sw && r.left > 0) ||
+            (bar.edge == 3 && r.bottom == sh && r.top > 0))
+            bar_clip_area(&area,bar.edge,r);
+    }
+    return area;
 }
 
 static UINT64 desktop_bar_request(UINT32 message, BAR_MESSAGE *data)
@@ -142,7 +167,7 @@ static UINT64 SvNtUserAppBar(UINT64 *a)
     if (msg == 0xffffffffu) { /* internal SPI_GETWORKAREA */
         if (!MmProbeForWrite(a[1], sizeof(BAR_RECT))) return 0;
         UINT64 flags = KiIrqSave();
-        BAR_RECT rect = bar_work_area(desktop_bar_count);
+        BAR_RECT rect = desktop_work_area();
         KiIrqRestore(flags);
         memcpy((void *)a[1], &rect, sizeof(rect));
         return 1;

@@ -88,6 +88,7 @@ void W32kDestroyWindowDc(UINT64 hwnd);
 #define W32K_KIND_TASKBAR  3  /* Shell_TrayWnd: an always-on-top strip     */
 
 void W32kScreenCompose(void);
+void W32kAdvanceAnimations(void);
 void W32kScreenDamage(INT32 x, INT32 y, INT32 width, INT32 height);
 void W32kPresentWindowDamage(UINT16 slot, INT32 x, INT32 y, INT32 width, INT32 height);
 BOOLEAN W32kBeginWindowPaint(UINT64 hdc, UINT64 hwnd);

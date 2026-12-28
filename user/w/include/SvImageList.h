@@ -9,6 +9,7 @@ typedef struct {
     unsigned int Magic;
     int Width, Height, Flags, Count, Capacity;
     HBITMAP Images[SV_IMAGE_LIST_MAX];
+    unsigned char HasAlpha[SV_IMAGE_LIST_MAX];
     unsigned int Background;
     unsigned char Overlay[15]; /* one-based image indices, zero if unset */
 } SV_IMAGELIST;

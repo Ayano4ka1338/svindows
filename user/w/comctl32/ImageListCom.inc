@@ -124,13 +124,103 @@ static LONG image_resize(SV_IMAGELIST *list,int width,int height)
     return 0;
 }
 
+__declspec(dllimport) HANDLE CopyImage(HANDLE,UINT,int,int,UINT);
+
+/* S_FALSE indicates a borrowed icon. Only a new copy belongs to the caller. */
+LONG CreateSmallerIcon(HICON icon, int width, int height, HICON *out)
+{
+    if (!out) return 0x80004003u;
+    *out = NULL;
+    if (!icon || width <= 0 || height <= 0) return 0x80070057u;
+    *out = CopyImage(icon, 1, width, height, 4 /* LR_COPYRETURNORG */);
+    if (*out == icon) return 1;
+    return *out ? 0 : (LONG)0x80004005u;
+}
+
+typedef struct {
+    DWORD size;
+    HANDLE list;
+    int index;
+    HDC dc;
+    int x,y,cx,cy,src_x,src_y;
+    COLORREF background, foreground;
+    UINT style;
+    DWORD rop, state, frame;
+    COLORREF effect;
+} SV_IMAGE_DRAW;
+
+static LONG image_draw(SV_IMAGELIST *list, const SV_IMAGE_DRAW *p)
+{
+    if (!p || p->size < __builtin_offsetof(SV_IMAGE_DRAW,state) ||
+        !list || list->Magic != SV_IMAGE_LIST_MAGIC || !p->dc ||
+        p->index < 0 || p->index >= list->Count) return 0x80070057u;
+    if (!p->src_x && !p->src_y && (!p->cx || p->cx == list->Width) &&
+        (!p->cy || p->cy == list->Height) && !(p->style & 0x40))
+        return ImageList_Draw(list,p->index,p->dc,p->x,p->y,p->style) ? 0 : 0x80004005u;
+    HDC source=CreateCompatibleDC(p->dc);
+    if (!source) return 0x8007000eu;
+    HGDIOBJ old=SelectObject(source,list->Images[p->index]);
+    int w=p->cx ? p->cx : list->Width, h=p->cy ? p->cy : list->Height;
+    BOOL scale=(p->style & 0x2000) != 0;
+    BOOL ok=StretchBlt(p->dc,p->x,p->y,w,h,source,p->src_x,p->src_y,
+                       scale ? list->Width : w,scale ? list->Height : h,
+                       p->style & 0x40 ? p->rop : SRCCOPY);
+    if (old) SelectObject(source,old);
+    DeleteDC(source);
+    return ok ? 0 : 0x80004005u;
+}
+
+BOOL ImageList_DrawIndirect(const SV_IMAGE_DRAW *p)
+{
+    return p && p->size >= __builtin_offsetof(SV_IMAGE_DRAW,state) &&
+           image_draw(p->list,p)==0;
+}
+
+typedef struct {
+    BOOL icon;
+    DWORD x,y;
+    HBITMAP mask,color;
+} SV_IMAGE_ICON_INFO;
+__declspec(dllimport) HICON CreateIconIndirect(const SV_IMAGE_ICON_INFO *);
+
+HICON ImageList_GetIcon(HANDLE list, int index, UINT style)
+{
+    int w,h;
+    if (!ImageList_GetIconSize(list,&w,&h) || index<0 ||
+        index>=((SV_IMAGELIST *)list)->Count) return NULL;
+    HDC dc=CreateCompatibleDC(NULL);
+    if (!dc) return NULL;
+    SV_IMAGE_ICON_INFO info={TRUE,0,0,CreateBitmap(w,h,1,1,NULL),
+                              CreateCompatibleBitmap(dc,w,h)};
+    HICON result=NULL;
+    if (info.mask && info.color) {
+        HGDIOBJ old=SelectObject(dc,info.mask);
+        PatBlt(dc,0,0,w,h,BLACKNESS);
+        SelectObject(dc,info.color);
+        if (ImageList_Draw(list,index,dc,0,0,style))
+            result=CreateIconIndirect(&info);
+        if (old) SelectObject(dc,old);
+    }
+    DeleteDC(dc);
+    if (info.mask) DeleteObject(info.mask);
+    if (info.color) DeleteObject(info.color);
+    return result;
+}
+
+static LONG image_get_icon(HANDLE list,int index,UINT style,HICON *out)
+{
+    if (!out) return 0x80004003u;
+    *out=ImageList_GetIcon(list,index,style);
+    return *out ? 0 : (LONG)0x80004005u;
+}
+
 static LONG image_unsupported(HANDLE list,...)
 { (void)list; return 0x80004001u; }
 
 static const void *const image_methods[44] = {
     ImageList_QueryInterface, image_addref, image_release, image_add,
     image_replace_icon, image_overlay, image_unsupported, image_unsupported,
-    image_unsupported, image_remove, image_unsupported, image_unsupported,
+    image_draw, image_remove, image_get_icon, image_unsupported,
     image_unsupported, image_unsupported, image_unsupported, image_get_rect,
     image_get_size, image_set_size, image_get_count, image_unsupported,
     image_set_color, image_get_color, image_unsupported, image_unsupported,

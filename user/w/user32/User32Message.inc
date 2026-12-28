@@ -30,13 +30,124 @@ static SV_SEND_STATE *sv_send_state(BOOL create)
     if(create&&empty){empty->Thread=tid;return empty;}return 0;
 }
 
+USER32_API BOOL SetForegroundWindow(HWND hwnd);
+
+/* Only hardware presses removed from the queue participate in activation.
+ * Run WM_MOUSEACTIVATE synchronously so MA_NOACTIVATE and the two EAT
+ * results take effect before hooks or the application's message loop. */
+static BOOL sv_mouse_activate(MSG *msg)
+{
+    if (!(msg->lPrivate & 0x20000u)) return TRUE;
+    msg->lPrivate &= ~0x20000u;
+    HWND root = (HWND)(UINT_PTR)NtUserGetAncestor(msg->hwnd, 2 /* GA_ROOT */);
+    if (!root || root == GetForegroundWindow()) return TRUE;
+    LRESULT result = SendMessageW(msg->hwnd, WM_MOUSEACTIVATE, (WPARAM)root,
+                                  ((LPARAM)msg->message << 16) | 1 /* HTCLIENT */);
+    if (result != 3 && result != 4) SetForegroundWindow(root);
+    return result != 2 && result != 4;
+}
+
+/* The USER message pump ABI supplies unhooked entry points. The hook is
+ * shared by the process, but only threads that registered it opt in. */
+typedef struct {
+    DWORD size;
+    BOOL (*message)(MSG *, HWND, UINT, UINT, UINT, BOOL);
+    BOOL (*wait)(UINT, DWORD);
+    DWORD (*status)(UINT);
+    DWORD (*objects)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+} SV_PUMP;
+typedef BOOL (*SV_PUMP_INIT)(BOOL, SV_PUMP *);
+__declspec(dllimport) DWORD GetLastError(void);
+static DWORD pump_status(UINT flags);
+static DWORD pump_objects(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+__declspec(dllimport) UINT64 NtUserWaitMessage(void);
+
+static BOOL pump_message(MSG *msg, HWND hwnd, UINT first, UINT last, UINT flags, BOOL get)
+{
+    if (get) return (BOOL)(INT64)NtUserGetMessage(msg, hwnd, first, last);
+    return NtUserPeekMessage(msg, hwnd, first, last, flags) != 0;
+}
+
+static BOOL pump_wait(UINT mask, DWORD timeout)
+{
+    if (!timeout && mask == 0x4ff) return NtUserWaitMessage() != 0;
+    return pump_objects(0, NULL, timeout ? timeout : (DWORD)-1, mask, 0) == 0;
+}
+
+static const SV_PUMP default_pump = {
+    sizeof(SV_PUMP), pump_message, pump_wait, pump_status, pump_objects
+};
+static SV_PUMP installed_pump;
+static SV_PUMP_INIT pump_init;
+static DWORD pump_slot = (DWORD)-1, pump_refs;
+static int pump_lock;
+
+static UINT_PTR pump_depth(void)
+{
+    if (__atomic_load_n(&pump_slot, __ATOMIC_ACQUIRE) == (DWORD)-1) return 0;
+    DWORD error = GetLastError();
+    UINT_PTR depth = (UINT_PTR)TlsGetValue(pump_slot);
+    SetLastError(error);
+    return depth;
+}
+
+static const SV_PUMP *current_pump(void)
+{
+    return pump_depth() ? &installed_pump : &default_pump;
+}
+
+USER32_API BOOL RegisterMessagePumpHook(SV_PUMP_INIT init)
+{
+    if (!init) { SetLastError(87); return FALSE; }
+    while (__atomic_exchange_n(&pump_lock, 1, __ATOMIC_ACQUIRE)) __asm__("pause");
+    BOOL ok = FALSE;
+    if (pump_slot == (DWORD)-1)
+        __atomic_store_n(&pump_slot, TlsAlloc(), __ATOMIC_RELEASE);
+    if (pump_slot == (DWORD)-1 || (pump_refs && pump_init != init)) goto done;
+    if (!pump_refs) {
+        SV_PUMP table = default_pump;
+        if (!init(FALSE, &table)) goto done;
+        if (table.size != sizeof(table) || !table.message || !table.wait ||
+            !table.status || !table.objects) {
+            init(TRUE, NULL);
+            SetLastError(87);
+            goto done;
+        }
+        installed_pump = table;
+        pump_init = init;
+    }
+    ok = TlsSetValue(pump_slot, (void *)(pump_depth() + 1));
+    if (ok) ++pump_refs;
+    else if (!pump_refs) { pump_init = NULL; init(TRUE, NULL); }
+done:
+    __atomic_store_n(&pump_lock, 0, __ATOMIC_RELEASE);
+    return ok;
+}
+
+USER32_API BOOL UnregisterMessagePumpHook(void)
+{
+    UINT_PTR depth = pump_depth();
+    if (!depth || !TlsSetValue(pump_slot, (void *)(depth - 1))) return FALSE;
+    while (__atomic_exchange_n(&pump_lock, 1, __ATOMIC_ACQUIRE)) __asm__("pause");
+    if (!--pump_refs) {
+        SV_PUMP_INIT init = pump_init;
+        pump_init = NULL;
+        init(TRUE, NULL);
+    }
+    __atomic_store_n(&pump_lock, 0, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
 USER32_API BOOL GetMessageW(MSG *message, HWND hwnd, UINT first, UINT last)
 {
     if (!message)
         return (BOOL)-1;
     /* 1 = a message was stored, 0 = WM_QUIT, -1 = the caller's MSG was not
      * writable (the kernel's only failure). */
-    BOOL result = (BOOL)(INT64)NtUserGetMessage(message, hwnd, first, last);
+    BOOL result;
+    do {
+        result = current_pump()->message(message, hwnd, first, last, 1, TRUE);
+    } while (result > 0 && !sv_mouse_activate(message));
     SV_CBT_PROC hook = sv_thread_hook(SV_WH_GETMESSAGE);
     if (result >= 0 && hook) hook(0, 1 /* PM_REMOVE */, (LPARAM)message);
     return result;
@@ -49,7 +160,10 @@ USER32_API BOOL PeekMessageW(MSG *message, HWND hwnd, UINT first, UINT last,
         return FALSE;
     /* The kernel applies the HWND/message filters and only removes a matching
      * queued message when PM_REMOVE is set. */
-    BOOL result = NtUserPeekMessage(message, hwnd, first, last, remove) != 0;
+    BOOL result;
+    do {
+        result = current_pump()->message(message, hwnd, first, last, remove, FALSE);
+    } while (result && (remove & 1u) && !sv_mouse_activate(message));
     SV_CBT_PROC hook = sv_thread_hook(SV_WH_GETMESSAGE);
     if (result && hook) hook(0, remove & 1u, (LPARAM)message);
     return result;
@@ -60,13 +174,68 @@ USER32_API BOOL TranslateMessage(const MSG *message)
     return message && NtUserTranslateMessage(message) != 0;
 }
 
+__declspec(dllimport) UINT64 SvNtUserSetMinRect(HWND, HWND, const RECT *);
+
+typedef struct {
+    HWND listener, window;
+    UINT message;
+} SV_SHELL_LAYOUT;
+
+static SV_SHELL_LAYOUT sv_pending_layout[128];
+
+/* Query on the hook thread, where the pointer in HSHELL_GETMINRECT is
+ * meaningful. The first notification can precede the shell's layout pass. */
+static BOOL sv_query_min_rect(SV_SHELL_LAYOUT layout)
+{
+    struct {
+        HWND hwnd;
+        union { RECT rc; short legacy[4]; } bounds;
+    } info = {0};
+    info.hwnd = layout.window;
+    SendMessageW(layout.listener, layout.message, 5 /* HSHELL_GETMINRECT */, (LPARAM)&info);
+    RECT rc = info.bounds.rc;
+    if (!rc.right && !rc.bottom) {
+        /* Older shell handlers return four signed 16-bit coordinates. */
+        const short *v = info.bounds.legacy;
+        rc = (RECT){v[0], v[1], v[2], v[3]};
+    }
+    return info.hwnd == layout.window && rc.right > rc.left && rc.bottom > rc.top &&
+           SvNtUserSetMinRect(layout.listener, layout.window, &rc);
+}
+
+static void sv_shell_layout(const MSG *msg)
+{
+    SV_SHELL_LAYOUT layout = {msg->hwnd, (HWND)msg->lParam, msg->message};
+    UINT slot = LOWORD(msg->lParam);
+    if (slot >= 128) return;
+    sv_pending_layout[slot].listener = NULL;
+    if (msg->wParam != 2 && !sv_query_min_rect(layout))
+        sv_pending_layout[slot] = layout;
+}
+
+static void sv_shell_painted(HWND hwnd)
+{
+    for (UINT i = 0; i < 128; ++i) {
+        SV_SHELL_LAYOUT layout = sv_pending_layout[i];
+        if (!layout.listener || (layout.listener != hwnd && !IsChild(layout.listener, hwnd)))
+            continue;
+        sv_pending_layout[i].listener = NULL;
+        if (!sv_query_min_rect(layout)) sv_pending_layout[i] = layout;
+    }
+}
+
 USER32_API LRESULT DispatchMessageW(const MSG *message)
 {
     if (!message)
         return 0;
     /* The kernel arms a kernel-to-user callback that runs the window procedure
      * and redirects this syscall's return to the procedure's LRESULT. Invalid targets or an exhausted callback stack return 0. */
-    return (LRESULT)NtUserDispatchMessage(message);
+    LRESULT result = (LRESULT)NtUserDispatchMessage(message);
+    if ((message->lPrivate & 0x40000u) && message->message >= 0xc000)
+        sv_shell_layout(message);
+    else if (message->message == WM_PAINT)
+        sv_shell_painted(message->hwnd);
+    return result;
 }
 
 USER32_API BOOL PostMessageW(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
@@ -229,10 +398,9 @@ USER32_API int MessageBoxA(HWND hwnd, const char *text, const char *caption,
     return MessageBoxW(hwnd,text?wt:0,caption?wc:0,type);
 }
 
-__declspec(dllimport) UINT64 NtUserWaitMessage(void);
 USER32_API BOOL WaitMessage(void)
 {
-    return NtUserWaitMessage()!=0;
+    return current_pump()->wait(0x4ff, 0);
 }
 
 USER32_API BOOL GetMessageA(MSG *message, HWND hwnd, UINT first, UINT last)

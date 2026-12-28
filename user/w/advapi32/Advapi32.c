@@ -216,6 +216,7 @@ static const char *root_prefix(HKEY h)
     if (v & 0xFFFFFFFF00000000ULL)
         v &= 0xFFFFFFFFULL;
     switch (v) {
+    case 0x80000000ULL: return "\\Registry\\Machine\\Software\\Classes";
     case 0x80000002ULL: return "\\Registry\\Machine";
     case 0x80000001ULL: return "\\Registry\\User";
     case 0x80000003ULL: return "\\Registry\\User";
@@ -260,11 +261,11 @@ static void build_key_name(HKEY hKey, const char *subKey, WCHAR *wbuf,
         char path[256];
         int i = 0;
         const char *pre = root_prefix(hKey);
-        while (*pre)
+        while (*pre && i < 255)
             path[i++] = *pre++;
-        if (subKey && *subKey) {
+        if (subKey && *subKey && i < 255) {
             path[i++] = '\\';
-            while (*subKey)
+            while (*subKey && i < 255)
                 path[i++] = *subKey++;
         }
         path[i] = 0;

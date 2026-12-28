@@ -197,6 +197,7 @@ static BOOL check_scroll(HWND client)
         && DAD_AutoScroll(client, &data, &p) && scrolled == 1;
 }
 
+IMPORT void *GetProcAddress(HANDLE, const char *);
 IMPORT HICON ExtractAssociatedIconExW(HINSTANCE, WCHAR *, WORD *, WORD *);
 IMPORT BOOL DestroyIcon(HICON);
 static BOOL check_resource_icon(void)
@@ -206,6 +207,12 @@ static BOOL check_resource_icon(void)
     HICON icon = ExtractAssociatedIconExW(NULL, path, &index, &id);
     if (!icon) return FALSE;
     BOOL ok = !index && id == 234 && !GetModuleHandleW(path);
+    LONG (*scale)(HICON,int,int,HICON *) =
+        GetProcAddress(GetModuleHandleW(L"comctl32.dll"),(const char *)393);
+    HICON copy=NULL, same=NULL;
+    ok=ok && scale && scale(icon,16,16,&copy)==0 && copy && copy!=icon &&
+        scale(copy,16,16,&same)==1 && same==copy;
+    if (copy && copy!=icon) DestroyIcon(copy);
     return DestroyIcon(icon) && ok;
 }
 
@@ -216,7 +223,11 @@ typedef struct {
     LONG (*query)(image_object *, const void *, void **);
     UINT (*addref)(image_object *);
     UINT (*release)(image_object *);
-    void *operations[13];
+    void *operations[5];
+    LONG (*draw)(image_object *, const void *);
+    void *remove;
+    LONG (*get_icon)(image_object *, int, UINT, HICON *);
+    void *after_get_icon[5];
     LONG (*size)(image_object *, int *, int *);
     void *set_size;
     LONG (*count)(image_object *, int *);
@@ -240,6 +251,31 @@ static BOOL check_image_interfaces(void)
     if (SHGetImageList(1,iid,(void **)&small)<0 || !small) return FALSE;
     ok=ok && small->vt->size(small,&w,&h)==0 && w==16 && h==16 &&
        small->vt->count(small,&n)==0 && n>=2;
+    LONG (*query)(HANDLE,const void *,void **) =
+        GetProcAddress(GetModuleHandleW(L"comctl32.dll"),"HIMAGELIST_QueryInterface");
+    struct {
+        DWORD size;
+        HANDLE list;
+        int index;
+        HDC dc;
+        int x,y,cx,cy,src_x,src_y;
+        DWORD background,foreground,style,rop,state,frame,effect;
+    } params = {0};
+    params.size=sizeof(params);
+    params.dc=CreateCompatibleDC(NULL);
+    HBITMAP image=CreateCompatibleBitmap(params.dc,16,16);
+    if (image) SelectObject(params.dc,image);
+    base=NULL;
+    ok=ok && image && query && query(small,iid,(void **)&base)==0 && base==small &&
+       base->vt->draw(base,&params)==0;
+    HICON extracted=NULL;
+    ok=ok && base->vt->get_icon(base,0,0,&extracted)==0 && extracted &&
+       DestroyIcon(extracted);
+    params.index=n;
+    ok=ok && base->vt->draw(base,&params)<0;
+    if (base) base->vt->release(base);
+    if (params.dc) DeleteDC(params.dc);
+    if (image) DeleteObject(image);
     small->vt->release(small);
     return ok;
 }
@@ -248,7 +284,9 @@ static BOOL check_images(void)
 {
     HANDLE large, small;
     int link = SHGetIconOverlayIndexW(NULL, 0x0ffffffe);
-    return link > 0 && link == SHGetIconOverlayIndexW(NULL, 0x0ffffffe)
+    int app = Shell_GetCachedImageIndexW(L"C:\\WINDOWS7\\calc.exe",0,0);
+    return app >= 2 && app == Shell_GetCachedImageIndexW(L"C:\\windows7\\CALC.EXE",0,0)
+           && link > 0 && link == SHGetIconOverlayIndexW(NULL, 0x0ffffffe)
            && SHGetIconOverlayIndexW(NULL, 0x0fffffff) != link
            && SHGetIconOverlayIndexW(NULL, 0) == -1
            && Shell_GetImageLists(&large, &small) && large && small && large != small &&
@@ -643,6 +681,46 @@ static LONG factory_create(local_factory *f,void *outer,const DWORD *iid,void **
     if (outer) return (LONG)0x80040110u;
     return service_query(f->service,iid,out);
 }
+typedef struct test_context test_context;
+struct test_context {
+    const struct {
+        void *query, *add;
+        DWORD (*release)(test_context *);
+        LONG (*bind)(test_context *, void *);
+        void *revoke;
+        LONG (*clear)(test_context *);
+        void *set_options, *get_options, *rot;
+        LONG (*set)(test_context *, const WCHAR *, void *);
+        LONG (*get)(test_context *, const WCHAR *, void **);
+        void *enumerate;
+        LONG (*remove)(test_context *, const WCHAR *);
+    } *vt;
+};
+IMPORT LONG CreateBindCtx(DWORD, test_context **);
+
+static BOOL check_context(void)
+{
+    static const test_service_methods vt={service_query,service_add,service_release,service_owner};
+    test_service first={&vt,1,NULL}, second={&vt,1,NULL};
+    test_context *a=NULL, *b=NULL;
+    if (CreateBindCtx(0,&a)) return FALSE;
+    void *result = NULL;
+    WCHAR name[] = L"UI During Binding";
+    BOOL ok = !CreateBindCtx(0,&b) && a!=b &&
+        !a->vt->set(a,name,&first) && first.refs==2;
+    name[0]='X';
+    ok = ok && b->vt->get(b,L"UI During Binding",&result)<0 && !result &&
+        !a->vt->get(a,L"UI During Binding",&result) && result==&first && first.refs==3;
+    if (result) service_release(result);
+    ok = ok && !a->vt->set(a,L"UI During Binding",&second) && first.refs==1 &&
+         !a->vt->bind(a,&first) && first.refs==2 && !a->vt->clear(a) &&
+         first.refs==1 && second.refs==2 && !a->vt->remove(a,L"UI During Binding") &&
+         second.refs==1 && !a->vt->set(a,NULL,&second);
+    if (b) b->vt->release(b);
+    a->vt->release(a);
+    return ok && first.refs==1 && second.refs==1;
+}
+
 static BOOL check_class_registration(void)
 {
     static const DWORD cls[]={0x9223eda3,0x457627cf,0xda761e94,0x11acb705};
@@ -659,6 +737,27 @@ static BOOL check_class_registration(void)
     if (result==&service) service_release(&service);
     return CoRevokeClassObject(cookie)==0 && factory.refs==1 && ok &&
            CoCreateInstance(cls,NULL,1,iid,&result)<0 && !result;
+}
+
+static BOOL check_clsid_registry(void)
+{
+    typedef LONG (*get_key_fn)(const DWORD *, const WCHAR *, BOOL, BOOL, DWORD, HANDLE *);
+    get_key_fn get_key = (get_key_fn)GetProcAddress(GetModuleHandleW(L"shlwapi.dll"),
+                                                    (const char *)344);
+    /* KEY_QUERY_VALUE is argument five, the output handle is argument six. */
+    const DWORD id[] = {0x93a56381, 0x485ae0cd, 0x81670eb6, 0x1bf8129e};
+    HANDLE key = NULL;
+    if (!get_key || get_key(id, L"InprocServer32", FALSE, FALSE, 1, &key) || !key)
+        return FALSE;
+    DWORD size = 0, type = 0;
+    LONG err = RegQueryValueExW(key, NULL, NULL, &type, NULL, &size);
+    RegCloseKey(key);
+    if (err || type != 1 || size <= sizeof(WCHAR)) return FALSE;
+    if (get_key(id, L"Settings", TRUE, TRUE, 3, &key) || !key) return FALSE;
+    RegCloseKey(key);
+    if (get_key(id, L"Settings", TRUE, FALSE, 1, &key) || !key) return FALSE;
+    RegCloseKey(key);
+    return TRUE;
 }
 
 static BOOL check_shell_helpers(void)
@@ -833,7 +932,6 @@ static BOOL check_view_bags(void)
 }
 
 IMPORT HANDLE LoadLibraryA(const char *);
-IMPORT void *GetProcAddress(HANDLE, const char *);
 
 IMPORT BOOL SHCreateThread(DWORD (*)(void *), void *, DWORD, DWORD (*)(void *));
 IMPORT HANDLE CreateEventW(void *, BOOL, BOOL, const WCHAR *);
@@ -861,6 +959,67 @@ static BOOL check_shell_worker(void)
         callback_thread && callback_thread != GetCurrentThreadId() &&
         WaitForSingleObject(done, 5000) == 0 && worker_thread == callback_thread;
     CloseHandle(done);
+    return ok;
+}
+
+typedef struct {
+    const void *vt;
+    DWORD refs,thread;
+    HANDLE done;
+} test_job;
+static DWORD job_ref(test_job *j) { return __atomic_add_fetch(&j->refs,1,__ATOMIC_RELAXED); }
+static DWORD job_unref(test_job *j)
+{
+    DWORD n=__atomic_sub_fetch(&j->refs,1,__ATOMIC_ACQ_REL);
+    if (n==1) SetEvent(j->done);
+    return n;
+}
+static LONG job_run(test_job *j)
+{
+    j->thread=GetCurrentThreadId();
+    return 0;
+}
+static BOOL check_scheduler(void)
+{
+    static const DWORD cls[]={0x603d3800,0x11d0bd81,0xc000a5a3,0xec06d74f};
+    static const DWORD iid[]={0x6ccb7be0,0x11d06807,0xc00010b8,0xec06d74f};
+    static const void *const methods[]={NULL,job_ref,job_unref,job_run};
+    static test_job job;
+    struct scheduler {
+        const struct {
+            void *query,*addref;
+            DWORD (*release)(void *);
+            LONG (*add)(void *,void *,const DWORD *,UINT_PTR,DWORD);
+        } *vt;
+    } *s=NULL;
+    if (CoCreateInstance(cls,NULL,1,iid,(void **)&s)<0 || !s) return FALSE;
+    job=(test_job){methods,1,0,CreateEventW(NULL,FALSE,FALSE,NULL)};
+    BOOL ok=job.done && s->vt->add(s,&job,cls,42,0x10000000)==0 &&
+        WaitForSingleObject(job.done,5000)==0 && job.refs==1 && job.thread &&
+        job.thread!=GetCurrentThreadId();
+    s->vt->release(s);
+    if (job.done && job.refs==1) CloseHandle(job.done);
+    return ok;
+}
+
+static BOOL check_resolver(HWND window)
+{
+    static const DWORD cls[]={0x660b90c8,0x4b5873a9,0x5b35ae8c,0x1b34557f};
+    static const DWORD iid[]={0x46a6eeff,0x4dc6908e,0xbe64a692,0x1cb47791};
+    struct resolver {
+        const struct {
+            void *query,*addref;
+            DWORD (*release)(void *);
+            void *link;
+            LONG (*window)(void *,HWND,WCHAR **,BOOL *,BOOL *,BOOL *);
+        } *vt;
+    } *r=NULL;
+    if (CoCreateInstance(cls,NULL,1,iid,(void **)&r)<0 || !r) return FALSE;
+    WCHAR *id=NULL;
+    BOOL explicit_id=TRUE;
+    BOOL ok=r->vt->window(r,window,&id,NULL,&explicit_id,NULL)==0 && id && *id && !explicit_id;
+    CoTaskMemFree(id);
+    r->vt->release(r);
     return ok;
 }
 
@@ -914,6 +1073,31 @@ static BOOL check_bar_colors(HWND bar)
     ok=ok && color && color!=0xffffffffu && color!=RGB(12,34,56);
     if (dc) DeleteDC(dc);
     if (image) DeleteObject(image);
+    return ok;
+}
+
+static BOOL check_toolbar_strings(HWND parent)
+{
+    HWND bar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, WS_CHILD, 0, 0, 240, 32,
+                               parent, (HMENU)75, NULL, NULL);
+    if (!bar) return FALSE;
+    TBBUTTON buttons[3] = {0}, out = {0};
+    WCHAR caption[] = L"Open";
+    buttons[0].iString = 1;
+    buttons[1].iString = -1;
+    buttons[2].iString = (INT_PTR)caption;
+    BOOL ok = SendMessageW(bar, TB_ADDBUTTONSW, 3, (LPARAM)buttons);
+    caption[0] = 'X';
+    SendMessageW(bar, TB_AUTOSIZE, 0, 0);
+    RECT before, after;
+    ok = ok && GetWindowRect(bar, &before) &&
+        SendMessageW(bar, TB_GETBUTTON, 2, (LPARAM)&out) && out.iString > 0xffff &&
+        *(const WCHAR *)out.iString == 'O' &&
+        SendMessageW(bar, TB_ADDSTRINGW, 0, (LPARAM)L"First\0Long second command\0") == 0;
+    SendMessageW(bar, TB_AUTOSIZE, 0, 0);
+    ok = ok && GetWindowRect(bar, &after) && after.right > before.right &&
+         SendMessageW(bar, TB_DELETEBUTTON, 2, 0);
+    DestroyWindow(bar);
     return ok;
 }
 
@@ -1089,8 +1273,251 @@ static BOOL check_pointer_array(void)
     return count == 2 && copied == 2;
 }
 
+IMPORT BOOL IsWindowVisible(HWND);
+static BOOL check_default_show(void)
+{
+    HWND hidden=CreateWindowExW(0,L"EDIT",NULL,WS_VISIBLE,CW_USEDEFAULT,
+        SW_HIDE,CW_USEDEFAULT,0,NULL,NULL,NULL,NULL);
+    RECT bounds;
+    BOOL ok=hidden && !IsWindowVisible(hidden) && GetWindowRect(hidden,&bounds) &&
+        bounds.right>bounds.left && bounds.bottom>bounds.top;
+    if (hidden) DestroyWindow(hidden);
+    HWND visible=CreateWindowExW(0,L"EDIT",NULL,WS_VISIBLE,CW_USEDEFAULT,
+        CW_USEDEFAULT,CW_USEDEFAULT,0,NULL,NULL,NULL,NULL);
+    ok=ok && visible && IsWindowVisible(visible);
+    if (visible) DestroyWindow(visible);
+    return ok;
+}
+
+IMPORT LONG CoInitializeEx(void *, DWORD);
+IMPORT LONG CoGetApartmentType(int *, int *);
+IMPORT void CoUninitialize(void);
+IMPORT LONG OleInitialize(void *);
+IMPORT void OleUninitialize(void);
+
+IMPORT LONG PropVariantCopy(value *, const value *);
+static BOOL check_variant_buffers(void)
+{
+    HANDLE module = LoadLibraryA("propsys.dll");
+    if (!module) return FALSE;
+    for (unsigned i=0;i<2;++i) {
+        LONG (*init)(const void *, DWORD, value *) = GetProcAddress(module,
+            i ? "InitPropVariantFromBuffer" : "InitVariantFromBuffer");
+        LONG (*read)(const value *, void *, DWORD) = GetProcAddress(module,
+            i ? "PropVariantToBuffer" : "VariantToBuffer");
+        DWORD input = 0xff001234u, output = 0;
+        value original = {0}, copy = {0};
+        if (!init || !read || init(&input, sizeof(input), &original) ||
+            original.type != (i ? 0x1011 : 0x2011) ||
+            PropVariantCopy(&copy, &original) || PropVariantClear(&original))
+            return FALSE;
+        input = 0;
+        if (read(&copy, &output, sizeof(output)) || output != 0xff001234u ||
+            read(&copy, &output, sizeof(output)+1) >= 0 || PropVariantClear(&copy))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+typedef struct {
+    DWORD size;
+    BOOL (*message)(MSG *, HWND, UINT, UINT, UINT, BOOL);
+    BOOL (*wait)(UINT, DWORD);
+    DWORD (*status)(UINT);
+    DWORD (*objects)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+} TEST_PUMP;
+static DWORD (*real_status)(UINT);
+static unsigned pump_started, pump_stopped, pump_calls;
+static DWORD count_status(UINT flags)
+{
+    ++pump_calls;
+    return real_status(flags);
+}
+
+static BOOL install_pump(BOOL stopping, TEST_PUMP *table)
+{
+    if (stopping) { ++pump_stopped; return !table; }
+    if (!table || table->size != sizeof(*table) || !table->message ||
+        !table->wait || !table->status || !table->objects) return FALSE;
+    ++pump_started;
+    real_status = table->status;
+    table->status = count_status;
+    return TRUE;
+}
+
+static BOOL check_pump(void)
+{
+    HMODULE user = GetModuleHandleW(L"user32.dll");
+    BOOL (*install)(BOOL (*)(BOOL, TEST_PUMP *)) = GetProcAddress(user, "RegisterMessagePumpHook");
+    BOOL (*remove)(void) = GetProcAddress(user, "UnregisterMessagePumpHook");
+    if (!install || !remove || install(NULL) || !install(install_pump)) return FALSE;
+    BOOL nested = install(install_pump);
+    GetQueueStatus(8);
+    if (nested && !remove()) return FALSE;
+    GetQueueStatus(8);
+    if (!remove()) return FALSE;
+    GetQueueStatus(8);
+    return nested && pump_started == 1 && pump_stopped == 1 && pump_calls == 2 && !remove();
+}
+
+static BOOL check_apartment(void)
+{
+    int type, qualifier;
+    if (CoGetApartmentType(&type, &qualifier) != (LONG)0x800401f0u ||
+        CoInitializeEx(NULL, 2) != 0 || OleInitialize(NULL) != 0 ||
+        CoInitializeEx(NULL, 0) != (LONG)0x80010106u) return FALSE;
+    OleUninitialize();
+    if (CoGetApartmentType(&type, &qualifier) || type != 3 || qualifier) return FALSE;
+    CoUninitialize();
+    if (CoInitializeEx(NULL, 0) || CoGetApartmentType(&type, &qualifier) || type != 1)
+        return FALSE;
+    CoUninitialize();
+    return CoGetApartmentType(&type, &qualifier) == (LONG)0x800401f0u;
+}
+
+typedef struct test_id_enum test_id_enum;
+struct test_id_enum {
+    const struct {
+        void *query, *add;
+        DWORD (*release)(test_id_enum *);
+        LONG (*next)(test_id_enum *, DWORD, void **, DWORD *);
+    } *vt;
+};
+typedef struct test_folder test_folder;
+struct test_folder {
+    const struct {
+        void *query, *add;
+        DWORD (*release)(test_folder *);
+        void *parse;
+        LONG (*enumerate)(test_folder *, HWND, DWORD, test_id_enum **);
+        LONG (*bind)(test_folder *, const void *, void *, const DWORD *, test_folder **);
+        void *storage, *compare, *view;
+        LONG (*attributes)(test_folder *, UINT, const void *const *, DWORD *);
+    } *vt;
+};
+IMPORT LONG SHBindToParent(const void *, const DWORD *, test_folder **, const void **);
+
+typedef struct test_item test_item;
+struct test_item {
+    const struct {
+        void *query, *add;
+        DWORD (*release)(test_item *);
+        LONG (*bind)(test_item *, void *, const DWORD *, const DWORD *, test_folder **);
+    } *vt;
+};
+IMPORT LONG SHCreateItemFromIDList(const void *, const DWORD *, test_item **);
+
+static LONG browser_query(test_service *browser, const DWORD *iid, void **out)
+{
+    *out = NULL;
+    if (iid[0] != 0x114 && iid[0] != 0) return (LONG)0x80004002u;
+    *out = browser;
+    service_add(browser);
+    return 0;
+}
+
+static LONG browser_window(test_service *browser, void *out)
+{
+    *(HWND *)out = browser->owner;
+    return 0;
+}
+
+static BOOL check_folder_view(HWND parent)
+{
+    static const test_service_methods methods = {browser_query,service_add,service_release,browser_window};
+    test_service browser = {&methods,1,parent};
+    static const DWORD item_iid[] = {0x43826d1e,0x42eee718,0xe2a155bc,0xfe7bc361};
+    static const DWORD sf_view[] = {0x3981e226,0x11d3f559,0xc0003a8e,0xd537684f};
+    static const DWORD view_iid[] = {0x214e3,0,0xc0,0x46000000};
+    test_item *item = NULL;
+    void *pidl = ILCreateFromPathW(L"C:\\Windows7");
+    if (!pidl) return FALSE;
+    LONG hr = SHCreateItemFromIDList(pidl,item_iid,&item);
+    ILFree(pidl);
+    if (hr || !item) return FALSE;
+    test_folder *view = NULL;
+    hr = item->vt->bind(item,NULL,sf_view,view_iid,&view);
+    item->vt->release(item);
+    if (hr || !view) return FALSE;
+    void **vt = *(void ***)view;
+    DWORD settings[] = {1,0};
+    RECT r = {0,0,240,180};
+    HWND window = NULL;
+    LONG (*create)(void *,void *,DWORD *,void *,RECT *,HWND *) = vt[9];
+    LONG (*refresh)(void *) = vt[8], (*destroy)(void *) = vt[10];
+    BOOL ok = !create(view,NULL,settings,&browser,&r,&window) && window && browser.refs==2;
+    HWND list = window ? GetDlgItem(window,1) : NULL;
+    int count = list ? (int)SendMessageW(list,LVM_GETITEMCOUNT,0,0) : 0;
+    ok = ok && count>0 && !refresh(view) && SendMessageW(list,LVM_GETITEMCOUNT,0,0)==count;
+    static const DWORD frame_class[] = {0xbde9ee7c,0x4fcf329f,0xc6f87aba,0x9d57b4e9};
+    static const DWORD frame_iid[] = {0x12e418eb,0x4b3e5c72,0xf67c6bbf,0xe5a1e4ae};
+    void *frame = NULL;
+    ok = ok && !CoCreateInstance(frame_class,NULL,1,frame_iid,&frame) && frame;
+    if (frame) {
+        void **methods = *(void ***)frame;
+        LONG (*init)(void *,void *,const RECT *,HWND *) = methods[5];
+        LONG (*attach)(void *,void *,HWND,void *,BOOL) = methods[7];
+        HWND host = NULL;
+        RECT bounds;
+        ok = !init(frame,&browser,&r,&host) && host && !attach(frame,view,window,NULL,TRUE)
+             && GetParent(window)==host && SetWindowPos(host,NULL,0,0,320,200,SWP_NOZORDER|SWP_NOACTIVATE)
+             && GetClientRect(list,&bounds) && bounds.right==320 && bounds.bottom==200 && ok;
+    }
+    ok = !destroy(view) && browser.refs==1 && ok;
+    view->vt->release(view);
+    if (frame) ((DWORD (*)(void *))(*(void ***)frame)[2])(frame);
+    return ok;
+}
+
+static BOOL check_folder_binding(void)
+{
+    static const DWORD iid[] = {0x214e6, 0, 0xc0, 0x46000000};
+    void *pidl = ILCreateFromPathW(L"C:\\WINDOWS7");
+    const void *child = NULL;
+    test_folder *parent = NULL, *folder = NULL;
+    DWORD mask = 0x60000000;
+    BOOL ok = pidl && !SHBindToParent(pidl, iid, &parent, &child) && parent && child &&
+        !parent->vt->attributes(parent, 1, &child, &mask) && mask == 0x60000000 &&
+        !parent->vt->bind(parent, child, NULL, iid, &folder) && folder &&
+        !folder->vt->attributes(folder, 0, NULL, &mask) && mask == 0x60000000;
+    static const DWORD item_iid[] = {0x43826d1e,0x42eee718,0xe2a155bc,0xfe7bc361};
+    static const DWORD sf_object[] = {0x3981e224,0x11d3f559,0xc0003a8e,0xd537684f};
+    test_item *item = NULL;
+    test_folder *bound = NULL;
+    ok = ok && !SHCreateItemFromIDList(pidl,item_iid,&item) && item &&
+         !item->vt->bind(item,NULL,sf_object,iid,&bound) && bound;
+    if (bound) bound->vt->release(bound);
+    if (item) item->vt->release(item);
+    test_id_enum *files = NULL;
+    void *first = NULL;
+    ok = ok && !folder->vt->enumerate(folder, NULL, 0x40, &files) && files &&
+         !files->vt->next(files, 1, &first, NULL) && first;
+    if (ok) {
+        const void *entry = first;
+        mask = 0x60000000;
+        ok = !folder->vt->attributes(folder, 1, &entry, &mask) && mask == 0x40000000;
+    }
+    ILFree(first);
+    if (files) files->vt->release(files);
+    if (folder) folder->vt->release(folder);
+    if (parent) parent->vt->release(parent);
+    ILFree(pidl);
+    return ok;
+}
+
 void start(void)
 {
+    BOOL buffers = check_variant_buffers();
+    NtDisplayString(buffers ? "PASS VARIANT and PROPVARIANT byte buffers\n" : "FAIL VARIANT and PROPVARIANT byte buffers\n");
+    BOOL pump = check_pump();
+    NtDisplayString(pump ? "PASS USER message pump hook\n" : "FAIL USER message pump hook\n");
+    BOOL apartments = check_apartment();
+    NtDisplayString(apartments ? "PASS COM apartment lifecycle\n" : "FAIL COM apartment lifecycle\n");
+    BOOL binding = check_folder_binding();
+    NtDisplayString(binding ? "PASS IShellFolder binding and attributes\n" : "FAIL IShellFolder binding and attributes\n");
+    BOOL default_show=check_default_show();
+    NtDisplayString(default_show ? "PASS default coordinates and show command\n" :
+                                   "FAIL default coordinates and show command\n");
     BOOL worker = check_shell_worker();
     NtDisplayString(worker ? "PASS shell worker startup\n" : "FAIL shell worker startup\n");
     BOOL records = check_structure_array();
@@ -1099,6 +1526,9 @@ void start(void)
     NtDisplayString(pointers ? "PASS DPA ordinals and callbacks\n" : "FAIL DPA ordinals and callbacks\n");
     BOOL bags = check_view_bags();
     NtDisplayString(bags ? "PASS view property bags and 4K stream\n" : "FAIL view property bags and 4K stream\n");
+    BOOL clsid_keys = check_clsid_registry();
+    NtDisplayString(clsid_keys ? "PASS SHLWAPI ordinal 344 registry access\n" :
+                                 "FAIL SHLWAPI ordinal 344 registry access\n");
     BOOL helpers = check_shell_helpers();
     NtDisplayString(helpers ? "PASS SHLWAPI URL, number and owner\n" : "FAIL SHLWAPI URL, number and owner\n");
     BOOL categoriesOk = check_categories();
@@ -1175,8 +1605,14 @@ void start(void)
     }
     link_ok = link_ok && link_activated;
     NtDisplayString(link_ok ? "PASS SysLink sizing and activation\n" : "FAIL SysLink sizing and activation\n");
+    BOOL scheduler_ok=check_scheduler();
+    NtDisplayString(scheduler_ok ? "PASS shell runnable task\n" : "FAIL shell runnable task\n");
+    BOOL resolver_ok=check_resolver(client);
+    NtDisplayString(resolver_ok ? "PASS application identity\n" : "FAIL application identity\n");
     BOOL site_ok=check_site();
     NtDisplayString(site_ok ? "PASS object site binding\n" : "FAIL object site binding\n");
+    BOOL context_ok=check_context();
+    NtDisplayString(context_ok ? "PASS isolated binding contexts\n" : "FAIL isolated binding contexts\n");
     BOOL registration_ok=check_class_registration();
     NtDisplayString(registration_ok ? "PASS registered COM factory\n" : "FAIL registered COM factory\n");
     BOOL font_ok = check_icon_font();
@@ -1190,6 +1626,10 @@ void start(void)
     NtDisplayString(subscription ? "PASS session notification lifetime\n" : "FAIL session notification lifetime\n");
     BOOL split_ok=check_split(client);
     NtDisplayString(split_ok ? "PASS split button actions\n" : "FAIL split button actions\n");
+    BOOL view_ok = check_folder_view(client);
+    NtDisplayString(view_ok ? "PASS shell folder view lifecycle\n" : "FAIL shell folder view lifecycle\n");
+    BOOL toolbar_ok = check_toolbar_strings(client);
+    NtDisplayString(toolbar_ok ? "PASS toolbar string ownership and indices\n" : "FAIL toolbar string ownership and indices\n");
     BOOL rebar_ok = check_rebar(client);
     NtDisplayString(rebar_ok ? "PASS rebar band geometry\n" : "FAIL rebar band geometry\n");
     BOOL bars = check_appbars(client);
@@ -1249,5 +1689,5 @@ void start(void)
     ok = ok && again && again != desktop && GetShellWindow() == again &&
          DestroyWindow(again) && !GetShellWindow();
     NtDisplayString(ok ? "PASS shell desktop lifecycle\n" : "FAIL shell desktop lifecycle\n");
-    ExitProcess(!(subscription && site_ok && registration_ok && split_ok && font_ok && list_ok && rebar_ok && pager_ok && tooltip_ok && link_ok && records && worker && pointers && queue && input && transform && dispatch && bags && helpers && measurement && categoriesOk && descriptions && conditionOk && stack && bars && scroll && search && selection && resources && images && properties && formats && volume && ok && notify && signaled && connected && settings));
+    ExitProcess(!(buffers && pump && apartments && binding && clsid_keys && default_show && subscription && scheduler_ok && resolver_ok && site_ok && context_ok && registration_ok && split_ok && font_ok && list_ok && view_ok && toolbar_ok && rebar_ok && pager_ok && tooltip_ok && link_ok && records && worker && pointers && queue && input && transform && dispatch && bags && helpers && measurement && categoriesOk && descriptions && conditionOk && stack && bars && scroll && search && selection && resources && images && properties && formats && volume && ok && notify && signaled && connected && settings));
 }

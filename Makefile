@@ -470,7 +470,7 @@ $(UXTHEME): user/w/uxtheme/Uxtheme.c user/w/uxtheme/Uxtheme.h $(GDI32) $(KERNEL3
 	$(CLANGWIN) -DSV_UXTHEME_BUILD $(NOTEPAD_INC) -c user/w/uxtheme/Uxtheme.c -o $(BUILD)/uxtheme.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x240000000 \
 	           /out:$@ /implib:$(UXTHEMELIB) /export:DrawThemeBackgroundEx,@47 /export:UxThemeWindowActive,@86,NONAME \
-	           $(BUILD)/uxtheme.obj $(GDI32LIB) $(KERNEL32LIB)
+	           $(BUILD)/uxtheme.obj $(GDI32LIB) $(KERNEL32LIB) $(NTDLLLIB)
 	@echo "  DLL   $@"
 
 # Shared common controls are a separate Win32 library layered on USER32/GDI32.
@@ -499,12 +499,16 @@ $(COMCTL32): $(UXTHEME) $(COMCTL32_SRC) $(COMCTL32_HEADERS) user/w/comctl32/Comc
 	           $(UXTHEMELIB) $(USER32LIB) $(GDI32LIB) $(KERNEL32LIB)
 	@echo "  DLL   $@"
 
-$(SHELL32): user/w/shell32/Shell32.c user/w/shell32/Shell32.def $(wildcard user/w/shell32/*.inc) $(COMCTL32_HEADERS) $(KERNEL32) $(USER32) $(COMCTL32) $(ADVAPI32) $(PROPSYS) $(SHLWAPI)
+$(BUILD)/shell32.res: user/w/shell32/Shell32.rc $(wildcard user/w/shell32/icons/*.ico)
+	@mkdir -p $(BUILD)
+	llvm-rc /fo $@ $<
+
+$(SHELL32): $(BUILD)/shell32.res user/w/shell32/Shell32.c user/w/shell32/Shell32.def $(wildcard user/w/shell32/*.inc) $(COMCTL32_HEADERS) $(KERNEL32) $(USER32) $(COMCTL32) $(ADVAPI32) $(PROPSYS) $(SHLWAPI)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) $(NOTEPAD_INC) -c user/w/shell32/Shell32.c -o $(BUILD)/shell32.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x260000000 \
 	           /def:user/w/shell32/Shell32.def /out:$@ /implib:$(SHELL32LIB) \
-	           $(BUILD)/shell32.obj $(USER32LIB) $(KERNEL32LIB) $(COMCTL32LIB) $(ADVAPI32LIB) $(BUILD)/propsys.lib $(GDI32LIB) $(BUILD)/shlwapi.lib
+	           $(BUILD)/shell32.obj $(BUILD)/shell32.res $(USER32LIB) $(KERNEL32LIB) $(COMCTL32LIB) $(ADVAPI32LIB) $(BUILD)/propsys.lib $(GDI32LIB) $(BUILD)/shlwapi.lib
 	@echo "  DLL   $@"
 
 $(ADVPACK): user/w/advpack/Advpack.c
@@ -545,7 +549,7 @@ $(USP10): user/w/usp10/Usp10.c
 	           /out:$@ $(BUILD)/usp10.obj
 	@echo "  DLL   $@"
 
-$(OLEAUT32): user/w/oleaut32/Oleaut32.c user/w/oleaut32/Oleaut32.def $(KERNEL32)
+$(OLEAUT32): user/w/oleaut32/Oleaut32.c user/w/oleaut32/SafeArray.inc user/w/oleaut32/Oleaut32.def $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/oleaut32/Oleaut32.c -o $(BUILD)/oleaut32.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x290000000 \
@@ -560,11 +564,11 @@ $(ODBC32): user/w/odbc32/Odbc32.c user/w/odbc32/Odbc32.def
 	           /def:user/w/odbc32/Odbc32.def /out:$@ $(BUILD)/odbc32.obj
 	@echo "  DLL   $@"
 
-$(PROPSYS): user/w/propsys/Propsys.c user/w/propsys/PropertyStore.inc user/w/propsys/Propsys.def $(KERNEL32)
+$(PROPSYS): user/w/propsys/Propsys.c user/w/propsys/PropertyStore.inc user/w/propsys/Propsys.def $(KERNEL32) $(OLEAUT32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/propsys/Propsys.c -o $(BUILD)/propsys.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x2C0000000 \
-	           /def:user/w/propsys/Propsys.def /out:$@ $(BUILD)/propsys.obj $(KERNEL32LIB)
+	           /def:user/w/propsys/Propsys.def /out:$@ $(BUILD)/propsys.obj $(KERNEL32LIB) $(BUILD)/oleaut32.lib
 	@echo "  DLL   $@"
 
 $(MSFTEDIT): user/w/msftedit/Msftedit.c user/w/msftedit/Msftedit.def

@@ -339,11 +339,14 @@ static void KiPublishWindowState(UINT64 window, UINT32 style, UINT32 exstyle,
 /* Private client contract: hwnd, class index, value, write flag. */
 static UINT64 NtUserClassLong(UINT64 *a)
 {
-    if (!KiUserWindowValid(a[0], TRUE)) return 0;
+    BOOLEAN icon_read = !a[3] && ((INT32)a[1] == -14 || (INT32)a[1] == -34);
+    if (!KiUserWindowValid(a[0], !icon_read)) return 0;
     USER_CLASS_LOCAL *cls=g_window_classes[(UINT16)a[0]];
     if (!cls) return 0;
     INT32 index=(INT32)a[1]; UINT64 old=0;
     switch(index) {
+    case -14: old=cls->Icon; if(a[3])cls->Icon=a[2]; break;
+    case -34: old=cls->SmallIcon; if(a[3])cls->SmallIcon=a[2]; break;
     case -32: if (!a[3]) old=cls->Atom; break; /* GCW_ATOM is read-only. */
     case -24: old=cls->WndProc; if(a[3])cls->WndProc=a[2]; break;
     case -10: old=cls->BackgroundBrush; if(a[3])cls->BackgroundBrush=a[2]; break;

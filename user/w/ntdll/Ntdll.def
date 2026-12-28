@@ -146,6 +146,9 @@ EXPORTS
     SvNtUserGetMessagePos
     SvNtUserIsIconic
     SvNtUserCreateIconHandle
+    SvNtUserIconPixels
+    SvNtUserSetMinRect
+    SvNtUserSetNonClientTheme
     SvNtUserDestroyIcon
     SvNtUserGetShellWindow
     SvNtUserSetShellWindow

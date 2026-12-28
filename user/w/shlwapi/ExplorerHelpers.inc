@@ -1,7 +1,10 @@
 /* SHLWAPI registry helpers, following Wine shlwapi/reg.c and shcore. */
-long SHRegGetCLSIDKeyW(const void *id, const WCHAR *child, int user, int create, void **key)
+long SHRegGetCLSIDKeyW(const void *id, const WCHAR *child, int user, int create,
+                       unsigned long access, void **key)
 {
-    static const WCHAR prefix[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\";
+    /* Win7 ordinal 344 takes REGSAM before the output handle. */
+    const WCHAR *prefix = user ? L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\"
+                               : L"CLSID\\";
     WCHAR path[256];
     if (!key || !id) return (long)0x80070057u;
     *key = 0;
@@ -18,8 +21,8 @@ long SHRegGetCLSIDKeyW(const void *id, const WCHAR *child, int user, int create,
         path[n] = 0;
     }
     void *root = user ? SHELL_CURRENT_USER : (void *)0x80000000ull;
-    long err = create ? RegCreateKeyExW(root, path, 0, 0, 0, 0x2001f, 0, key, 0)
-                      : RegOpenKeyExW(root, path, 0, 0x20019, key);
+    long err = create ? RegCreateKeyExW(root, path, 0, 0, 0, access, 0, key, 0)
+                      : RegOpenKeyExW(root, path, 0, access, key);
     return err ? (long)(0x80070000u | (err & 0xffff)) : 0;
 }
 

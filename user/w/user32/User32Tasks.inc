@@ -287,6 +287,12 @@ USER32_API DWORD MsgWaitForMultipleObjects(DWORD count, const HANDLE *handles,
 USER32_API DWORD MsgWaitForMultipleObjectsEx(DWORD count, const HANDLE *handles,
     DWORD timeout, DWORD mask, DWORD flags)
 {
+    return current_pump()->objects(count, handles, timeout, mask, flags);
+}
+
+static DWORD pump_objects(DWORD count, const HANDLE *handles,
+    DWORD timeout, DWORD mask, DWORD flags)
+{
     if (count > 63 || (count && !handles) || (flags & ~7u)) {
         SetLastError(87); return (DWORD)-1;
     }

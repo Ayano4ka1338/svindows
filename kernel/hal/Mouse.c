@@ -3,8 +3,7 @@
  *
  * Enables the auxiliary device on the 8042 controller. IRQ12 captures bytes;
  * a DPC decodes 3-byte packets into screen-clamped pointer coordinates and a
- * button bitmask. Consumers poll MouseState (watching MouseState.Seq for
- * motion) to route pointer input.
+ * button bitmask. Win32 input and evdev consume independent queues.
  */
 #include <svindows/Input.h>
 #include <svindows/Hal.h>
@@ -40,6 +39,37 @@ static void mouse_rel_push(INT32 dx, INT32 dy, UINT8 buttons)
     mouse_rel_head = next;
 }
 
+/* Keep button edges even if both packets arrive between input polls.
+ * Coalesce only adjacent motion packets with the same button state. */
+#define MOUSE_ABS_RING 128
+static MOUSE_STATE mouse_abs[MOUSE_ABS_RING];
+static UINT32 abs_head, abs_tail;
+
+static void mouse_abs_push(void)
+{
+    UINT32 last = (abs_head + MOUSE_ABS_RING - 1) % MOUSE_ABS_RING;
+    if (abs_head != abs_tail && mouse_abs[last].Buttons == MouseState.Buttons) {
+        mouse_abs[last] = MouseState;
+        return;
+    }
+    UINT32 next = (abs_head + 1) % MOUSE_ABS_RING;
+    if (next == abs_tail) abs_tail = (abs_tail + 1) % MOUSE_ABS_RING;
+    mouse_abs[abs_head] = MouseState;
+    abs_head = next;
+}
+
+BOOLEAN MouseReadPointerEvent(MOUSE_STATE *event)
+{
+    UINT64 flags = KiIrqSave();
+    BOOLEAN available = abs_head != abs_tail;
+    if (available) {
+        *event = mouse_abs[abs_tail];
+        abs_tail = (abs_tail + 1) % MOUSE_ABS_RING;
+    }
+    KiIrqRestore(flags);
+    return available;
+}
+
 /* Packet reassembly. */
 static UINT8 pkt[3];
 static UINT8 pkt_index;
@@ -56,6 +86,8 @@ void HalMouseSetBounds(INT32 width, INT32 height)
     MouseState.X = width / 2;
     MouseState.Y = height / 2;
     MouseState.Seq++;
+    abs_head = abs_tail = 0;
+    mouse_abs_push();
     KiIrqRestore(flags);
 }
 
@@ -69,6 +101,7 @@ UINT8 HalMouseWarp(INT32 *x, INT32 *y)
     MouseState.X = *x;
     MouseState.Y = *y;
     UINT8 buttons = MouseState.Buttons;
+    if (abs_head != abs_tail) mouse_abs_push();
     KiIrqRestore(flags);
     return buttons;
 }
@@ -85,6 +118,7 @@ static void mouse_apply(INT32 dx, INT32 dy, UINT8 buttons)
     MouseState.Y = y;
     MouseState.Buttons = buttons & 0x07u;
     MouseState.Seq++;
+    mouse_abs_push();
     mouse_rel_push(dx, dy, MouseState.Buttons);
 }
 

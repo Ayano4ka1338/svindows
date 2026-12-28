@@ -114,16 +114,6 @@ COMCTL32_API HWND CreateStatusWindowW(LONG style, const WCHAR *text,
 static const void *const image_methods[44];
 static UINT image_release(SV_IMAGELIST *list);
 static SV_IMAGELIST g_image_lists[256];
-__declspec(dllimport) HANDLE GetModuleHandleA(const char*);
-__declspec(dllimport) void *GetProcAddress(HANDLE,const char*);
-static void sv_image_trace(const char *message)
-{
-    static UINT count;
-    if(count++>=12)return;
-    long (*print)(const char*)=(long(*)(const char*))GetProcAddress(GetModuleHandleA("ntdll.dll"),"NtDisplayString");
-    if(print)print(message);
-}
-
 static void sv_image_list_clear(SV_IMAGELIST *list)
 { volatile unsigned char *p=(volatile unsigned char*)list; for(UINT i=0;i<sizeof(*list);i++)p[i]=0; }
 __declspec(dllexport) HANDLE ImageList_Create(int width,int height,UINT flags,int initial,int grow)
@@ -141,10 +131,10 @@ __declspec(dllexport) HANDLE ImageList_Create(int width,int height,UINT flags,in
 __declspec(dllexport) int ImageList_Add(HANDLE handle,HBITMAP image,HBITMAP mask)
 {
     (void)mask;SV_IMAGELIST *list=(SV_IMAGELIST*)handle;
-    if(!list||list->Magic!=SV_IMAGE_LIST_MAGIC||!image){sv_image_trace(!list?"[imagelist] NULL list":!image?"[imagelist] NULL bitmap":"[imagelist] invalid list");return -1;}
-    BITMAP bm={0};if(!GetObjectW(image,sizeof(bm),&bm)){sv_image_trace("[imagelist] GetObject failed");return -1;}
+    if(!list||list->Magic!=SV_IMAGE_LIST_MAGIC||!image){return -1;}
+    BITMAP bm={0};if(!GetObjectW(image,sizeof(bm),&bm)){return -1;}
     int count=bm.bmWidth/list->Width;
-    if(count<1||list->Count+count>SV_IMAGE_LIST_MAX){sv_image_trace("[imagelist] dimensions/capacity failed");return -1;}
+    if(count<1||list->Count+count>SV_IMAGE_LIST_MAX){return -1;}
     HDC src=CreateCompatibleDC(0),dst=CreateCompatibleDC(0);
     if(!src||!dst){if(src)DeleteDC(src);if(dst)DeleteDC(dst);return -1;}
     HGDIOBJ oldsrc=SelectObject(src,image),olddst=0;
@@ -154,10 +144,11 @@ __declspec(dllexport) int ImageList_Add(HANDLE handle,HBITMAP image,HBITMAP mask
         if(!copy)break;
         HGDIOBJ old=SelectObject(dst,copy);if(!olddst)olddst=old;
         BitBlt(dst,0,0,list->Width,list->Height,src,i*list->Width,0,SRCCOPY);
+        list->HasAlpha[list->Count]=FALSE;
         list->Images[list->Count++]=copy;
     }
     if(oldsrc)SelectObject(src,oldsrc);if(olddst)SelectObject(dst,olddst);
-    DeleteDC(src);DeleteDC(dst);sv_image_trace(list->Count>first?"[imagelist] added pixels":"[imagelist] bitmap allocation failed");return list->Count>first?first:-1;
+    DeleteDC(src);DeleteDC(dst);return list->Count>first?first:-1;
 }
 __declspec(dllexport) BOOL ImageList_Destroy(HANDLE handle)
 {
@@ -216,13 +207,19 @@ __declspec(dllexport) BOOL ImageList_Draw(HANDLE handle,int index,HDC target,
     HDC source=CreateCompatibleDC(target);
     if(!source)return FALSE;
     HGDIOBJ previous=SelectObject(source,list->Images[index]);
-    BOOL result=BitBlt(target,x,y,list->Width,list->Height,source,0,0,SRCCOPY);
+    BOOL result = list->HasAlpha[index] ?
+        GdiAlphaBlend(target,x,y,list->Width,list->Height,source,0,0,
+                      list->Width,list->Height,0x01ff0000) :
+        BitBlt(target,x,y,list->Width,list->Height,source,0,0,SRCCOPY);
     UINT overlay = (style >> 8) & 15;
     if (result && overlay && list->Overlay[overlay - 1]) {
         int image = list->Overlay[overlay - 1] - 1;
         SelectObject(source, list->Images[image]);
         COLORREF key = list->Background == 0xffffffffu ? GetSysColor(5) : list->Background;
-        result = GdiTransparentBlt(target, x, y, list->Width, list->Height,
+        result = list->HasAlpha[image] ?
+            GdiAlphaBlend(target,x,y,list->Width,list->Height,source,0,0,
+                          list->Width,list->Height,0x01ff0000) :
+            GdiTransparentBlt(target, x, y, list->Width, list->Height,
                                    source, 0, 0, list->Width, list->Height, key);
     }
     if(previous)SelectObject(source,previous);
@@ -233,9 +230,12 @@ __declspec(dllexport) BOOL ImageList_Draw(HANDLE handle,int index,HDC target,
 __declspec(dllexport) LONG LoadIconWithScaleDown(HANDLE instance,
     const WCHAR *resource,int width,int height,HICON *icon)
 {
-    (void)instance;(void)resource;(void)width;(void)height;
-    if(icon)*icon=0;
-    return (LONG)0x80004001u;
+    __declspec(dllimport) HANDLE LoadImageW(HINSTANCE,const WCHAR *,UINT,int,int,UINT);
+    if (!icon) return 0x80004003u;
+    *icon = NULL;
+    if (!resource || width <= 0 || height <= 0) return 0x80070057u;
+    *icon = LoadImageW(instance,resource,1,width,height,0);
+    return *icon ? 0 : (LONG)0x80070715u;
 }
 
 __declspec(dllexport) BOOL ImageList_Remove(HANDLE handle, int index)
@@ -256,8 +256,10 @@ __declspec(dllexport) BOOL ImageList_Remove(HANDLE handle, int index)
         }
     } else {
         DeleteObject(list->Images[index]);
-        for (int i = index + 1; i < list->Count; ++i)
+        for (int i = index + 1; i < list->Count; ++i) {
             list->Images[i - 1] = list->Images[i];
+            list->HasAlpha[i - 1] = list->HasAlpha[i];
+        }
         list->Images[--list->Count] = 0;
     }
     return TRUE;
@@ -389,8 +391,15 @@ __declspec(dllexport) HANDLE CreatePropertySheetPageW(const void *page)
 __declspec(dllexport) int PropertySheetW(const void *header)
 { (void)header; return -1; }
 
-/* Private common-controls import with no implemented operation. */
-__declspec(dllexport) ULONG_PTR SvOrdinal380(void) { return 0; }
+LONG LoadIconMetric(HINSTANCE instance, const WCHAR *resource, int metric, HICON *icon)
+{
+    if (!icon) return 0x80004003u;
+    *icon = NULL;
+    if (metric != 0 && metric != 1) return 0x80070057u;
+    return LoadIconWithScaleDown(instance,resource,
+        GetSystemMetrics(metric ? SM_CXICON : SM_CXSMICON),
+        GetSystemMetrics(metric ? SM_CYICON : SM_CYSMICON),icon);
+}
 
 /* The Windows 7 calculator uses ordinal 392 with flags zero to copy a
  * resource bitmap, then deletes the original before sending STM_SETIMAGE. */
@@ -429,6 +438,7 @@ __declspec(dllexport) COLORREF ImageList_SetBkColor(HANDLE handle, COLORREF colo
     return previous;
 }
 
+__declspec(dllimport) BOOL SvUserIconHasAlpha(HICON);
 __declspec(dllimport) HBITMAP SvUserIconToBitmap(HICON, int, int, COLORREF);
 __declspec(dllexport) int ImageList_ReplaceIcon(HANDLE handle, int index, HICON icon)
 {
@@ -439,12 +449,78 @@ __declspec(dllexport) int ImageList_ReplaceIcon(HANDLE handle, int index, HICON 
     if (!list || !icon || index < -1 || index >= list->Count ||
         (index == -1 && list->Count == SV_IMAGE_LIST_MAX)) return -1;
     COLORREF background = list->Background == 0xffffffffu ? GetSysColor(5) : list->Background;
-    HBITMAP bitmap = SvUserIconToBitmap(icon, list->Width, list->Height, background);
+    BOOL alpha = SvUserIconHasAlpha(icon);
+    HBITMAP bitmap = SvUserIconToBitmap(icon, list->Width, list->Height,
+                                        alpha ? 0xffffffffu : background);
     if (!bitmap) return -1;
     if (index == -1) index = list->Count++;
     else DeleteObject(list->Images[index]);
+    list->HasAlpha[index] = alpha;
     list->Images[index] = bitmap;
     return index;
+}
+
+/* LoadImageW returns a top-down 32-bit DIB for bitmap resources. Split it
+ * into independently owned images and convert a colour key to alpha. */
+__declspec(dllimport) HANDLE LoadImageW(HINSTANCE,const WCHAR *,UINT,int,int,UINT);
+__declspec(dllimport) BOOL DestroyIcon(HICON);
+
+__declspec(dllexport) HANDLE ImageList_LoadImageW(HINSTANCE module, const WCHAR *resource,
+    int width, int grow, COLORREF mask, UINT type, UINT flags)
+{
+    if (!resource || width < 0 || grow < 0 || type > 2) return NULL;
+    HANDLE source = LoadImageW(module, resource, type, 0, 0, flags);
+    if (!source) return NULL;
+    SV_IMAGELIST *list = NULL;
+    if (type) {
+        int cx = GetSystemMetrics(SM_CXICON), cy = GetSystemMetrics(SM_CYICON);
+        list = ImageList_Create(cx, cy, 0x21, 1, grow);
+        if (list && ImageList_ReplaceIcon(list, -1, source) < 0) {
+            ImageList_Destroy(list);
+            list = NULL;
+        }
+        if (!(flags & 0x8000)) DestroyIcon(source);
+        return list;
+    }
+    BITMAP bm;
+    if (GetObjectW(source, sizeof(bm), &bm) != sizeof(bm) ||
+        !bm.bmBits || bm.bmBitsPixel != 32 || bm.bmHeight <= 0) goto done;
+    if (!width) width = (flags & 0x40) ? GetSystemMetrics(SM_CXICON) : bm.bmHeight;
+    if (width <= 0 || width > bm.bmWidth) goto done;
+    int count = bm.bmWidth / width;
+    if (count > SV_IMAGE_LIST_MAX) goto done;
+    BOOL keyed = mask != 0xffffffffu;
+    DWORD key = mask == 0xff000000u ? (*(const DWORD *)bm.bmBits & 0xffffffu) :
+        ((mask & 255) << 16) | (mask & 0xff00) | ((mask >> 16) & 255);
+    list = ImageList_Create(width, bm.bmHeight, 0x20 | keyed, count, grow);
+    if (!list) goto done;
+    DWORD header[10] = {40, (DWORD)width, (DWORD)-bm.bmHeight, 0x00200001};
+    for (int i = 0; i < count; ++i) {
+        void *bits = NULL;
+        HBITMAP image = CreateDIBSection(NULL, header, 0, &bits, NULL, 0);
+        if (!image) {
+            ImageList_Destroy(list);
+            list = NULL;
+            break;
+        }
+        DWORD *dst = bits;
+        BOOL alpha = FALSE;
+        for (int y = 0; y < bm.bmHeight; ++y) {
+            const DWORD *row = (const DWORD *)((const BYTE *)bm.bmBits + y * bm.bmWidthBytes);
+            for (int x = 0; x < width; ++x) {
+                DWORD pixel = row[i * width + x];
+                if (keyed) pixel = (pixel & 0xffffffu) == key ? 0 : pixel | 0xff000000u;
+                if (pixel >> 24) alpha = TRUE;
+                *dst++ = pixel;
+            }
+        }
+        list->Images[i] = image;
+        list->HasAlpha[i] = keyed || alpha;
+        ++list->Count;
+    }
+done:
+    DeleteObject(source);
+    return list;
 }
 
 #include "ImageListCom.inc"

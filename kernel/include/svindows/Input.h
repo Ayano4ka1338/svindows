@@ -50,6 +50,7 @@ typedef struct _MOUSE_STATE {
 } MOUSE_STATE;
 
 extern MOUSE_STATE MouseState;
+BOOLEAN MouseReadPointerEvent(MOUSE_STATE *event);
 
 void HalInitializeMouse(void);
 /* Feed a relative HID-style mouse report into the shared pointer state. */

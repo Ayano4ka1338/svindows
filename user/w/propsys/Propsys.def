@@ -20,3 +20,8 @@ EXPORTS
     VariantToInt32WithDefault
     VariantToStringAlloc
     VariantToStringWithDefault
+
+    InitVariantFromBuffer
+    VariantToBuffer
+    InitPropVariantFromBuffer
+    PropVariantToBuffer

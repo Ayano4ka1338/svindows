@@ -86,12 +86,17 @@ __declspec(dllexport) void VariantInit(void *variant)
     for (UINT i = 0; i < 24; i++) p[i] = 0;
 }
 
+#include "SafeArray.inc"
+
 __declspec(dllexport) HRESULT VariantClear(void *variant)
 {
     if (!variant) return DISP_E_BADVARTYPE;
     BYTE *p = (BYTE *)variant;
     unsigned short type = *(unsigned short *)p;
-    if (!(type & VT_BYREF) && (type & 0x0fff) == VT_BSTR)
+    if ((type & (0x2000 | VT_BYREF)) == 0x2000) {
+        HRESULT hr = SafeArrayDestroy(*(SA_VECTOR **)(p+8));
+        if (hr < 0) return hr;
+    } else if (!(type & VT_BYREF) && (type & 0x0fff) == VT_BSTR)
         SysFreeString(*(WCHAR **)(p + 8));
     /* Interface variants own one COM reference. The IUnknown vtable starts
      * with QueryInterface/AddRef/Release under the standard COM ABI. */
@@ -113,7 +118,20 @@ __declspec(dllexport) HRESULT VariantCopy(void *destination,const void *source)
 {
     if(!destination||!source)return (HRESULT)0x80070057u;
     BYTE *dst=(BYTE *)destination;const BYTE *src=(const BYTE *)source;
-    for(UINT i=0;i<24;i++)dst[i]=src[i];return 0;
+    if (dst == src) return 0;
+    void *array = 0;
+    int is_array = (*(const unsigned short *)src & (0x2000|VT_BYREF)) == 0x2000;
+    if (is_array) {
+        HRESULT hr = SafeArrayCopy(*(SA_VECTOR *const *)(src+8),&array);
+        if (hr < 0) return hr;
+    }
+    if ((*(unsigned short *)dst & (0x2000|VT_BYREF)) == 0x2000 || is_array) {
+        HRESULT hr = VariantClear(dst);
+        if (hr < 0) { SafeArrayDestroy(array); return hr; }
+    }
+    for(UINT i=0;i<24;i++)dst[i]=src[i];
+    if (is_array) *(void **)(dst+8) = array;
+    return 0;
 }
 __declspec(dllexport) HRESULT VariantChangeType(void *destination,const void *source,
                                                  unsigned short flags,unsigned short type)
@@ -428,65 +446,6 @@ __declspec(dllexport) HRESULT LoadTypeLib(const WCHAR *file_name,
     if (type_library) *type_library = 0;
     return (HRESULT)0x80029c4au; /* TYPE_E_CANTLOADLIBRARY */
 }
-
-__declspec(dllexport) void *SafeArrayCreateVector(unsigned short element_type,
-                                                   long lower_bound,
-                                                   unsigned int element_count)
-{
-    (void)element_type;(void)lower_bound;(void)element_count;
-    return 0;
-}
-
-__declspec(dllexport) HRESULT SafeArrayDestroyDescriptor(void *array)
-{
-    (void)array;
-    return 0;
-}
-
-__declspec(dllexport) HRESULT SafeArrayDestroyData(void *array)
-{
-    (void)array;
-    return 0;
-}
-
-__declspec(dllexport) HRESULT SafeArrayDestroy(void *array)
-{
-    (void)array;
-    return 0;
-}
-
-__declspec(dllexport) HRESULT SafeArrayLock(void *array)
-{ (void)array;return 0; }
-__declspec(dllexport) HRESULT SafeArrayUnlock(void *array)
-{ (void)array;return 0; }
-__declspec(dllexport) HRESULT SafeArrayAccessData(void *array,void **data)
-{ (void)array;if(data)*data=0;return (HRESULT)0x80004001u; }
-__declspec(dllexport) HRESULT SafeArrayUnaccessData(void *array)
-{ (void)array;return 0; }
-__declspec(dllexport) HRESULT SafeArrayGetElement(void *array,const long *indices,void *value)
-{ (void)array;(void)indices;(void)value;return (HRESULT)0x80004001u; }
-__declspec(dllexport) HRESULT SafeArrayPutElement(void *array,const long *indices,void *value)
-{ (void)array;(void)indices;(void)value;return (HRESULT)0x80004001u; }
-__declspec(dllexport) HRESULT SafeArrayPtrOfIndex(void *array,const long *indices,void **value)
-{ (void)array;(void)indices;if(value)*value=0;return (HRESULT)0x80004001u; }
-__declspec(dllexport) HRESULT SafeArrayAllocDescriptor(unsigned int dimensions,void **array)
-{ (void)dimensions;if(array)*array=0;return (HRESULT)0x80004001u; }
-__declspec(dllexport) HRESULT SafeArrayAllocData(void *array)
-{ (void)array;return (HRESULT)0x80004001u; }
-__declspec(dllexport) HRESULT SafeArrayCopy(void *array,void **copy)
-{ (void)array;if(copy)*copy=0;return (HRESULT)0x80004001u; }
-__declspec(dllexport) void *SafeArrayCreate(unsigned short type,unsigned int dims,const void *bounds)
-{ (void)type;(void)dims;(void)bounds;return 0; }
-__declspec(dllexport) HRESULT SafeArrayRedim(void *array,const void *bound)
-{ (void)array;(void)bound;return (HRESULT)0x80004001u; }
-__declspec(dllexport) unsigned int SafeArrayGetDim(void *array)
-{ (void)array;return 0; }
-__declspec(dllexport) unsigned int SafeArrayGetElemsize(void *array)
-{ (void)array;return 0; }
-__declspec(dllexport) HRESULT SafeArrayGetLBound(void *array,unsigned int dim,long *bound)
-{ (void)array;(void)dim;if(bound)*bound=0;return (HRESULT)0x80004001u; }
-__declspec(dllexport) HRESULT SafeArrayGetUBound(void *array,unsigned int dim,long *bound)
-{ (void)array;(void)dim;if(bound)*bound=-1;return (HRESULT)0x80004001u; }
 
 __declspec(dllexport) HRESULT RegisterTypeLib(void *type_library,
                                               const WCHAR *full_path,

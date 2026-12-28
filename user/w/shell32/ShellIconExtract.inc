@@ -155,10 +155,59 @@ static int add_badge(HANDLE list, int size, int slot)
     return index;
 }
 
+/* Keep indices in the large and small lists in sync with overlay insertion. */
+static BYTE image_cache_lock;
+static BOOL desktop_link_target(const WCHAR *, WCHAR *);
+static int cache_file_icon(const WCHAR *path, int index)
+{
+    static struct { WCHAR path[MAX_PATH]; int resource, image; } cache[62];
+    static unsigned count;
+    WCHAR full[MAX_PATH], target[MAX_PATH];
+    DWORD length = GetFullPathNameW(path,MAX_PATH,full,NULL);
+    if (!length || length>=MAX_PATH) return -1;
+    if (length>4 && CompareStringOrdinal(full+length-4,-1,L".lnk",-1,TRUE)==2 &&
+        desktop_link_target(full,target)) copy_path(full,target);
+    HICON icons[2] = {NULL,NULL};
+    int image = index ? -1 : 0;
+    for (;;) {
+        while (__atomic_test_and_set(&image_cache_lock,__ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+        for (unsigned i=0; i<count; ++i) {
+            if (index==cache[i].resource &&
+                CompareStringOrdinal(full,-1,cache[i].path,-1,TRUE)==2) {
+                image = cache[i].image;
+                goto done;
+            }
+        }
+        if (count==62) break;
+        if (!icons[0]) {
+            __atomic_clear(&image_cache_lock,__ATOMIC_RELEASE);
+            if (ExtractIconExW(full,index,&icons[0],&icons[1],1)!=1 || !icons[0])
+                return image;
+            continue; /* Check for another insertion while extracting. */
+        }
+        int large = ImageList_ReplaceIcon(shell_icon_lists[0],-1,icons[0]);
+        if (large<0) break;
+        int small = ImageList_ReplaceIcon(shell_icon_lists[1],-1,icons[1]);
+        if (small!=large) {
+            ImageList_Remove(shell_icon_lists[0],large);
+            if (small>=0) ImageList_Remove(shell_icon_lists[1],small);
+            break;
+        }
+        copy_path(cache[count].path,full);
+        cache[count].resource=index;
+        cache[count++].image=image=large;
+        break;
+    }
+done:
+    __atomic_clear(&image_cache_lock,__ATOMIC_RELEASE);
+    for (int i=0; i<2; ++i) if (icons[i]) DestroyIcon(icons[i]);
+    return image;
+}
+
 __declspec(dllexport) int SHGetIconOverlayIndexW(const WCHAR *file, int icon)
 {
     static struct { WCHAR path[MAX_PATH]; int icon; BOOL active; } slots[15];
-    static BYTE busy;
+
     WCHAR path[MAX_PATH];
     int slot = 0;
     if (file) {
@@ -172,7 +221,7 @@ __declspec(dllexport) int SHGetIconOverlayIndexW(const WCHAR *file, int icon)
     HICON icons[2] = {NULL, NULL};
     int result = -1;
     if (file && ExtractIconExW(path, icon, &icons[0], &icons[1], 1) != 1) return -1;
-    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    while (__atomic_test_and_set(&image_cache_lock, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
     if (file) {
         for (int i = 3; i < 15; ++i) {
             if (!slots[i].active || (slots[i].icon == icon &&
@@ -201,7 +250,7 @@ __declspec(dllexport) int SHGetIconOverlayIndexW(const WCHAR *file, int icon)
     }
     result = slot;
 done:
-    __atomic_clear(&busy, __ATOMIC_RELEASE);
+    __atomic_clear(&image_cache_lock, __ATOMIC_RELEASE);
     for (int i = 0; i < 2; ++i) if (icons[i]) DestroyIcon(icons[i]);
     return result;
 }

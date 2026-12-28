@@ -219,6 +219,8 @@ static void sv_user_forget_window(HWND);
 static BOOL sv_user_menu_command(HWND,WPARAM,LPARAM);
 USER32_API BOOL DrawMenuBar(HWND);
 
+static void publish_class_icon(HICON icon);
+
 USER32_API ATOM RegisterClassExW(const WNDCLASSEXW *wndclass)
 {
     if (!wndclass || !wndclass->lpfnWndProc || !wndclass->lpszClassName)
@@ -233,7 +235,11 @@ USER32_API ATOM RegisterClassExW(const WNDCLASSEXW *wndclass)
     /* WOW-compiled classes do not exist in this build: fnId and flags are zero
      * and the caller's WNDCLASSEXW is the only source of the class data. */
     ATOM atom=(ATOM)NtUserRegisterClassExWOW(wndclass, &name, NULL, 0, 0, 0);
-    if(atom)sv_user_record_class(wndclass,atom);
+    if (atom) {
+        sv_user_record_class(wndclass,atom);
+        publish_class_icon(wndclass->hIcon);
+        if (wndclass->hIconSm != wndclass->hIcon) publish_class_icon(wndclass->hIconSm);
+    }
     return atom;
 }
 
@@ -284,9 +290,25 @@ USER32_API HWND CreateWindowExW(DWORD ex_style, const WCHAR *class_name,
     if (!class_name || !SvRegisterControl(class_name))
         return NULL;
 
-    /* Preserve CW_USEDEFAULT for win32k. Its window manager resolves default
-     * geometry and cascades successive top-level windows, keeping a newly
-     * launched application from covering the one that was already open. */
+    /* For visible overlapped windows with a default X, Y encodes the
+     * initial ShowWindow command. Resolve it before publishing visibility
+     * so a hidden helper never generates a temporary shell task. */
+    BOOL default_x = x == CW_USEDEFAULT || x == 0x8000;
+    BOOL default_width = width == CW_USEDEFAULT || width == 0x8000;
+    int initial_show = -1;
+    if (style & (WS_CHILD | WS_POPUP)) {
+        if (default_x) x = y = 0;
+        if (default_width) width = height = 0;
+    } else {
+        if (default_x) {
+            if ((style & WS_VISIBLE) && y != CW_USEDEFAULT && y != 0x8000) {
+                initial_show = y;
+                style &= ~WS_VISIBLE;
+            }
+            x = y = CW_USEDEFAULT;
+        }
+        if (default_width) width = height = CW_USEDEFAULT;
+    }
 
     if(!menu&&!(style&(WS_CHILD|WS_POPUP)))menu=sv_user_default_menu(class_name,instance);
 
@@ -316,6 +338,7 @@ USER32_API HWND CreateWindowExW(DWORD ex_style, const WCHAR *class_name,
         sv_user_record_window(hwnd, class_name, window_name, style, ex_style,
                               parent, menu, instance);
     if(hwnd&&menu&&!(style&WS_CHILD))sv_user_attach_menu(hwnd);
+    if (hwnd && initial_show > 0) ShowWindow(hwnd,initial_show);
     return hwnd;
 }
 

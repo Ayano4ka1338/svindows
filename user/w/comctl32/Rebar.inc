@@ -131,6 +131,14 @@ static void rebar_layout(HWND hwnd, SV_REBAR *bar)
     int old = bar->Height;
     bar->Rows = rows;
     bar->Height = top;
+    /* CCS_NORESIZE leaves both dimensions to the parent. Otherwise the
+     * cross-axis extent follows the actual rows, even after WM_SIZE. */
+    if (rows && !(GetWindowLongPtrW(hwnd, -16) & 4) &&
+        top != (bar->Vertical ? client.right : client.bottom)) {
+        SetWindowPos(hwnd, NULL, 0, 0, bar->Vertical ? top : extent,
+                     bar->Vertical ? extent : top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if ((SV_REBAR *)GetWindowLongPtrW(hwnd, -21) != bar) return;
+    }
     for (int i = 0; i < bar->Bands->Count; ++i) {
         SV_BAND *band = DSA_GetItemPtr(bar->Bands, i);
         HWND child = band->Info.Child;
@@ -270,6 +278,15 @@ static LRESULT rebar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case 0x414: return bar->Background;
     case 0x415: old = bar->Foreground; bar->Foreground = (COLORREF)lp; return old;
     case 0x416: return bar->Foreground;
+    case 0x417: { /* RB_SIZETORECT */
+        RECT *r = (RECT *)lp;
+        if (r && !(GetWindowLongPtrW(hwnd,-16) & 4))
+            SetWindowPos(hwnd,NULL,0,0,r->right-r->left,r->bottom-r->top,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if ((SV_REBAR *)GetWindowLongPtrW(hwnd,-21) != bar) return FALSE;
+        rebar_layout(hwnd,bar);
+        return TRUE;
+    }
     case 0x41b: return bar->Height;
     case 0x41c: return band && band_fields((void *)lp, &band->Info, TRUE);
     case 0x422: case 0x428:

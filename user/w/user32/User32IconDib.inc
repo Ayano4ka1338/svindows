@@ -52,11 +52,12 @@ static int sv_icon_dib(const unsigned char *data, unsigned size, int width,
             if (!has_alpha && mask_present &&
                 (data[mask_start + source_y * mask_stride + source_x / 8] &
                  (0x80 >> (source_x % 8)))) alpha = 0;
-            unsigned result = 0xff000000u;
+            /* CLR_NONE requests premultiplied BGRA for AC_SRC_ALPHA. */
+            unsigned result = background == 0xffffffffu ? alpha << 24 : 0xff000000u;
             for (unsigned shift = 0; shift < 24; shift += 8) {
                 unsigned foreground = (color >> shift) & 255;
                 /* COLORREF background is RGB-order; DIB pixels are BGR-order. */
-                unsigned back = (background >> (16 - shift)) & 255;
+                unsigned back = background == 0xffffffffu ? 0 : (background >> (16 - shift)) & 255;
                 result |= ((foreground * alpha + back * (255 - alpha) + 127) / 255) << shift;
             }
             pixels[(unsigned)y * width + x] = result;

@@ -17,8 +17,8 @@ static void HostIrqRestore(UINT64 saved) { flags = saved; }
 #include "../../kernel/ke/Irql.c"
 #include "../../kernel/ke/Dpc.c"
 #include "../../kernel/ke/Dispatcher.c"
-static UINT8 input_byte;
-static UINT8 HostInByte(UINT16 port) { assert(port == 0x60); return input_byte; }
+static UINT8 input_byte, input_status;
+static UINT8 HostInByte(UINT16 port) { if (port == 0x64) return input_status; assert(port == 0x60); input_status=0; return input_byte; }
 #define __inbyte HostInByte
 #include "../../kernel/hal/Keyboard.c"
 #include "../../kernel/hal/Mouse.c"
@@ -29,6 +29,16 @@ void HalRegisterIrqHandler(UINT8 irq, HAL_IRQ_HANDLER routine)
 void HalUnmaskIrq(UINT8 irq) { (void)irq; }
 
 static KTHREAD thread;
+static KPRCB cpu;
+PKPRCB KeGetCurrentProcessorBlock(void) { return &cpu; }
+UINT64 KiAcquireSchedulerLock(void) { return HostIrqSave(); }
+void KiReleaseSchedulerLock(UINT64 saved) { HostIrqRestore(saved); }
+void KiReadyThreadWithSchedulerLock(PKTHREAD t) { KiReadyThread(t); }
+void KiBlockCurrentThreadWithSchedulerLock(UINT64 saved)
+{
+    KiReleaseSchedulerLock(saved);
+    KiBlockCurrentThread();
+}
 static KUSER_APC block_apc;
 static BOOLEAN queue_on_block;
 static jmp_buf fault;
@@ -96,7 +106,7 @@ static void Drain(void)
     KeLowerIrql(old);
 }
 static void Feed(HAL_IRQ_HANDLER irq, UINT8 byte)
-{ input_byte = byte; irq(); }
+{ input_status = irq == mouse_irq ? 0x21 : 1; input_byte = byte; irq(); }
 
 static void CheckDpcs(void)
 {
@@ -171,6 +181,20 @@ static void CheckInput(void)
     Feed(mouse_irq, 0x08); Feed(mouse_irq, 2); Feed(mouse_irq, 1);
     KeLowerIrql(old);
     assert(MouseState.X == 57 && MouseState.Y == 46 && !MouseState.Buttons);
+    MOUSE_STATE pointer;
+    assert(MouseReadPointerEvent(&pointer) && !pointer.Buttons && pointer.X==50);
+    assert(MouseReadPointerEvent(&pointer) && pointer.Buttons==1 && pointer.X==55);
+    assert(MouseReadPointerEvent(&pointer) && !pointer.Buttons && pointer.X==57);
+    assert(!MouseReadPointerEvent(&pointer));
+    HalMouseInjectRelative(1,0,0);
+    HalMouseInjectRelative(2,0,0);
+    HalMouseInjectRelative(0,0,1);
+    HalMouseInjectRelative(0,0,0);
+    assert(MouseReadPointerEvent(&pointer) && pointer.X==60 && !pointer.Buttons);
+    assert(MouseReadPointerEvent(&pointer) && pointer.Buttons==1);
+    assert(MouseReadPointerEvent(&pointer) && !pointer.Buttons);
+    assert(!MouseReadPointerEvent(&pointer));
+    puts("PASS native mouse motion coalescing preserves clicks between polls");
     HalMouseSetBounds(0, -10);
     assert(MouseState.X == 0 && MouseState.Y == 0);
     puts("PASS real keyboard/mouse ISR-to-DPC decoding, modifiers, arrows and overflow resync");
@@ -220,7 +244,7 @@ static UINT64 kernel_apc_order[KE_MAXIMUM_KERNEL_APCS + 1];
 static UINT32 kernel_apc_count;
 static void KernelApc(PVOID context, PVOID arg1, PVOID arg2)
 {
-    assert(KeGetCurrentIrql() == APC_LEVEL && !(flags & 0x200));
+    assert(KeGetCurrentIrql() == APC_LEVEL && (flags & 0x200));
     assert(context == &thread && arg2 == (PVOID)0x55);
     kernel_apc_order[kernel_apc_count++] = (UINT64)arg1;
 }

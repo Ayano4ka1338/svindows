@@ -44,6 +44,7 @@ typedef struct {
 } DTTOPTS;
 typedef struct { DWORD size, flags; RECT clip; } DTBGOPTS;
 UXTHEME_API HRESULT SetWindowTheme(void *, const WCHAR *, const WCHAR *);
+UXTHEME_API HRESULT SetWindowThemeAttribute(void *, int, const void *, DWORD);
 UXTHEME_API HRESULT DrawThemeParentBackground(void *, HDC, const RECT *);
 UXTHEME_API HTHEME OpenThemeData(void *hwnd, const WCHAR *class_list);
 UXTHEME_API HRESULT CloseThemeData(HTHEME theme);

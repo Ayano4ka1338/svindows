@@ -6,7 +6,11 @@ static const SHELL_GUID menu_cache_iid = {0x05a232fd,0x2bfb,0x4349,{0x9d,0x48,0x
 static const SHELL_GUID shell_class_ids[] = {
     {0xa2a9545d,0xa0c2,0x42b4,{0x97,0x08,0xa0,0xb2,0xba,0xdd,0x77,0xc8}},
     {0x90aa3a4e,0x1cba,0x4233,{0xb8,0xbb,0x53,0x57,0x73,0xd4,0x84,0x49}},
-    {0x660b90c8,0x73a9,0x4b58,{0x8c,0xae,0x35,0x5b,0x7f,0x55,0x34,0x1b}}
+    {0x660b90c8,0x73a9,0x4b58,{0x8c,0xae,0x35,0x5b,0x7f,0x55,0x34,0x1b}},
+    {0x603d3800,0xbd81,0x11d0,{0xa3,0xa5,0,0xc0,0x4f,0xd7,6,0xec}},
+    {0x104846ab,0x42b1,0x4e38,{0xa8,0x0d,0x13,0x6f,0x78,0xc3,0xf2,0x58}},
+    {0xbde9ee7c,0x329f,0x4fcf,{0xba,0x7a,0xf8,0xc6,0xe9,0xb4,0x57,0x9d}},
+    {0xc206f324,0xbb45,0x4765,{0x93,0xff,0x3b,0xca,0x73,0x06,0xff,0x2e}}
 };
 #define PIN_NOMEM ((HRESULT)0x8007000eu)
 #define PIN_INVALID ((HRESULT)0x80070057u)
@@ -89,7 +93,11 @@ static HRESULT pin_reset(PIN_ENUM *self)
 { self->index = 0; return S_OK; }
 static HRESULT pin_snapshot(FS_ITEM_ID **items,DWORD count,DWORD index,PIN_ENUM **out);
 static HRESULT pin_clone(PIN_ENUM *self,PIN_ENUM **out)
-{ return pin_snapshot(self->items,self->count,self->index,out); }
+{
+    HRESULT hr = pin_snapshot(self->items,self->count,self->index,out);
+    if (hr >= 0) (*out)->base.iid = self->base.iid;
+    return hr;
+}
 static HRESULT pin_snapshot(FS_ITEM_ID **items,DWORD count,DWORD index,PIN_ENUM **out)
 {
     static const SHELL_GUID iid_enum = {0xd0191542,0x7954,0x4908,{0xbc,0x06,0xb2,0x36,0x0b,0xbe,0x45,0xba}};
@@ -288,8 +296,38 @@ static HRESULT cache_change(MENU_CACHE *cache,DWORD source,LONG event,
     return S_OK;
 }
 static HRESULT cache_watch(MENU_CACHE *c) { c->watching = TRUE; return S_OK; }
-static HRESULT cache_unwatch(MENU_CACHE *c) { c->watching = FALSE; return S_OK; }
-static HRESULT cache_pause(MENU_CACHE *c) { ++c->paused; return S_OK; }
+static HRESULT cache_pinned_count(MENU_CACHE *c,DWORD *count)
+{
+    (void)c;
+    if (!count) return SHELL_E_POINTER;
+    pin_enter(&pin_sets[0]);
+    *count=pin_sets[0].count;
+    pin_leave(&pin_sets[0]);
+    return S_OK;
+}
+
+/* The menu consumes two independent enumerators. Never report success
+ * until both outputs are live, even on a fresh profile with no usage data. */
+static HRESULT cache_programs(MENU_CACHE *c,DWORD limit,PIN_ENUM **programs,
+                              PIN_ENUM **ids,unsigned long long *stamp)
+{
+    (void)limit;
+    if (!programs || !ids || !stamp) return SHELL_E_POINTER;
+    *programs=NULL;
+    *ids=NULL;
+    *stamp=c->generation;
+    DWORD count;
+    cache_pinned_count(c,&count);
+    if (count) return (HRESULT)0x80004001u; /* MFU records require usage metadata. */
+    HRESULT hr=pin_snapshot(NULL,0,0,programs);
+    if (hr<0) return hr;
+    hr=pin_snapshot(NULL,0,0,ids);
+    if (hr<0) {
+        pin_enum_release(*programs);
+        *programs=NULL;
+    }
+    return hr;
+}
 static HRESULT cache_resume(MENU_CACHE *c)
 { if (!c->paused) return 1; --c->paused; return S_OK; }
 static HRESULT cache_refresh(MENU_CACHE *c,DWORD flags)
@@ -304,8 +342,13 @@ static HRESULT cache_refresh(MENU_CACHE *c,DWORD flags)
     return S_OK;
 }
 static const void *const cache_methods[] = {component_query,component_add,cache_release,
-    cache_change,cache_watch,cache_unwatch,cache_pause,cache_menu_listener,cache_app_listener,
+    cache_change,cache_watch,cache_pinned_count,cache_programs,cache_menu_listener,cache_app_listener,
     cache_resume,cache_refresh};
+
+#include "ShellScheduler.inc"
+#include "ShellProgress.inc"
+#include "ShellViewFrame.inc"
+#include "ShellResolver.inc"
 
 static HRESULT shell_component_create(SHELL_COMPONENT *factory,void *outer,
                                       const SHELL_GUID *iid,void **out)
@@ -313,7 +356,18 @@ static HRESULT shell_component_create(SHELL_COMPONENT *factory,void *outer,
     if (!out) return SHELL_E_POINTER;
     *out = NULL;
     if (outer) return (HRESULT)0x80040110u;
+    if (factory->kind == 3) return scheduler_create(iid,out);
+    if (factory->kind == 4) return progress_create(iid,out);
+    if (factory->kind == 5) return view_frame_create(iid,out);
+    if (factory->kind == 6) return layout_create(iid,out);
     BOOL cache = factory->kind == 2;
+    if (cache && iid && equal_guid(iid,&resolver_iid)) {
+        SHELL_COMPONENT *object=CoTaskMemAlloc(sizeof(*object));
+        if (!object) return PIN_NOMEM;
+        *object=(SHELL_COMPONENT){resolver_methods,1,&resolver_iid,factory->kind};
+        *out=object;
+        return S_OK;
+    }
     const SHELL_GUID *type = cache ? &menu_cache_iid : &pin_iid;
     if (!iid || (!equal_guid(iid,type) && !equal_guid(iid,&iid_unknown)))
         return SHELL_E_NOINTERFACE;

@@ -42,7 +42,8 @@ UXTHEME_API HTHEME OpenThemeData(void *hwnd, const WCHAR *name)
     }
     if (!name || !*name) return NULL;
     int id = equal(name, L"BUTTON") ? 1 : equal(name, L"EDIT") ? 2 :
-             equal(name, L"STATIC") ? 3 : 4;
+             equal(name, L"STATIC") ? 3 :
+             (equal(name,L"TASKBAND2") || equal(name,L"TASKBAND2COMPOSITED::TASKBAND2")) ? 5 : 4;
     THEME *theme = HeapAlloc(GetProcessHeap(), 0, sizeof(*theme));
     if (!theme) return NULL;
     theme->window = hwnd;
@@ -137,7 +138,7 @@ UXTHEME_API HRESULT DrawThemeBackground(HTHEME theme, HDC dc, int part, int stat
         if (state == ETS_DISABLED) { bg = RGB(240,240,240); edge = RGB(204,204,204); }
         if (state == ETS_FOCUSED) edge = RGB(0,120,215);
         if (state == ETS_HOT) edge = RGB(23,23,23);
-    } else if (id == 4) {
+    } else if (id == 4 || id == 5) {
         bg = state == 2 ? RGB(227,239,250) : RGB(240,243,248);
         edge = state == 2 ? RGB(120,170,220) : RGB(196,204,216);
     } else if (id != 3) return E_NOTIMPL;
@@ -193,7 +194,12 @@ UXTHEME_API HRESULT GetThemeMargins(HTHEME theme, HDC dc, int part, int state,
     (void)dc; (void)part; (void)state; (void)property; (void)rect;
     if (!kind(theme)) return E_HANDLE;
     if (!margins) return E_INVALIDARG;
-    *margins = (MARGINS){2, 2, 2, 2};
+    /* Sizing margins describe fixed borders. Content padding also leaves
+     * room around the glyph and must include those borders. */
+    if (kind(theme)==5 && part==5 && property==3602 /* TMT_CONTENTMARGINS */)
+        *margins = (MARGINS){10,10,2,2};
+    else
+        *margins = (MARGINS){2,2,2,2};
     return S_OK;
 }
 
@@ -204,7 +210,9 @@ UXTHEME_API HRESULT GetThemePartSize(HTHEME theme, HDC dc, int part,
     (void)dc; (void)part; (void)state; (void)mode;
     if (!kind(theme)) return E_HANDLE;
     if (!size) return E_INVALIDARG;
-    if (rect && rect->right > rect->left && rect->bottom > rect->top) {
+    if (kind(theme)==5 && (part==13 || part==14)) {
+        *size = (SIZE){8,8};
+    } else if (mode==2 && rect && rect->right > rect->left && rect->bottom > rect->top) {
         size->cx = rect->right - rect->left;
         size->cy = rect->bottom - rect->top;
     } else {
@@ -514,4 +522,16 @@ UXTHEME_API HRESULT DrawThemeParentBackground(void *window, HDC dc, const RECT *
 BOOL UxThemeWindowActive(void *window)
 {
     return window && IsThemeActive() && GetWindowTheme(window) != NULL;
+}
+
+__declspec(dllimport) ULONG_PTR SvNtUserSetNonClientTheme(void *, DWORD, DWORD);
+
+UXTHEME_API HRESULT SetWindowThemeAttribute(void *window, int attribute,
+                                           const void *value, DWORD size)
+{
+    typedef struct { DWORD flags, mask; } WTA_OPTIONS;
+    if (attribute != 1 /* WTA_NONCLIENT */ || !value || size != sizeof(WTA_OPTIONS))
+        return E_INVALIDARG;
+    const WTA_OPTIONS *options = value;
+    return SvNtUserSetNonClientTheme(window, options->flags, options->mask) ? S_OK : E_HANDLE;
 }

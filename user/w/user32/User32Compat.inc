@@ -1050,8 +1050,19 @@ __declspec(dllimport) UINT64 SvNtUserDestroyIcon(HICON icon);
 USER32_API HBITMAP LoadImageW(HINSTANCE instance,const WCHAR *name,UINT type,
                               int width,int height,UINT flags)
 {
-    if (type == 1) /* IMAGE_ICON */
-        return load_icon_resource(instance, name, !instance || (flags & 0x8000) != 0);
+    if (type == 1) { /* IMAGE_ICON */
+        BOOL shared = !instance || (flags & 0x8000) != 0;
+        if (width < 0 || height < 0) return NULL;
+        HICON icon = load_icon_resource(instance,name,shared);
+        if (icon && !shared) {
+            for (UINT i=0; i<256; ++i) if (g_user_icons[i].Handle==icon) {
+                g_user_icons[i].Width=width;
+                g_user_icons[i].Height=height;
+                break;
+            }
+        }
+        return icon;
+    }
     if(type!=0)return 0; /* IMAGE_BITMAP */
     HANDLE resource=FindResourceW(instance,name,(const WCHAR*)(UINT_PTR)2);
     if(!resource)return 0;
@@ -1102,10 +1113,9 @@ USER32_API HANDLE CopyImage(HANDLE source, UINT type, int width, int height,
         SetLastError(87);
         return NULL;
     }
-    if (type == 1 && !width && !height && !(flags & create_dib)) {
-        if (flags & return_original) return source;
-        HICON copy = copy_icon_handle(source);
-        if (copy && (flags & delete_original)) DestroyIcon(source);
+    if (type == 1 && !(flags & create_dib)) {
+        HICON copy = copy_icon_handle(source, width, height, flags & return_original);
+        if (copy && copy != source && (flags & delete_original)) DestroyIcon(source);
         return copy;
     }
     if (type != 0) {
@@ -1447,6 +1457,11 @@ USER32_API BOOL GetClassInfoW(HINSTANCE instance, const WCHAR *name, WNDCLASSW *
 
 __declspec(dllimport) UINT64 SvNtUserGetQueueStatus(UINT flags);
 USER32_API DWORD GetQueueStatus(UINT flags)
+{
+    return current_pump()->status(flags);
+}
+
+static DWORD pump_status(UINT flags)
 {
     if (flags & ~0x1fffu) { SetLastError(87); return 0; }
     return (DWORD)SvNtUserGetQueueStatus(flags);

@@ -7,6 +7,7 @@ typedef struct {
     HBITMAP Color, Mask;
     DWORD HotX, HotY;
     BOOL Icon;
+    int Width, Height; /* Default draw size for resource-backed copies. */
 } SV_USER_ICON;
 static SV_USER_ICON g_user_icons[256];
 USER32_API HANDLE CopyImage(HANDLE, UINT, int, int, UINT);
@@ -60,7 +61,39 @@ USER32_API BOOL DestroyIcon(HICON icon)
     return FALSE;
 }
 
-static HICON copy_icon_handle(HICON icon)
+__declspec(dllimport) UINT64 SvNtUserIconPixels(HICON, void *, BOOL);
+USER32_API HBITMAP SvUserIconToBitmap(HICON, int, int, COLORREF);
+
+static void publish_class_icon(HICON icon)
+{
+    if (!icon) return;
+    HBITMAP image = SvUserIconToBitmap(icon,32,32,GetSysColor(5));
+    BITMAP bm;
+    if (image && GetObjectW(image,sizeof(bm),&bm)==sizeof(bm) &&
+        bm.bmBits && bm.bmBitsPixel==32 && bm.bmWidthBytes==128 && bm.bmHeight==32)
+        SvNtUserIconPixels(icon,bm.bmBits,TRUE);
+    if (image) DeleteObject(image);
+}
+
+static HBITMAP read_icon_pixels(HICON icon, int width, int height)
+{
+    struct { DWORD Size; LONG Width, Height; WORD Planes, Bits;
+        DWORD Compression, Bytes; LONG X, Y; DWORD Used, Important;
+    } info = {40,32,-32,1,32,0,0,0,0,0,0};
+    void *bits = NULL;
+    HBITMAP bitmap = CreateDIBSection(NULL,&info,0,&bits,NULL,0);
+    if (!bitmap) return NULL;
+    if (bits && SvNtUserIconPixels(icon,bits,FALSE)) {
+        if (width==32 && height==32) return bitmap;
+        HBITMAP scaled = CopyImage(bitmap,0,width,height,0);
+        DeleteObject(bitmap);
+        return scaled;
+    }
+    DeleteObject(bitmap);
+    return NULL;
+}
+
+static HICON copy_icon_handle(HICON icon, int width, int height, BOOL reuse)
 {
     const SV_USER_ICON *source = NULL;
     SV_USER_ICON *free_slot = NULL;
@@ -68,9 +101,25 @@ static HICON copy_icon_handle(HICON icon)
         if (g_user_icons[i].Handle == icon) source = &g_user_icons[i];
         if (!g_user_icons[i].Handle && !free_slot) free_slot = &g_user_icons[i];
     }
-    if (!source || !free_slot) return NULL;
-    HBITMAP color = source->Color ? CopyImage(source->Color, 0, 0, 0, 0) : NULL;
-    HBITMAP mask = source->Mask ? CopyImage(source->Mask, 0, 0, 0, 0) : NULL;
+    if (!source) {
+        if (!free_slot) return NULL;
+        HBITMAP image = read_icon_pixels(icon,width ? width : 32,height ? height : 32);
+        if (!image) return NULL;
+        HICON copy = (HICON)(UINT_PTR)SvNtUserCreateIconHandle(NULL,(UINT_PTR)image,FALSE);
+        if (!copy) { DeleteObject(image); return NULL; }
+        *free_slot = (SV_USER_ICON){.Handle=copy, .Color=image, .Icon=TRUE};
+        return copy;
+    }
+    BITMAP bm;
+    BOOL bitmap = source->Color && GetObjectW(source->Color,sizeof(bm),&bm)==sizeof(bm);
+    int old_w = bitmap ? bm.bmWidth : source->Width ? source->Width : 32;
+    int old_h = bitmap ? bm.bmHeight : source->Height ? source->Height : 32;
+    if (!width) width = old_w;
+    if (!height) height = old_h;
+    if (reuse && width == old_w && height == old_h) return icon;
+    if (!free_slot) return NULL;
+    HBITMAP color = source->Color ? CopyImage(source->Color, 0, width, height, 0) : NULL;
+    HBITMAP mask = source->Mask ? CopyImage(source->Mask, 0, width, height, 0) : NULL;
     if ((source->Color && !color) || (source->Mask && !mask)) {
         if (color) DeleteObject(color);
         if (mask) DeleteObject(mask);
@@ -81,6 +130,8 @@ static HICON copy_icon_handle(HICON icon)
     if (copy) {
         *free_slot = *source;
         free_slot->Handle = copy;
+        free_slot->Width = width;
+        free_slot->Height = height;
         free_slot->Color = color;
         free_slot->Mask = mask;
     } else {
@@ -90,14 +141,21 @@ static HICON copy_icon_handle(HICON icon)
     return copy;
 }
 
+USER32_API BOOL SvUserIconHasAlpha(HICON icon)
+{
+    for (unsigned i=0; icon && i<256; ++i)
+        if (g_user_icons[i].Handle==icon) return g_user_icons[i].Group != NULL;
+    return FALSE;
+}
+
 /* Internal bridge: image lists own a rendered bitmap, never the source icon. */
 USER32_API HBITMAP SvUserIconToBitmap(HICON icon, int width, int height, COLORREF background)
 {
     SV_USER_ICON *source = 0;
     for (unsigned i = 0; i < 256; ++i)
         if (g_user_icons[i].Handle == icon) source = &g_user_icons[i];
-    if (!source || width <= 0 || width > 256 ||
-        height <= 0 || height > 256) return 0;
+    if (!icon || width <= 0 || width > 256 || height <= 0 || height > 256) return 0;
+    if (!source) return read_icon_pixels(icon,width,height);
     if (source->Color)
         return CopyImage(source->Color, 0, width, height, 0);
     if (!source->Group) return 0;
@@ -242,12 +300,13 @@ USER32_API BOOL DrawIconEx(HDC dc, int x, int y, HICON icon, int width, int heig
     BITMAP original;
     BOOL sized = source->Color &&
         GetObjectW(source->Color, sizeof(original), &original) == sizeof(original);
-    if (!width) width = sized ? original.bmWidth : 32;
-    if (!height) height = sized ? original.bmHeight : 32;
+    if (!width) width = sized ? original.bmWidth : source->Width ? source->Width : 32;
+    if (!height) height = sized ? original.bmHeight : source->Height ? source->Height : 32;
     if (width > 256 || height > 256) return FALSE;
 
     const COLORREF key = 0x00ff00ff;
-    HBITMAP bitmap = SvUserIconToBitmap(icon, width, height, key);
+    BOOL blend = (flags & 3)==3 && source->Group;
+    HBITMAP bitmap = SvUserIconToBitmap(icon,width,height,blend ? 0xffffffffu : key);
     HDC input = CreateCompatibleDC(NULL), mask_dc = NULL;
     HBITMAP mask = NULL;
     BOOL result = FALSE;
@@ -265,7 +324,9 @@ USER32_API BOOL DrawIconEx(HDC dc, int x, int y, HICON icon, int width, int heig
                             SetPixel(input, col, row, key);
             }
         }
-        if ((flags & 3) == 3)
+        if (blend)
+            result = GdiAlphaBlend(dc,x,y,width,height,input,0,0,width,height,0x01ff0000);
+        else if ((flags & 3) == 3)
             result = GdiTransparentBlt(dc, x, y, width, height, input,
                                        0, 0, width, height, key);
         else if (flags & 2)

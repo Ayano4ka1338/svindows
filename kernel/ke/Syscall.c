@@ -1460,6 +1460,9 @@ void KiInitializeServiceTable(void)
     KiServiceTable[0x1F3A] = SvNtUserGetQueueStatus;
     KiServiceTable[0x1F3B] = SvNtUserSetForegroundWindow;
     KiServiceTable[0x1F3C] = SvNtUserUpdateLayeredWindow;
+    KiServiceTable[0x1F3D] = SvNtUserIconPixels;
+    KiServiceTable[0x1F3E] = SvNtUserSetMinRect;
+    KiServiceTable[0x1F3F] = SvNtUserSetNonClientTheme;
     KiServiceTable[0x1F36] = SvNtQueryDiskSpace;
     KiServiceTable[SN_NtGdiRectangle] = NtGdiRectangle;
     KiServiceTable[SN_NtGdiMoveTo] = NtGdiMoveTo;

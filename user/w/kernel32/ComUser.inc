@@ -10,32 +10,159 @@
  * bootstrap allocation as more COM services move out of the kernel32 host. */
 #define TEB_RESERVED_FOR_OLE_OFFSET 0x1758
 
+/* Keep the apartment counters in the private tail of our TEB OLE page. */
+typedef struct SV_INIT_SPY SV_INIT_SPY;
+struct SV_INIT_SPY {
+    const struct {
+        LONG (*query)(SV_INIT_SPY *,const void *,void **);
+        DWORD (*add)(SV_INIT_SPY *);
+        DWORD (*release)(SV_INIT_SPY *);
+        LONG (*pre_init)(SV_INIT_SPY *,DWORD,DWORD);
+        LONG (*post_init)(SV_INIT_SPY *,LONG,DWORD,DWORD);
+        LONG (*pre_uninit)(SV_INIT_SPY *,DWORD);
+        LONG (*post_uninit)(SV_INIT_SPY *,DWORD);
+    } *vt;
+};
+typedef struct SV_SPY_ENTRY {
+    struct SV_SPY_ENTRY *next;
+    SV_INIT_SPY *spy;
+    DWORD id;
+} SV_SPY_ENTRY;
+typedef struct {
+    DWORD depth, ole_depth, type, serial, notifying;
+    SV_SPY_ENTRY *spies;
+} SV_APARTMENT;
+static DWORD sv_main_sta;
+static SV_APARTMENT *sv_apartment(void)
+{
+    ULONGLONG page = read_gs_qword(TEB_RESERVED_FOR_OLE_OFFSET);
+    return page ? (SV_APARTMENT *)(page + 0x1000 - sizeof(SV_APARTMENT)) : 0;
+}
+
+static SV_APARTMENT *sv_ensure_apartment(void)
+{
+    SV_APARTMENT *apt = sv_apartment();
+    if (!apt) {
+        void *page = nt_alloc(0x1000);
+        if (!page) return 0;
+        memset(page, 0, 0x1000);
+        write_gs_qword(TEB_RESERVED_FOR_OLE_OFFSET, (ULONGLONG)page);
+        apt = sv_apartment();
+    }
+    return apt;
+}
+
+__declspec(dllexport) LONG CoRegisterInitializeSpy(SV_INIT_SPY *spy, ULONGLONG *cookie)
+{
+    static const DWORD iid[] = {0x34,0,0xc0,0x46000000};
+    if (!spy || !cookie) return (LONG)0x80070057u;
+    SV_APARTMENT *apt = sv_ensure_apartment();
+    if (!apt) return (LONG)0x8007000eu;
+    SV_SPY_ENTRY *e = HeapAlloc(GetProcessHeap(), 0, sizeof(*e));
+    if (!e) return (LONG)0x8007000eu;
+    LONG hr = spy->vt->query(spy, iid, (void **)&e->spy);
+    if (hr < 0) { HeapFree(GetProcessHeap(),0,e); return hr; }
+    e->id = ++apt->serial;
+    e->next = apt->spies;
+    apt->spies = e;
+    *cookie = (read_gs_qword(0x48) << 32) | e->id;
+    return 0;
+}
+
+/* Revocation is allowed from inside a notification. Keep the list nodes
+ * alive until all nested iterators have finished. */
+static void sv_collect_spies(SV_APARTMENT *apt)
+{
+    if (apt->notifying) return;
+    SV_SPY_ENTRY **link = &apt->spies;
+    while (*link) {
+        SV_SPY_ENTRY *e = *link;
+        if (e->spy) link = &e->next;
+        else { *link = e->next; HeapFree(GetProcessHeap(),0,e); }
+    }
+}
+
+__declspec(dllexport) LONG CoRevokeInitializeSpy(ULONGLONG cookie)
+{
+    SV_APARTMENT *apt = sv_apartment();
+    if (apt && (cookie >> 32) == (DWORD)read_gs_qword(0x48)) {
+        for (SV_SPY_ENTRY *e = apt->spies; e; e = e->next) {
+            if (!e->spy || e->id != (DWORD)cookie) continue;
+            SV_INIT_SPY *spy = e->spy;
+            e->spy = 0;
+            sv_collect_spies(apt);
+            spy->vt->release(spy);
+            return 0;
+        }
+    }
+    return (LONG)0x80070057u;
+}
+
+static LONG sv_init_apartment(SV_APARTMENT *apt, DWORD flags)
+{
+    BOOL sta = (flags & 2) != 0;
+    if (apt->depth) {
+        if (sta != (apt->type != 1)) return (LONG)0x80010106u; /* RPC_E_CHANGED_MODE */
+        ++apt->depth;
+        return 1;
+    }
+    apt->type = 1; /* APTTYPE_MTA */
+    if (sta) {
+        DWORD tid = (DWORD)read_gs_qword(0x48);
+        apt->type = __sync_bool_compare_and_swap(&sv_main_sta, 0, tid) ? 3 : 0;
+    }
+    apt->depth = 1;
+    return 0;
+}
+
 __declspec(dllexport) LONG CoInitializeEx(void *reserved, DWORD flags)
 {
     (void)reserved;
-    (void)flags;
-    void *ole = (void *)(ULONGLONG)
-        read_gs_qword(TEB_RESERVED_FOR_OLE_OFFSET);
-    if (ole)
-        return 1; /* S_FALSE: apartment was already initialized */
+    SV_APARTMENT *apt = sv_ensure_apartment();
+    if (!apt) return (LONG)0x8007000eu;
+    ++apt->notifying;
+    for (SV_SPY_ENTRY *e = apt->spies; e; e = e->next)
+        if (e->spy) e->spy->vt->pre_init(e->spy, flags, apt->depth);
+    LONG hr = sv_init_apartment(apt, flags);
+    for (SV_SPY_ENTRY *e = apt->spies; e; e = e->next)
+        if (e->spy) hr = e->spy->vt->post_init(e->spy, hr, flags, apt->depth);
+    --apt->notifying;
+    sv_collect_spies(apt);
+    return hr;
+}
 
-    ole = nt_alloc(0x1000);
-    if (!ole)
-        return (LONG)0x8007000e; /* E_OUTOFMEMORY */
-    memset(ole, 0, 0x1000);
-    write_gs_qword(TEB_RESERVED_FOR_OLE_OFFSET, (ULONGLONG)ole);
-    return 0; /* S_OK */
+__declspec(dllexport) LONG CoGetApartmentType(int *type, int *qualifier)
+{
+    if (!type || !qualifier) return (LONG)0x80070057u;
+    SV_APARTMENT *apt = sv_apartment();
+    *type = -1;
+    *qualifier = 0;
+    if (!apt || !apt->depth) return (LONG)0x800401f0u; /* CO_E_NOTINITIALIZED */
+    *type = (int)apt->type;
+    return 0;
 }
 
 __declspec(dllexport) LONG CoInitialize(void *reserved)
 {
-    return CoInitializeEx(reserved, 2); /* COINIT_APARTMENTTHREADED */
+    return CoInitializeEx(reserved, 2);
 }
 
 __declspec(dllexport) void CoUninitialize(void)
 {
-    /* Keep the apartment block alive for the lifetime of this TEB. Native COM
-     * also retains substantial per-thread state until thread teardown. */
+    SV_APARTMENT *apt = sv_apartment();
+    if (!apt || !apt->depth) return;
+    ++apt->notifying;
+    for (SV_SPY_ENTRY *e = apt->spies; e; e = e->next)
+        if (e->spy) e->spy->vt->pre_uninit(e->spy, apt->depth);
+    if (apt->depth && !--apt->depth) {
+        if (apt->type == 3)
+            __sync_bool_compare_and_swap(&sv_main_sta, (DWORD)read_gs_qword(0x48), 0);
+        apt->ole_depth = 0;
+    }
+    for (SV_SPY_ENTRY *e = apt->spies; e; e = e->next)
+        if (e->spy) e->spy->vt->post_uninit(e->spy, apt->depth);
+    --apt->notifying;
+    sv_collect_spies(apt);
 }
 
 __declspec(dllexport) void *CoTaskMemAlloc(SIZE_T bytes)
@@ -639,9 +766,20 @@ __declspec(dllexport) LONG OleSetContainedObject(void *object,BOOL contained)
 { (void)object;(void)contained;return 0; }
 __declspec(dllexport) LONG OleLockRunning(void *object,BOOL lock,BOOL last_unlock_closes)
 { (void)object;(void)lock;(void)last_unlock_closes;return 0; }
-__declspec(dllexport) void OleUninitialize(void) { }
+__declspec(dllexport) void OleUninitialize(void)
+{
+    SV_APARTMENT *apt = sv_apartment();
+    if (apt && apt->ole_depth) {
+        --apt->ole_depth;
+        CoUninitialize();
+    }
+}
 __declspec(dllexport) LONG OleInitialize(void *reserved)
-{ (void)reserved;return 0; }
+{
+    LONG hr = CoInitialize(reserved);
+    if (hr < 0) return hr;
+    return sv_apartment()->ole_depth++ ? 1 : 0;
+}
 __declspec(dllexport) LONG OleQueryLinkFromData(void *data,void *class_id,void *source,void *link_source)
 { (void)data;(void)class_id;(void)source;(void)link_source;return (LONG)0x80004001u; }
 __declspec(dllexport) LONG OleQueryCreateFromData(void *data,void *class_id,void *source,void *create)
@@ -686,9 +824,18 @@ typedef struct _BIND_CONTEXT_VTBL {
     LONG  (*RevokeObjectParam)(BIND_CONTEXT *, WCHAR *);
 } BIND_CONTEXT_VTBL;
 
+typedef struct bind_entry {
+    struct bind_entry *next;
+    void *object;
+    BOOL named, null_key;
+    WCHAR key[];
+} BIND_ENTRY;
+
 struct _BIND_CONTEXT {
     const BIND_CONTEXT_VTBL *Vtbl;
     volatile LONG References;
+    BIND_ENTRY *entries;
+    DWORD options[12]; /* BIND_OPTS3 on Win64 */
 };
 
 static LONG bind_context_query_interface(BIND_CONTEXT *context,
@@ -710,46 +857,170 @@ static DWORD bind_context_add_ref(BIND_CONTEXT *context)
     return (DWORD)__sync_add_and_fetch(&context->References, 1);
 }
 
-static DWORD bind_context_release(BIND_CONTEXT *context)
+static DWORD bind_ref(void *object, unsigned method)
 {
-    LONG references = __sync_sub_and_fetch(&context->References, 1);
-    if (references < 1) {
-        context->References = 1;
-        references = 1;
-    }
-    return (DWORD)references;
+    void **vt = *(void ***)object;
+    return ((DWORD (*)(void *))vt[method])(object);
 }
 
-static LONG bind_context_not_implemented(BIND_CONTEXT *context)
+/* Bound objects and named parameters have different lifetimes. Detach
+ * entries before calling Release, which may call back into the context. */
+static void bind_dispose(BIND_ENTRY *entry)
 {
-    (void)context;
-    return (LONG)0x80004001L;
+    bind_ref(entry->object, 2);
+    CoTaskMemFree(entry);
+}
+
+static DWORD bind_context_release(BIND_CONTEXT *context)
+{
+    DWORD refs = __sync_sub_and_fetch(&context->References, 1);
+    if (!refs) {
+        while (context->entries) {
+            BIND_ENTRY *entry = context->entries;
+            context->entries = entry->next;
+            bind_dispose(entry);
+        }
+        CoTaskMemFree(context);
+    }
+    return refs;
+}
+
+static BIND_ENTRY **bind_find(BIND_CONTEXT *ctx, const WCHAR *key, void *bound)
+{
+    BIND_ENTRY **link = &ctx->entries;
+    for (; *link; link = &(*link)->next) {
+        BIND_ENTRY *entry = *link;
+        if (!entry->named) {
+            if (bound && entry->object == bound) break;
+        } else if (!bound) {
+            if (!key || entry->null_key) {
+                if (!key && entry->null_key) break;
+                continue;
+            }
+            SIZE_T i = 0;
+            while (key[i] && key[i] == entry->key[i]) ++i;
+            if (key[i] == entry->key[i]) break;
+        }
+    }
+    return link;
+}
+
+static LONG bind_store(BIND_CONTEXT *ctx, const WCHAR *key, void *object, BOOL named)
+{
+    if (!object) return (LONG)0x80070057u;
+    SIZE_T length = 0;
+    if (key) while (key[length]) ++length;
+    BIND_ENTRY *entry = CoTaskMemAlloc(sizeof(*entry) + (length+1)*sizeof(WCHAR));
+    if (!entry) return (LONG)0x8007000eu;
+    entry->named = named;
+    entry->null_key = !key;
+    entry->object = object;
+    if (key) for (SIZE_T i=0; i<=length; ++i) entry->key[i] = key[i];
+    bind_ref(object, 1);
+    BIND_ENTRY *old = 0;
+    if (named) {
+        BIND_ENTRY **link = bind_find(ctx,key,0);
+        old = *link;
+        if (old) *link = old->next;
+    }
+    entry->next = ctx->entries;
+    ctx->entries = entry;
+    if (old) bind_dispose(old);
+    return 0;
+}
+
+static LONG bind_register(BIND_CONTEXT *ctx, void *object)
+{ return bind_store(ctx,0,object,0); }
+
+static LONG bind_set_param(BIND_CONTEXT *ctx, WCHAR *key, void *object)
+{ return bind_store(ctx,key,object,1); }
+
+static LONG bind_get_param(BIND_CONTEXT *ctx, WCHAR *key, void **out)
+{
+    if (!out) return (LONG)0x80004003u;
+    *out = 0;
+    BIND_ENTRY *entry = *bind_find(ctx,key,0);
+    if (!entry) return (LONG)0x80004005u;
+    *out = entry->object;
+    bind_ref(*out,1);
+    return 0;
+}
+
+static LONG bind_remove(BIND_ENTRY **link)
+{
+    BIND_ENTRY *entry = *link;
+    if (!entry) return (LONG)0x800401e9u; /* MK_E_NOTBOUND */
+    *link = entry->next;
+    bind_dispose(entry);
+    return 0;
+}
+
+static LONG bind_revoke(BIND_CONTEXT *ctx, void *object)
+{ return object ? bind_remove(bind_find(ctx,0,object)) : (LONG)0x80070057u; }
+
+static LONG bind_revoke_param(BIND_CONTEXT *ctx, WCHAR *key)
+{ return bind_remove(bind_find(ctx,key,0)); }
+
+static LONG bind_release_objects(BIND_CONTEXT *ctx)
+{
+    BIND_ENTRY **link = &ctx->entries, *detached = 0;
+    while (*link) {
+        BIND_ENTRY *entry = *link;
+        if (entry->named) { link = &entry->next; continue; }
+        *link = entry->next;
+        entry->next = detached;
+        detached = entry;
+    }
+    while (detached) {
+        BIND_ENTRY *entry = detached;
+        detached = entry->next;
+        bind_dispose(entry);
+    }
+    return 0;
+}
+
+static LONG bind_options(BIND_CONTEXT *ctx, void *options, BOOL set)
+{
+    if (!options || *(DWORD *)options < 16) return (LONG)0x80070057u;
+    DWORD size = *(DWORD *)options;
+    if (size > sizeof(ctx->options)) size = sizeof(ctx->options);
+    BYTE *data = options, *stored = (BYTE *)ctx->options;
+    for (DWORD i=4; i<size; ++i) {
+        if (set) stored[i] = data[i];
+        else data[i] = stored[i];
+    }
+    if (!set) *(DWORD *)options = size;
+    return 0;
+}
+static LONG bind_set_options(BIND_CONTEXT *ctx, void *opts)
+{ return bind_options(ctx,opts,1); }
+static LONG bind_get_options(BIND_CONTEXT *ctx, void *opts)
+{ return bind_options(ctx,opts,0); }
+static LONG bind_unavailable(BIND_CONTEXT *ctx, void **out)
+{
+    (void)ctx;
+    if (out) *out = 0;
+    return (LONG)0x80004001u;
 }
 
 static const BIND_CONTEXT_VTBL g_bind_context_vtbl = {
-    bind_context_query_interface,
-    bind_context_add_ref,
-    bind_context_release,
-    (void *)bind_context_not_implemented,
-    (void *)bind_context_not_implemented,
-    bind_context_not_implemented,
-    (void *)bind_context_not_implemented,
-    (void *)bind_context_not_implemented,
-    (void *)bind_context_not_implemented,
-    (void *)bind_context_not_implemented,
-    (void *)bind_context_not_implemented,
-    (void *)bind_context_not_implemented,
-    (void *)bind_context_not_implemented
+    bind_context_query_interface, bind_context_add_ref, bind_context_release,
+    bind_register, bind_revoke, bind_release_objects, bind_set_options, bind_get_options,
+    bind_unavailable, bind_set_param, bind_get_param, bind_unavailable, bind_revoke_param
 };
-static BIND_CONTEXT g_bind_context = { &g_bind_context_vtbl, 1 };
 
 __declspec(dllexport) LONG CreateBindCtx(DWORD reserved, void **bind_context)
 {
-    if (reserved || !bind_context)
-        return (LONG)0x80070057L;
+    if (!bind_context) return (LONG)0x80070057u;
     *bind_context = 0;
-    bind_context_add_ref(&g_bind_context);
-    *bind_context = &g_bind_context;
+    if (reserved) return (LONG)0x80070057u;
+    BIND_CONTEXT *ctx = HeapAlloc(GetProcessHeap(), 8, sizeof(*ctx));
+    if (!ctx) return (LONG)0x8007000eu;
+    ctx->Vtbl = &g_bind_context_vtbl;
+    ctx->References = 1;
+    ctx->options[2] = 2; /* STGM_READWRITE */
+    ctx->options[5] = 21; /* CLSCTX_SERVER */
+    *bind_context = ctx;
     return 0;
 }
 

@@ -193,7 +193,8 @@ USER32_API HMENU GetSystemMenu(HWND hwnd, BOOL revert)
     RECT bounds;
     if (!GetWindowRect(hwnd, &bounds)) return 0;
     SV_USER_WINDOW_STATE *window = sv_user_state(hwnd);
-    if (!window || (window->Style & WS_CHILD) || !(window->Style & WS_SYSMENU))
+    DWORD style = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
+    if (!window || (style & WS_CHILD) || !(style & WS_SYSMENU))
         return 0;
 
     if (revert) {
@@ -206,9 +207,9 @@ USER32_API HMENU GetSystemMenu(HWND hwnd, BOOL revert)
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
     BOOL ok = AppendMenuW(menu, 0, 0xf120, L"&Restore") &&
-              AppendMenuW(menu, window->Style & WS_MINIMIZEBOX ? 0 : MF_DISABLED_,
+              AppendMenuW(menu, style & WS_MINIMIZEBOX ? 0 : MF_DISABLED_,
                           0xf020, L"Mi&nimize") &&
-              AppendMenuW(menu, window->Style & WS_MAXIMIZEBOX ? 0 : MF_DISABLED_,
+              AppendMenuW(menu, style & WS_MAXIMIZEBOX ? 0 : MF_DISABLED_,
                           0xf030, L"Ma&ximize") &&
               AppendMenuW(menu, MF_SEPARATOR_, 0, 0) &&
               AppendMenuW(menu, 0, SC_CLOSE, L"&Close");

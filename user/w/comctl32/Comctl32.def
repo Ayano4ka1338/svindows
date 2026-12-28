@@ -2,13 +2,17 @@ LIBRARY COMCTL32
 EXPORTS
     SetWindowSubclass @410
     DefSubclassProc @413
-    SvOrdinal380 @380 NONAME
+    LoadIconMetric @380
     SvOrdinal392 @392 NONAME
     TaskDialogIndirect @345
     InitCommonControls @17
     ImageList_Draw
+    ImageList_DrawIndirect
+    HIMAGELIST_QueryInterface=ImageList_QueryInterface
+    CreateSmallerIcon @393
     ImageList_SetOverlayImage
     ImageList_GetImageCount
+    ImageList_GetIcon
     ImageList_GetIconSize
     ImageList_Remove
     ImageList_ReplaceIcon
