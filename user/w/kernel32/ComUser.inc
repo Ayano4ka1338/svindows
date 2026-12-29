@@ -303,7 +303,10 @@ __declspec(dllexport) LONG CLSIDFromString(const WCHAR *text,GUID_K *guid)
     }
     if(part!=4||!digits)return (LONG)0x80070057u;
     guid->Data1=(DWORD)value[0];guid->Data2=(WORD)value[1];guid->Data3=(WORD)value[2];
-    for(int i=0;i<8;i++)guid->Data4[i]=(BYTE)((value[i<2?3:4]>>(i<2?(8-i*8):(56-(i-2)*8)))&255);
+    /* Data4 is split into a two-byte and a six-byte group. */
+    guid->Data4[0]=(BYTE)(value[3]>>8);
+    guid->Data4[1]=(BYTE)value[3];
+    for(int i=2;i<8;i++) guid->Data4[i]=(BYTE)(value[4]>>((7-i)*8));
     return 0;
 }
 

@@ -26,6 +26,23 @@ typedef long long          INT64;
 
 #include "Gdi32.h"
 
+extern LONG NtSetInformationProcess(HANDLE, ULONG, const void *, ULONG);
+extern LONG NtQueryInformationProcess(HANDLE, ULONG, void *, ULONG, ULONG *);
+
+/* Graphics scheduling is separate from the CPU priority class. */
+#define PROCESS_GRAPHICS_PRIORITY 0x1004
+GDI32_API LONG D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, UINT priority)
+{
+    return NtSetInformationProcess(process, PROCESS_GRAPHICS_PRIORITY,
+                                   &priority, sizeof(priority));
+}
+
+GDI32_API LONG D3DKMTGetProcessSchedulingPriorityClass(HANDLE process, UINT *priority)
+{
+    return NtQueryInformationProcess(process, PROCESS_GRAPHICS_PRIORITY,
+                                     priority, sizeof(*priority), NULL);
+}
+
 typedef struct { int A; UINT B; int C; } SV_ABC;
 
 GDI32_API BOOL GetCharABCWidthsW(HDC hdc, UINT first, UINT last,

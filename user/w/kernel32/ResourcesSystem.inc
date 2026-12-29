@@ -307,25 +307,38 @@ __declspec(dllexport) HANDLE FindResourceA(HANDLE module, const char *name,
     return resource;
 }
 
-/* LoadResource turns the directory entry FindResource returned into the
- * resource bytes. The RVA inside that entry is relative to the image the entry
- * was found in, so decide between the module and its .mui by where the entry
- * itself lives. */
+/* An HRSRC belongs to the PE directory containing its data entry. Nearby
+ * resource-only images can be separated by as little as 64 KiB. */
+static BOOL res_contains_entry(BYTE *base, const RES_DATA_ENTRY *entry)
+{
+    BYTE *opt = base + *(DWORD *)(base + 0x3c) + 24;
+    DWORD image = *(DWORD *)(opt + 56);
+    DWORD rva = res_dir_rva(base);
+    DWORD size = *(DWORD *)(opt + (*(WORD *)opt == 0x10b ? 96 : 112) + 20);
+    if (!rva || rva >= image || size > image - rva || size < sizeof(*entry))
+        return 0;
+    return (ULONGLONG)entry - (ULONGLONG)(base + rva) <= size - sizeof(*entry);
+}
+
 __declspec(dllexport) HANDLE LoadResource(HANDLE module, HANDLE res)
 {
-    if (!res)
-        return 0;
-    RES_DATA_ENTRY *entry = (RES_DATA_ENTRY *)res;
-    BYTE *base = (BYTE *)(module ? module
-                                 : (HANDLE)NtCurrentPeb()->ImageBaseAddress);
-    BYTE *mui_base = res_mui_base(base);
-    if (mui_base) {
-        DWORD rva = res_dir_rva(mui_base);
-        BYTE *dir = rva ? mui_base + rva : 0;
-        if (dir && (BYTE *)entry >= dir && (BYTE *)entry < dir + 0x400000)
-            return (HANDLE)(mui_base + entry->DataRva);
+    if (!res) return 0;
+    const RES_DATA_ENTRY *entry = res;
+    BYTE *base = module ? module : NtCurrentPeb()->ImageBaseAddress;
+    if (!res_contains_entry(base, entry)) {
+        base = res_mui_base(base);
+        if (!base || !res_contains_entry(base, entry)) {
+            SetLastError(1812);
+            return 0;
+        }
     }
-    return (HANDLE)(base + entry->DataRva);
+    BYTE *opt = base + *(DWORD *)(base + 0x3c) + 24;
+    DWORD size = *(DWORD *)(opt + 56);
+    if (entry->DataRva >= size || entry->Size > size - entry->DataRva) {
+        SetLastError(13);
+        return 0;
+    }
+    return base + entry->DataRva;
 }
 
 __declspec(dllexport) void *LockResource(HANDLE res)

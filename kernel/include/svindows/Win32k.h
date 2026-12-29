@@ -18,6 +18,11 @@
 
 #include <nt/Ntdef.h>
 
+/* Slots below the first non-window USER object belong to HWNDs. The same
+ * indices address the station windows, paint state and cached DCs. */
+#include <abi/UserHandles.h>
+#define W32K_WINDOW_SLOTS SV_USER_WINDOW_SLOTS
+
 /*
  * Build and publish the SERVERINFO page at PROCESS_SERVER_INFO_VA. Requires Mm
  * and the framebuffer (screen metrics come from it), and must run before the

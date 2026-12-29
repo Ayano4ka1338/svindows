@@ -4,24 +4,8 @@ __declspec(dllimport) LONG_PTR GetWindowLongPtrW(HWND, int);
 __declspec(dllimport) LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR);
 __declspec(dllimport) int CompareStringOrdinal(const WCHAR *, int, const WCHAR *, int, BOOL);
 
-typedef struct TREE_NODE TREE_NODE;
-typedef struct {
-    UINT Mask;
-    TREE_NODE *Handle;
-    UINT State, StateMask;
-    WCHAR *Text;
-    int TextCapacity, Image, SelectedImage, Children;
-    LPARAM Param;
-} TREE_ITEM;
-typedef struct { TREE_NODE *Parent, *After; TREE_ITEM Item; } TREE_INSERT;
-typedef struct {
-    NMHDR Header;
-    UINT Action;
-    TREE_ITEM Old, New;
-    POINT Drag;
-} TREE_NOTIFY;
-_Static_assert(sizeof(TREE_ITEM) == 56, "TVITEMW x64");
-_Static_assert(sizeof(TREE_NOTIFY) == 152, "NMTREEVIEWW x64");
+__declspec(dllexport) BOOL ImageList_Draw(HANDLE,int,HDC,int,int,UINT);
+__declspec(dllexport) BOOL ImageList_GetIconSize(HANDLE,int *,int *);
 
 struct TREE_NODE {
     TREE_NODE *AllNext, *Parent, *Next, *Child;
@@ -230,6 +214,31 @@ static TREE_NODE *tree_insert(TREE_STATE *tree, const TREE_INSERT *insert)
     return node;
 }
 
+static BOOL tree_display(TREE_STATE *tree, TREE_NODE *node, UINT mask,
+                         TREE_ITEM *value, WCHAR *buffer, int length)
+{
+    *value=tree_item(node);
+    UINT fields=(node->TextCallback ? 1u : 0) | (node->Image==-1 ? 2u : 0) |
+                (node->SelectedImage==-1 ? 0x20u : 0) | (node->Children==-1 ? 0x40u : 0);
+    if (!(fields & mask)) return TRUE;
+    struct { NMHDR hdr; TREE_ITEM item; } note={{tree->Window,tree->Id,(UINT)-452},*value};
+    note.item.Mask=fields & mask; /* TVN_GETDISPINFOW */
+    buffer[0]=0;
+    note.item.Text=buffer;
+    note.item.TextCapacity=length;
+    SendMessageW(tree->Parent,WM_NOTIFY,tree->Id,(LPARAM)&note);
+    if (tree->Dead || node->Dead) return FALSE;
+    buffer[length-1]=0;
+    if (fields & mask & 1) {
+        WCHAR *text=note.item.Text;
+        value->Text=text && (UINT_PTR)text!=(UINT_PTR)-1 ? text : L"";
+    } else value->Text=node->Text;
+    if (fields & mask & 2) value->Image=note.item.Image;
+    if (fields & mask & 0x20) value->SelectedImage=note.item.SelectedImage;
+    if (fields & mask & 0x40) value->Children=note.item.Children;
+    return TRUE;
+}
+
 static void tree_draw(TREE_STATE *tree)
 {
     PAINTSTRUCT paint;
@@ -240,17 +249,28 @@ static void tree_draw(TREE_STATE *tree)
     SvComctlFill(dc, &bounds, RGB(255,255,255));
     SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
     SetBkMode(dc, TRANSPARENT);
+    int iw = 0, ih = 0;
+    if (tree->Images) ImageList_GetIconSize(tree->Images,&iw,&ih);
     int y = 0;
     for (TREE_NODE *node = tree_row_node(tree, tree->FirstRow);
          node && y < bounds.bottom; node = tree_next_visible(node), y += tree->RowHeight) {
         int depth = 0;
         for (TREE_NODE *parent = node->Parent; parent; parent = parent->Parent) depth++;
+        TREE_ITEM display;
+        WCHAR text[512];
+        if (!tree_display(tree,node,0x63,&display,text,512)) break;
         int x = 4 + depth * tree->Indent;
         RECT row = {x + 18, y, bounds.right, y + tree->RowHeight};
-        if (node->State & 2) SvComctlFill(dc, &row, RGB(0,120,215));
-        SetTextColor(dc, node->State & 2 ? RGB(255,255,255) : RGB(0,0,0));
-        DrawTextW(dc, node->Text, -1, &row, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        if (node->Child || node->Children) {
+        if (node->State & 2) SvComctlFill(dc, &row, RGB(218,237,252));
+        SetTextColor(dc,RGB(0,0,0));
+        if (iw > 0) {
+            int index = node->State & 2 ? display.SelectedImage : display.Image;
+            if (index >= 0)
+                ImageList_Draw(tree->Images,index,dc,row.left,y+(tree->RowHeight-ih)/2,1);
+            row.left += iw + 4;
+        }
+        DrawTextW(dc, display.Text, -1, &row, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        if (node->Child || display.Children) {
             RECT box = {x, y + 3, x + 15, y + tree->RowHeight - 3};
             SetTextColor(dc, RGB(0,0,0));
             DrawTextW(dc, node->State & 0x20 ? L"-" : L"+", 1, &box,
@@ -266,8 +286,19 @@ static LRESULT tree_message(TREE_STATE *tree, UINT message, WPARAM wp, LPARAM lp
     switch (message) {
     case WM_PAINT: tree_draw(tree); return 0;
     case WM_ERASEBKGND: return 1;
-    case WM_SIZE: InvalidateRect(tree->Window, 0, FALSE); return 0;
+    case WM_SIZE: {
+        int visible = HIWORD(lp) / tree->RowHeight;
+        int rows = 0;
+        for (TREE_NODE *it = tree->Roots; it; it = tree_next_visible(it)) ++rows;
+        if (visible > 0 && tree->FirstRow + visible > rows)
+            tree->FirstRow = rows > visible ? rows - visible : 0;
+        InvalidateRect(tree->Window, 0, FALSE);
+        return 0;
+    }
     case 0x1132: return lp ? (LRESULT)tree_insert(tree, (const TREE_INSERT *)lp) : 0;
+    case WM_DESTROY:
+        while (tree->Roots) tree_delete(tree,tree->Roots);
+        return 0;
     case 0x1101:
         if ((DWORD)(UINT_PTR)lp == 0xffff0000u || !lp) {
             while (tree->Roots) tree_delete(tree, tree->Roots);
@@ -315,12 +346,14 @@ static LRESULT tree_message(TREE_STATE *tree, UINT message, WPARAM wp, LPARAM lp
         TREE_ITEM *item = (TREE_ITEM *)lp;
         node = item ? tree_node(tree, item->Handle) : 0;
         if (!node) return FALSE;
-        TREE_ITEM value = tree_item(node);
+        TREE_ITEM value;
+        WCHAR text[512];
+        if (!tree_display(tree,node,item->Mask,&value,text,512)) return FALSE;
         if (item->Mask & 1) {
             if (item->Text && item->TextCapacity > 0) {
                 int n = 0;
-                while (node->Text[n] && n + 1 < item->TextCapacity) {
-                    item->Text[n] = node->Text[n];
+                while (value.Text[n] && n + 1 < item->TextCapacity) {
+                    item->Text[n] = value.Text[n];
                     n++;
                 }
                 item->Text[n] = 0;

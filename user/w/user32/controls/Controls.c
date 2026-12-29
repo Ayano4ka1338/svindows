@@ -178,7 +178,7 @@ static int register_common_control(const WCHAR *name)
         {L"SysDateTimePick32",0x100},{L"SysMonthCal32",0x100},{L"msctls_updown32",0x10},
         {L"msctls_progress32",0x2000},{L"msctls_statusbar32",4},{L"msctls_trackbar32",4},
         {L"SysTabControl32",8},{L"SysListView32",1},{L"ToolbarWindow32",0x400},{L"ReBarWindow32",0x400},{L"SysLink",0x8000},{L"SysPager",0x1000},
-        {L"tooltips_class32",4}
+        {L"tooltips_class32",4},{L"ComboBoxEx32",0x200},{L"SysTreeView32",2}
     };
     for(UINT i=0;i<sizeof(classes)/sizeof(classes[0]);i++){
         UINT j=0;while(name[j]&&classes[i].name[j]){

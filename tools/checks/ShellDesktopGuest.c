@@ -63,6 +63,14 @@ static LRESULT receive(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_COMMAND && LOWORD(wp)==74 && HIWORD(wp)==BN_CLICKED) ++button_clicks;
     if (msg == 0x4e && lp) {
         struct { HWND sender; UINT_PTR id; UINT code; } *header = (void *)lp;
+        if (header->code == (UINT)-177 && header->id == 73) {
+            LVITEMW *item = (LVITEMW *)(header + 1);
+            if (item->lParam == 42 && item->iItem == 6) {
+                item->pszText = L"Callback";
+                item->iImage = 7;
+            }
+            return 0;
+        }
         if (header->code == BCN_DROPDOWN && header->id==74) {
             RECT *bounds=(RECT *)(header+1);
             if (bounds->right==120 && bounds->bottom==28) ++dropdowns;
@@ -233,6 +241,8 @@ typedef struct {
     LONG (*count)(image_object *, int *);
     void *other[13];
     LONG (*resize)(image_object *, int, int);
+    void *sizes_and_callback[4];
+    LONG (*force_present)(image_object *, int, DWORD);
 } image_methods;
 struct image_object { const image_methods *vt; };
 
@@ -248,9 +258,11 @@ static BOOL check_image_interfaces(void)
             base->vt->size(base,&w,&h)==0 && w==20 && h==20;
     if (base) base->vt->release(base);
     custom->vt->release(custom);
-    if (SHGetImageList(1,iid,(void **)&small)<0 || !small) return FALSE;
+    if (SHGetImageList(1,iid2,(void **)&small)<0 || !small) return FALSE;
     ok=ok && small->vt->size(small,&w,&h)==0 && w==16 && h==16 &&
-       small->vt->count(small,&n)==0 && n>=2;
+       small->vt->count(small,&n)==0 && n>=2 &&
+       small->vt->force_present(small,0,1)==0 &&
+       small->vt->force_present(small,n,1)<0;
     LONG (*query)(HANDLE,const void *,void **) =
         GetProcAddress(GetModuleHandleW(L"comctl32.dll"),"HIMAGELIST_QueryInterface");
     struct {
@@ -280,6 +292,18 @@ static BOOL check_image_interfaces(void)
     return ok;
 }
 
+typedef struct { DWORD size; HICON icon; int system, resource; WCHAR path[260]; } stock_info;
+IMPORT LONG SHGetStockIconInfo(int, UINT, stock_info *);
+static BOOL check_stock_icons(void)
+{
+    stock_info file = {sizeof(file)}, folder = {sizeof(folder)};
+    BOOL ok = !SHGetStockIconInfo(0,0x101,&file) && file.icon &&
+              !SHGetStockIconInfo(3,0x100,&folder) && folder.icon &&
+              file.resource != folder.resource && file.path[0] && folder.path[0];
+    if (file.icon) DestroyIcon(file.icon);
+    if (folder.icon) DestroyIcon(folder.icon);
+    return ok;
+}
 static BOOL check_images(void)
 {
     HANDLE large, small;
@@ -322,6 +346,8 @@ static BOOL check_drag(HWND desktop)
 }
 
 IMPORT HWND GetDlgItem(HWND, int);
+IMPORT HWND FindWindowExW(HWND, HWND, const WCHAR *, const WCHAR *);
+IMPORT int CompareStringOrdinal(const WCHAR *, int, const WCHAR *, int, BOOL);
 IMPORT BOOL SHFindFiles(const void *, const void *);
 static BOOL check_file_search(void)
 {
@@ -530,6 +556,33 @@ IMPORT LONG RegOpenKeyExW(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 IMPORT LONG RegQueryValueExW(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
 IMPORT LONG SHWriteClassesOfCategories(DWORD, const DWORD *, DWORD, const DWORD *,
                                        DWORD, DWORD, const DWORD *);
+
+IMPORT LONG RegSetValueExW(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+IMPORT LONG RegDeleteValueA(HANDLE, const char *);
+IMPORT LONG RegQueryInfoKeyA(HANDLE, char *, DWORD *, DWORD *, DWORD *, DWORD *,
+                             DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, void *);
+IMPORT BOOL LookupPrivilegeValueA(const char *, const char *, DWORD *);
+
+static BOOL check_ansi_registry(void)
+{
+    HANDLE key;
+    DWORD luid[2], value=42, count=0, length=1;
+    char text=1;
+    if (!LookupPrivilegeValueA(NULL,"SeShutdownPrivilege",luid) ||
+        luid[0]!=19 || luid[1] || LookupPrivilegeValueA(NULL,"UnknownPrivilege",luid))
+        return FALSE;
+    if (RegCreateKeyW((HANDLE)(UINT_PTR)0x80000001u,L"Software\\RegistryGuest",&key))
+        return FALSE;
+    BOOL ok=!RegSetValueExW(key,L"Test",0,4,(const BYTE *)&value,4) &&
+        !RegSetValueExW(key,NULL,0,4,(const BYTE *)&value,4) &&
+        !RegQueryInfoKeyA(key,&text,&length,NULL,NULL,NULL,NULL,&count,NULL,NULL,NULL,NULL) &&
+        !length && !text && count==2 && !RegDeleteValueA(key,"test") &&
+        RegDeleteValueA(key,"Test")==2 && !RegDeleteValueA(key,NULL) &&
+        !RegQueryInfoKeyA(key,NULL,NULL,NULL,NULL,NULL,NULL,&count,NULL,NULL,NULL,NULL) &&
+        !count;
+    RegCloseKey(key);
+    return ok;
+}
 
 static BOOL check_categories(void)
 {
@@ -1012,6 +1065,8 @@ static BOOL check_resolver(HWND window)
             DWORD (*release)(void *);
             void *link;
             LONG (*window)(void *,HWND,WCHAR **,BOOL *,BOOL *,BOOL *);
+            void *process,*shortcut,*find,*best,*can_pin,*relaunch;
+            LONG (*generate)(void *,HWND,void **);
         } *vt;
     } *r=NULL;
     if (CoCreateInstance(cls,NULL,1,iid,(void **)&r)<0 || !r) return FALSE;
@@ -1019,6 +1074,10 @@ static BOOL check_resolver(HWND window)
     BOOL explicit_id=TRUE;
     BOOL ok=r->vt->window(r,window,&id,NULL,&explicit_id,NULL)==0 && id && *id && !explicit_id;
     CoTaskMemFree(id);
+    /* The guest has no Start Menu shortcut. Check the actual Explorer ABI. */
+    void *item=(void *)1;
+    ok=ok && r->vt->generate(r,window,&item)==(LONG)0x80070490u && !item;
+    ok=ok && r->vt->generate(r,window,NULL)==(LONG)0x80004003u;
     r->vt->release(r);
     return ok;
 }
@@ -1057,6 +1116,35 @@ static BOOL check_split(HWND parent)
 }
 
 IMPORT COLORREF GetPixel(HDC,int,int);
+IMPORT HANDLE ImageList_Create(int,int,UINT,int,int);
+IMPORT int ImageList_Add(HANDLE,HBITMAP,HBITMAP);
+IMPORT BOOL ImageList_Draw(HANDLE,int,HDC,int,int,UINT);
+IMPORT BOOL ImageList_Destroy(HANDLE);
+
+static BOOL check_strip_alpha(void)
+{
+    DWORD info[10] = {40,4,(DWORD)-1,0x00200001};
+    void *bits = NULL;
+    HBITMAP strip = CreateDIBSection(NULL,info,0,&bits,NULL,0);
+    if (!strip || !bits) return FALSE;
+    DWORD *pixels = bits;
+    pixels[0]=pixels[1]=0xff0000ff;
+    pixels[2]=0;
+    pixels[3]=0x80ff0000;
+    HANDLE list = ImageList_Create(2,1,0x20,2,1);
+    BOOL ok = list && ImageList_Add(list,strip,NULL)==0;
+    DeleteObject(strip);
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP dest = CreateCompatibleBitmap(dc,2,1);
+    if (dc && dest) SelectObject(dc,dest);
+    ok = ok && dc && dest && ImageList_Draw(list,0,dc,0,0,1) &&
+         ImageList_Draw(list,1,dc,0,0,1) &&
+         GetPixel(dc,0,0)==RGB(0,0,255) && GetPixel(dc,1,0)==RGB(128,0,127);
+    if (dc) DeleteDC(dc);
+    if (dest) DeleteObject(dest);
+    if (list) ImageList_Destroy(list);
+    return ok;
+}
 
 static BOOL check_bar_colors(HWND bar)
 {
@@ -1076,6 +1164,62 @@ static BOOL check_bar_colors(HWND bar)
     return ok;
 }
 
+IMPORT void *VirtualAllocEx(HANDLE,void *,UINT_PTR,DWORD,DWORD);
+IMPORT BOOL VirtualFreeEx(HANDLE,void *,UINT_PTR,DWORD);
+static BOOL check_local_alloc(void)
+{
+    HANDLE current=(HANDLE)(INT_PTR)-1;
+    if (VirtualAllocEx(NULL,NULL,4096,0x3000,4)) return FALSE;
+    volatile DWORD *page=VirtualAllocEx(current,NULL,4096,0x3000,4);
+    if (!page) return FALSE;
+    *page=0x51625374;
+    if (VirtualFreeEx(NULL,(void *)page,0,0x8000)) return FALSE;
+    return *page==0x51625374 && VirtualFreeEx(current,(void *)page,0,0x8000);
+}
+
+IMPORT BOOL GetComboBoxInfo(HWND,void *);
+IMPORT BOOL GetCursorInfo(void *);
+IMPORT int ShowCursor(BOOL);
+IMPORT BOOL GetPhysicalCursorPos(POINT *);
+IMPORT UINT RealGetWindowClassW(HWND,WCHAR *,UINT);
+static BOOL check_cursor_info(void)
+{
+    struct { DWORD size,flags; HCURSOR cursor; POINT position; } info={sizeof(info)};
+    HCURSOR arrow=LoadCursorW(NULL,IDC_ARROW);
+    HCURSOR old=SetCursor(arrow);
+    POINT p;
+    BOOL ok=arrow && GetCursorInfo(&info) && info.cursor==arrow &&
+            GetPhysicalCursorPos(&p) && p.x==info.position.x && p.y==info.position.y;
+    int count=ShowCursor(FALSE);
+    ok=ok && GetCursorInfo(&info) && info.flags==(count>=0);
+    ShowCursor(TRUE);
+    return SetCursor(old)==arrow && ok;
+}
+static BOOL check_comboex(HWND parent)
+{
+    HWND bar=CreateWindowExW(0,L"ComboBoxEx32",NULL,WS_CHILD|2,0,0,220,110,parent,(HMENU)76,NULL,NULL);
+    if (!bar) return FALSE;
+    HWND combo=(HWND)SendMessageW(bar,0x406,0,0);
+    HWND edit=(HWND)SendMessageW(bar,0x407,0,0);
+    struct {
+        UINT mask;
+        INT_PTR index;
+        WCHAR *text;
+        int capacity,image,selected,overlay,indent;
+        LPARAM data;
+    } item={35,-1,L"Folder",0,3,0,0,0,0x12345678};
+    WCHAR text[16]={0};
+    BOOL ok=combo && edit && combo!=edit && SendMessageW(bar,0x40b,0,(LPARAM)&item)==0 &&
+            SendMessageW(bar,0x146,0,0)==1 && SendMessageW(bar,0x14e,0,0)==0 &&
+            SendMessageW(edit,WM_GETTEXT,16,(LPARAM)text)==6 && text[0]=='F';
+    item.index=0; item.capacity=4; item.text=text; item.image=0; item.data=0;
+    ok=ok && SendMessageW(bar,0x40d,0,(LPARAM)&item) && item.image==3 &&
+        item.data==0x12345678 && text[2]=='l' && !text[3] && !SendMessageW(bar,0x144,0,0) &&
+        !SendMessageW(bar,0x146,0,0);
+    DestroyWindow(bar);
+    return ok;
+}
+
 static BOOL check_toolbar_strings(HWND parent)
 {
     HWND bar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, WS_CHILD, 0, 0, 240, 32,
@@ -1083,6 +1227,7 @@ static BOOL check_toolbar_strings(HWND parent)
     if (!bar) return FALSE;
     TBBUTTON buttons[3] = {0}, out = {0};
     WCHAR caption[] = L"Open";
+    buttons[0].idCommand = 42;
     buttons[0].iString = 1;
     buttons[1].iString = -1;
     buttons[2].iString = (INT_PTR)caption;
@@ -1097,6 +1242,14 @@ static BOOL check_toolbar_strings(HWND parent)
     SendMessageW(bar, TB_AUTOSIZE, 0, 0);
     ok = ok && GetWindowRect(bar, &after) && after.right > before.right &&
          SendMessageW(bar, TB_DELETEBUTTON, 2, 0);
+    SIZE size;
+    RECT bounds;
+    ok = ok && SendMessageW(bar,TB_SETBUTTONSIZE,0,(27<<16)|25) &&
+         SendMessageW(bar,TB_GETMAXSIZE,0,(LPARAM)&size) && size.cx==50 && size.cy==27 &&
+         SendMessageW(bar,TB_GETRECT,42,(LPARAM)&bounds) && bounds.right==25 &&
+         !SendMessageW(bar,TB_GETSTATE,42,0) &&
+         SendMessageW(bar,TB_ENABLEBUTTON,42,1) &&
+         SendMessageW(bar,TB_GETSTATE,42,0)==TBSTATE_ENABLED;
     DestroyWindow(bar);
     return ok;
 }
@@ -1130,7 +1283,8 @@ static BOOL check_rebar(HWND parent)
               SendMessageW(bar, 0x40c, 0, 0) == 1 &&
               SendMessageW(bar, 0x410, 42, 0) == 0 &&
               SendMessageW(bar, 0x409, 0, (LPARAM)&rect) && rect.right >= 40 &&
-              rect.bottom == 16 && SendMessageW(bar, 0x41b, 0, 0) == 16;
+              rect.bottom == 16 && SendMessageW(bar, 0x41b, 0, 0) == 16 &&
+              GetWindowRect(bar,&rect) && rect.bottom-rect.top == 16;
     info.id = 0;
     ok = ok && SendMessageW(bar, 0x41c, 0, (LPARAM)&info) && info.id == 42 &&
          SendMessageW(bar, 0x423, 0, 0) && !SendMessageW(bar, 0x40d, 0, 0) &&
@@ -1180,6 +1334,26 @@ static BOOL check_list(HWND parent)
     ok = ok && SendMessageW(list, LVM_ENSUREVISIBLE, 5, 0) &&
          SendMessageW(list, LVM_GETTOPINDEX, 0, 0) == 2 &&
          SendMessageW(list, LVM_HITTEST, 0, (LPARAM)&hit) == 5;
+    item.iItem = 6;
+    item.mask = LVIF_TEXT|LVIF_IMAGE|LVIF_PARAM;
+    item.pszText = (WCHAR *)(LONG_PTR)-1;
+    item.iImage = -1;
+    item.lParam = 42;
+    ok = ok && SendMessageW(list,LVM_INSERTITEMW,0,(LPARAM)&item) == 6;
+    WCHAR label[32];
+    item.pszText = label;
+    item.cchTextMax = 32;
+    ok = ok && SendMessageW(list,LVM_GETITEMW,0,(LPARAM)&item)
+         && item.iImage == 7 && CompareStringOrdinal(label,-1,L"Callback",-1,FALSE)==2;
+    struct { UINT size,mask,flags; int width,height,lines; RECT margin; }
+        tile = {sizeof(tile),1,3,120,36,0,{0}};
+    bounds.left=0;
+    hit.pt=(POINT){18,40};
+    ok = ok && SendMessageW(list,0x10a2,0,(LPARAM)&tile)
+         && SendMessageW(list,0x108e,4,0)==1 && SendMessageW(list,0x108f,0,0)==4
+         && SendMessageW(list,LVM_GETITEMRECT,2,(LPARAM)&bounds)
+         && bounds.left==0 && bounds.top==36 && bounds.right==120 && bounds.bottom==72
+         && SendMessageW(list,LVM_HITTEST,0,(LPARAM)&hit)==2;
     DestroyWindow(list);
     return ok;
 }
@@ -1462,6 +1636,20 @@ static BOOL check_folder_view(HWND parent)
         ok = !init(frame,&browser,&r,&host) && host && !attach(frame,view,window,NULL,TRUE)
              && GetParent(window)==host && SetWindowPos(host,NULL,0,0,320,200,SWP_NOZORDER|SWP_NOACTIVATE)
              && GetClientRect(list,&bounds) && bounds.right==320 && bounds.bottom==200 && ok;
+        HWND tree = host ? FindWindowExW(host,NULL,L"SysTreeView32",NULL) : NULL;
+        RECT pane;
+        ok = ok && tree && SetWindowPos(host,NULL,0,0,800,500,SWP_NOZORDER|SWP_NOACTIVATE)
+             && GetClientRect(tree,&pane) && pane.right>0 && pane.bottom==500
+             && GetClientRect(list,&bounds) && bounds.right+pane.right==800
+             && bounds.bottom==500 && SendMessageW(tree,0x1105,0,0)>3;
+        WCHAR name[64];
+        TREE_ITEM selected = {0};
+        selected.Mask = 1;
+        selected.Text = name;
+        selected.TextCapacity = 64;
+        selected.Handle = (TREE_NODE *)SendMessageW(tree,0x110a,9,0);
+        ok = ok && selected.Handle && SendMessageW(tree,0x113e,0,(LPARAM)&selected)
+             && CompareStringOrdinal(name,-1,L"Windows7",-1,TRUE)==2;
     }
     ok = !destroy(view) && browser.refs==1 && ok;
     view->vt->release(view);
@@ -1499,6 +1687,20 @@ static BOOL check_folder_binding(void)
     }
     ILFree(first);
     if (files) files->vt->release(files);
+    files=NULL;
+    first=NULL;
+    bound=NULL;
+    item=NULL;
+    void *programs=ILCreateFromPathW(L"::{865E5E76-AD83-4DCA-A109-50DC2113CE9A}");
+    ok = ok && programs && !SHCreateItemFromIDList(programs,item_iid,&item) && item
+         && !item->vt->bind(item,NULL,sf_object,iid,&bound) && bound
+         && !bound->vt->enumerate(bound,NULL,0x60,&files) && files
+         && !files->vt->next(files,1,&first,NULL) && first;
+    ILFree(first);
+    if (files) files->vt->release(files);
+    if (bound) bound->vt->release(bound);
+    if (item) item->vt->release(item);
+    ILFree(programs);
     if (folder) folder->vt->release(folder);
     if (parent) parent->vt->release(parent);
     ILFree(pidl);
@@ -1531,6 +1733,8 @@ void start(void)
                                  "FAIL SHLWAPI ordinal 344 registry access\n");
     BOOL helpers = check_shell_helpers();
     NtDisplayString(helpers ? "PASS SHLWAPI URL, number and owner\n" : "FAIL SHLWAPI URL, number and owner\n");
+    BOOL ansiRegistry = check_ansi_registry();
+    NtDisplayString(ansiRegistry ? "PASS ANSI registry and privilege lookup\n" : "FAIL ANSI registry and privilege lookup\n");
     BOOL categoriesOk = check_categories();
     NtDisplayString(categoriesOk ? "PASS COM category filters\n" : "FAIL COM category filters\n");
     BOOL measurement = check_menu_measurement();
@@ -1547,7 +1751,9 @@ void start(void)
     NtDisplayString(selection ? "PASS shell selection round trip\n" : "FAIL shell selection round trip\n");
     BOOL resources = check_resource_icon();
     NtDisplayString(resources ? "PASS datafile icon extraction\n" : "FAIL datafile icon extraction\n");
-    BOOL images = check_images() && check_image_interfaces();
+    BOOL strip_ok = check_strip_alpha();
+    NtDisplayString(strip_ok ? "PASS image strip transparency\n" : "FAIL image strip transparency\n");
+    BOOL images = strip_ok && check_images() && check_image_interfaces() && check_stock_icons();
     NtDisplayString(images ? "PASS system image lists\n" : "FAIL system image lists\n");
     BOOL volume = check_volume();
     NtDisplayString(volume ? "PASS FAT volume geometry\n" : "FAIL FAT volume geometry\n");
@@ -1628,6 +1834,12 @@ void start(void)
     NtDisplayString(split_ok ? "PASS split button actions\n" : "FAIL split button actions\n");
     BOOL view_ok = check_folder_view(client);
     NtDisplayString(view_ok ? "PASS shell folder view lifecycle\n" : "FAIL shell folder view lifecycle\n");
+    BOOL vm_ok = check_local_alloc();
+    NtDisplayString(vm_ok ? "PASS local VirtualAllocEx and VirtualFreeEx\n" : "FAIL local VirtualAllocEx and VirtualFreeEx\n");
+    BOOL cursor_ok = check_cursor_info();
+    NtDisplayString(cursor_ok ? "PASS cursor state and coordinates\n" : "FAIL cursor state and coordinates\n");
+    BOOL combo_ok = check_comboex(client);
+    NtDisplayString(combo_ok ? "PASS ComboBoxEx children and items\n" : "FAIL ComboBoxEx children and items\n");
     BOOL toolbar_ok = check_toolbar_strings(client);
     NtDisplayString(toolbar_ok ? "PASS toolbar string ownership and indices\n" : "FAIL toolbar string ownership and indices\n");
     BOOL rebar_ok = check_rebar(client);
@@ -1689,5 +1901,5 @@ void start(void)
     ok = ok && again && again != desktop && GetShellWindow() == again &&
          DestroyWindow(again) && !GetShellWindow();
     NtDisplayString(ok ? "PASS shell desktop lifecycle\n" : "FAIL shell desktop lifecycle\n");
-    ExitProcess(!(buffers && pump && apartments && binding && clsid_keys && default_show && subscription && scheduler_ok && resolver_ok && site_ok && context_ok && registration_ok && split_ok && font_ok && list_ok && view_ok && toolbar_ok && rebar_ok && pager_ok && tooltip_ok && link_ok && records && worker && pointers && queue && input && transform && dispatch && bags && helpers && measurement && categoriesOk && descriptions && conditionOk && stack && bars && scroll && search && selection && resources && images && properties && formats && volume && ok && notify && signaled && connected && settings));
+    ExitProcess(!(buffers && pump && apartments && binding && clsid_keys && default_show && subscription && scheduler_ok && resolver_ok && site_ok && context_ok && registration_ok && split_ok && font_ok && list_ok && view_ok && vm_ok && cursor_ok && combo_ok && toolbar_ok && rebar_ok && pager_ok && tooltip_ok && link_ok && records && worker && pointers && queue && input && transform && dispatch && bags && helpers && measurement && ansiRegistry && categoriesOk && descriptions && conditionOk && stack && bars && scroll && search && selection && resources && images && properties && formats && volume && ok && notify && signaled && connected && settings));
 }

@@ -237,35 +237,6 @@ void *SHPinDllOfCLSID(const void *clsid)
     return LoadLibraryW(module);
 }
 
-/* Windows 7 Explorer uses ordinal 571 for the Run command's executable path. */
-long ShlwapiExecuteCommand(void *owner, const void *reserved, const WCHAR *file,
-    const WCHAR *parameters, unsigned long flags, const char *verb)
-{
-    if (reserved || (flags & ~0x04000500ul)) return (long)0x80004001u;
-    const WCHAR *wide_verb = 0;
-    if (verb) {
-        const char *runas = "runas";
-        while (*verb && *verb == *runas) { ++verb; ++runas; }
-        if (*verb || *runas) return (long)0x80004001u;
-        wide_verb = L"runas";
-    }
-
-    void *module = LoadLibraryW(L"shell32.dll");
-    if (!module) return shell_registry_hresult((long)GetLastError());
-    typedef void *(*SHELL_EXECUTE_PROC)(void *, const WCHAR *, const WCHAR *,
-        const WCHAR *, const WCHAR *, int);
-    SHELL_EXECUTE_PROC execute = (SHELL_EXECUTE_PROC)GetProcAddress(module, "ShellExecuteW");
-    long result = (long)0x80004001u;
-    if (execute) {
-        void *instance = execute(owner, wide_verb, file, parameters, 0, 1);
-        unsigned long error = GetLastError();
-        result = (unsigned long long)instance > 32 ? 0 :
-                 shell_registry_hresult(error ? (long)error : 31);
-    }
-    FreeLibrary(module);
-    return result;
-}
-
 __declspec(dllexport) long SHStrDupW(const WCHAR *text, WCHAR **copy)
 {
     if (!copy) return (long)0x80070057u;
@@ -725,7 +696,8 @@ long SHInvokeCommandOnContextMenu(void *owner, SHELL_UNKNOWN *site, SHELL_UNKNOW
     return status;
 }
 
-long SHInvokeDefaultCommand(void *owner, SHELL_UNKNOWN *folder, const void *item)
+long SHInvokeCommandWithFlagsAndSite(void *owner, SHELL_UNKNOWN *site, SHELL_UNKNOWN *folder,
+                                     const void *item, unsigned flags, const char *verb)
 {
     static const SHELL_IID context_iid = {{
         0xe4,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46
@@ -736,9 +708,14 @@ long SHInvokeDefaultCommand(void *owner, SHELL_UNKNOWN *folder, const void *item
     long status = folder_methods->GetUIObjectOf(folder, owner, 1, &item,
                                                   &context_iid, 0, (void **)&context);
     if (status < 0 || !context) return status < 0 ? status : (long)0x80004002u;
-    status = SHInvokeCommandOnContextMenu(owner, 0, context, 0x100000, 0);
+    status = SHInvokeCommandOnContextMenu(owner, site, context, flags, verb);
     context->Methods->Release(context);
     return status;
+}
+
+long SHInvokeDefaultCommand(void *owner, SHELL_UNKNOWN *folder, const void *item)
+{
+    return SHInvokeCommandWithFlagsAndSite(owner,0,folder,item,0x100000,0);
 }
 
 __declspec(dllimport) long CLSIDFromString(const WCHAR *, SHELL_IID *);

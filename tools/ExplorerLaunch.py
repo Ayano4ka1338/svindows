@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot the normal ISO and report whether the Windows 7 Explorer loader ran."""
+"""Boot the normal ISO and report whether the Windows 7 Explorer or DWM loader ran."""
 from pathlib import Path
 import argparse
 import json
@@ -14,7 +14,7 @@ import tty
 BUILD = Path(__file__).resolve().parents[1] / "build"
 PROGRAM = rb"C:\WINDOWS7\EXPLORER.EXE"
 PROMPT = b"C:\\>"
-LOG = BUILD / "explorer-serial.log"
+DWM = rb"C:\WINDOWS7\DWM.EXE"
 
 
 def monitor(vm, command, **arguments):
@@ -45,7 +45,9 @@ def click_shell(vm, start=False):
         time.sleep(0.06)
 
 
-def launch(observe_seconds=10, desktop=False, start_menu=False):
+def launch(observe_seconds=10, desktop=False, start_menu=False, program=PROGRAM):
+    name = "DWM" if program == DWM else "Explorer"
+    log = BUILD / f"{name.lower()}-serial.log"
     master, slave = pty.openpty()
     trace = bytearray()
     vm = None
@@ -90,16 +92,16 @@ def launch(observe_seconds=10, desktop=False, start_menu=False):
             if started is None:
                 if PROMPT in trace:
                     started = len(trace)
-                    os.write(master, PROGRAM + b"\n")
+                    os.write(master, program + b"\n")
                 continue
             result = trace[started:]
             if thread is None:
-                match = re.search(rb"created user thread '" + re.escape(PROGRAM)
+                match = re.search(rb"created user thread '" + re.escape(program)
                                   + rb"' \(id (\d+)\)", result, re.I)
                 if match:
                     thread = match[1]
                     deadline = time.monotonic() + observe_seconds
-                    print(f"Explorer thread {thread.decode()} created", flush=True)
+                    print(f"{name} thread {thread.decode()} created", flush=True)
             if PROMPT in result or b"The application could not be started." in result:
                 break
             if b"exception unhandled; terminate" in result or re.search(
@@ -130,8 +132,8 @@ def launch(observe_seconds=10, desktop=False, start_menu=False):
                                                  b"NtTerminateThread(", b"exception unhandled",
                                                  b"dependency '", b"[missing export]")):
                     print(line.decode(errors="replace"))
-            raise SystemExit("Explorer or a worker failed during startup")
-        raise SystemExit("Explorer user thread was not observed")
+            raise SystemExit(f"{name} or a worker failed during startup")
+        raise SystemExit(f"{name} user thread was not observed")
     finally:
         if vm is not None and vm.poll() is None:
             vm.terminate()
@@ -142,8 +144,8 @@ def launch(observe_seconds=10, desktop=False, start_menu=False):
                 vm.wait()
         os.close(master)
         os.close(slave)
-        LOG.write_bytes(trace)
-        print(f"Serial log saved to {LOG}", flush=True)
+        log.write_bytes(trace)
+        print(f"Serial log saved to {log}", flush=True)
 
 
 if __name__ == "__main__":
@@ -154,7 +156,11 @@ if __name__ == "__main__":
                         help="capture the desktop and double-click the Calculator shortcut")
     parser.add_argument("--start-menu", action="store_true",
                         help="also click Start and capture the resulting menu")
+    parser.add_argument("--dwm", action="store_true", help="test Windows 7 dwm.exe instead of Explorer")
     args = parser.parse_args()
+    if args.dwm and (args.desktop or args.start_menu):
+        parser.error("--desktop and --start-menu require Explorer")
     if args.observe_seconds < 0:
         parser.error("--observe-seconds must be nonnegative")
-    launch(args.observe_seconds, args.desktop or args.start_menu, args.start_menu)
+    launch(args.observe_seconds, args.desktop or args.start_menu, args.start_menu,
+           DWM if args.dwm else PROGRAM)

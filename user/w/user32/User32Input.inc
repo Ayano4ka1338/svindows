@@ -29,9 +29,7 @@ USER32_API HCURSOR LoadCursorW(HINSTANCE instance, const WCHAR *name)
 
 USER32_API HCURSOR SetCursor(HCURSOR cursor)
 {
-    (void)NtUserSetCursor(cursor);
-    /* The window manager tracks this handle; cursor rendering is disabled. */
-    return NULL;
+    return (HCURSOR)NtUserSetCursor(cursor);
 }
 
 __declspec(dllimport) UINT64 SvNtUserSetCursorPos(int x, int y);
@@ -41,11 +39,26 @@ USER32_API BOOL SetCursorPos(int x, int y)
     return SvNtUserSetCursorPos(x, y) != 0;
 }
 
+typedef struct { DWORD size, flags; HCURSOR cursor; POINT position; } SV_CURSOR_INFO;
+__declspec(dllimport) UINT64 SvNtUserGetCursorInfo(SV_CURSOR_INFO *);
+__declspec(dllimport) UINT64 SvNtUserShowCursor(BOOL);
+
 USER32_API int ShowCursor(BOOL show)
 {
-    /* Native pointer coordinates exist independently of cursor artwork. */
-    static int display_count;
-    return __atomic_add_fetch(&display_count, show ? 1 : -1, __ATOMIC_RELAXED);
+    return (int)SvNtUserShowCursor(show);
+}
+
+USER32_API BOOL GetCursorInfo(SV_CURSOR_INFO *info)
+{
+    if (!info || info->size!=sizeof(*info)) { SetLastError(87); return FALSE; }
+    return SvNtUserGetCursorInfo(info)!=0;
+}
+
+USER32_API HCURSOR GetCursor(void)
+{
+    SV_CURSOR_INFO info;
+    info.size=sizeof(info);
+    return GetCursorInfo(&info) ? info.cursor : NULL;
 }
 
 USER32_API HWND SetFocus(HWND hwnd)

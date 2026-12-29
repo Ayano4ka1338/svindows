@@ -171,10 +171,30 @@ static HRESULT resolver_relaunch(SHELL_COMPONENT *self,HWND hwnd,WCHAR **id,WCHA
     return S_OK;
 }
 
-static HRESULT resolver_generate(SHELL_COMPONENT *self,SHELL_ITEM **out)
-{ (void)self; if (out) *out=NULL; return (HRESULT)0x80004001u; }
+/* Win7 passes the source HWND before the IShellItem output at slot 11. */
+static HRESULT resolver_generate(SHELL_COMPONENT *self,HWND window,SHELL_ITEM **out)
+{
+    if (!out) return SHELL_E_POINTER;
+    *out=NULL;
+    WCHAR *id=NULL;
+    HRESULT hr=resolver_window(self,window,&id,NULL,NULL,NULL);
+    if (hr<0) return hr;
+    hr=resolver_find(self,id,out);
+    CoTaskMemFree(id);
+    return hr;
+}
+
 static HRESULT resolver_generate_item(SHELL_COMPONENT *self,SHELL_ITEM *item,SHELL_ITEM **out)
-{ (void)item; return resolver_generate(self,out); }
+{
+    if (!out) return SHELL_E_POINTER;
+    *out=NULL;
+    WCHAR *id=NULL;
+    HRESULT hr=resolver_link(self,item,&id);
+    if (hr<0) return hr;
+    hr=resolver_find(self,id,out);
+    CoTaskMemFree(id);
+    return hr;
+}
 
 static const void *const resolver_methods[]={component_query,component_add,component_release,
     resolver_link,resolver_window,resolver_process,resolver_shortcut,resolver_find,resolver_best,

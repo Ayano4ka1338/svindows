@@ -739,8 +739,8 @@ UINT64 NtGdiReadUserBuffer(UINT64 *a)
         GfxFramebuffer.GreenShift == 8 && GfxFramebuffer.BlueShift == 0 &&
         alpha_mask == 0xff000000u) {
         for (UINT32 y = 0; y < h; ++y)
-            memcpy(out + (UINT64)y * w, dc->Surface->Bits + (UINT64)y * dc->Surface->Stride,
-                   (UINT64)w * sizeof(*out));
+            W32kCopyPixels(out + (UINT64)y * w,
+                           dc->Surface->Bits + (UINT64)y * dc->Surface->Stride, w);
         return 1;
     }
     for(UINT32 y=0;y<h;y++)for(UINT32 x=0;x<w;x++){
@@ -786,9 +786,9 @@ UINT64 NtGdiBlitUserBuffer(UINT64 *a)
     if (bitmap && GfxFramebuffer.RedShift == 16 && GfxFramebuffer.GreenShift == 8 &&
         GfxFramebuffer.BlueShift == 0 && alpha_mask == 0xff000000u) {
         for (UINT32 row = 0; row < copy_height; ++row)
-            memcpy(dc->Surface->Bits + (UINT64)row * dc->Surface->Stride,
-                   source + (UINT64)(source_y + row) * width + source_x,
-                   (UINT64)copy_width * sizeof(*source));
+            W32kCopyPixels(dc->Surface->Bits + (UINT64)row * dc->Surface->Stride,
+                           source + (UINT64)(source_y + row) * width + source_x,
+                           copy_width);
         return 1;
     }
     INT32 org_x = bitmap ? 0 : dc->OrgX;

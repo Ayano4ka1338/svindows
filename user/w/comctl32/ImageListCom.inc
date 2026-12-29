@@ -214,6 +214,16 @@ static LONG image_get_icon(HANDLE list,int index,UINT style,HICON *out)
     return *out ? 0 : (LONG)0x80004005u;
 }
 
+/* Images are materialized at insertion. A cache-only probe must succeed
+ * for a resident bitmap, without scheduling another extraction. */
+static LONG image_force_present(SV_IMAGELIST *list, int index, DWORD flags)
+{
+    (void)flags;
+    if (!list || list->Magic != SV_IMAGE_LIST_MAGIC || index < 0 || index >= list->Count)
+        return 0x80070057u;
+    return list->Images[index] ? 0 : (LONG)0x80004005u;
+}
+
 static LONG image_unsupported(HANDLE list,...)
 { (void)list; return 0x80004001u; }
 
@@ -227,6 +237,6 @@ static const void *const image_methods[44] = {
     image_unsupported, image_unsupported, image_unsupported, image_unsupported,
     image_unsupported, image_unsupported, image_unsupported, image_unsupported,
     image_resize, image_unsupported, image_unsupported, image_unsupported,
-    image_unsupported, image_unsupported, image_unsupported, image_unsupported,
+    image_unsupported, image_force_present, image_unsupported, image_unsupported,
     image_unsupported, image_unsupported, image_unsupported, image_unsupported
 };

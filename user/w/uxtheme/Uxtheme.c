@@ -32,6 +32,21 @@ static int kind(HTHEME handle)
     unlock();
     return result;
 }
+/* StartPanelPriv part numbers differ from the public StartPanel class. */
+static const SIZE panel_sizes[] = {
+    [0] = {404,440}, /* enclosing panel */
+    [1] = {154,75}, [20] = {404,320}, [6] = {250,370},
+    [17] = {250,320}, [2] = {250,30}, [22] = {393,50},
+    [18] = {250,40}, [9] = {154,295}, [14] = {154,40}, [10] = {154,320}
+};
+
+static const SIZE *panel_size(int part)
+{
+    if ((unsigned)part >= sizeof(panel_sizes)/sizeof(*panel_sizes) ||
+        !panel_sizes[part].cx) return NULL;
+    return &panel_sizes[part];
+}
+
 UXTHEME_API HTHEME OpenThemeData(void *hwnd, const WCHAR *name)
 {
     WCHAR classes[256];
@@ -41,7 +56,10 @@ UXTHEME_API HTHEME OpenThemeData(void *hwnd, const WCHAR *name)
         if (get && get(hwnd,classes)) name = classes;
     }
     if (!name || !*name) return NULL;
-    int id = equal(name, L"BUTTON") ? 1 : equal(name, L"EDIT") ? 2 :
+    const WCHAR *base = name;
+    for (const WCHAR *p = name; *p; ++p)
+        if (*p == ':' && p[1] == ':') base = p + 2;
+    int id = equal(base,L"STARTPANELPRIV") ? 6 : equal(name, L"BUTTON") ? 1 : equal(name, L"EDIT") ? 2 :
              equal(name, L"STATIC") ? 3 :
              (equal(name,L"TASKBAND2") || equal(name,L"TASKBAND2COMPOSITED::TASKBAND2")) ? 5 : 4;
     THEME *theme = HeapAlloc(GetProcessHeap(), 0, sizeof(*theme));
@@ -138,6 +156,9 @@ UXTHEME_API HRESULT DrawThemeBackground(HTHEME theme, HDC dc, int part, int stat
         if (state == ETS_DISABLED) { bg = RGB(240,240,240); edge = RGB(204,204,204); }
         if (state == ETS_FOCUSED) edge = RGB(0,120,215);
         if (state == ETS_HOT) edge = RGB(23,23,23);
+    } else if (id == 6) {
+        bg = part == 6 || part == 17 ? RGB(255,255,255) : RGB(219,232,245);
+        edge = RGB(147,171,193);
     } else if (id == 4 || id == 5) {
         bg = state == 2 ? RGB(227,239,250) : RGB(240,243,248);
         edge = state == 2 ? RGB(120,170,220) : RGB(196,204,216);
@@ -210,7 +231,9 @@ UXTHEME_API HRESULT GetThemePartSize(HTHEME theme, HDC dc, int part,
     (void)dc; (void)part; (void)state; (void)mode;
     if (!kind(theme)) return E_HANDLE;
     if (!size) return E_INVALIDARG;
-    if (kind(theme)==5 && (part==13 || part==14)) {
+    if (kind(theme)==6 && panel_size(part) && mode != 2) {
+        *size = *panel_size(part);
+    } else if (kind(theme)==5 && (part==13 || part==14)) {
         *size = (SIZE){8,8};
     } else if (mode==2 && rect && rect->right > rect->left && rect->bottom > rect->top) {
         size->cx = rect->right - rect->left;
@@ -384,6 +407,7 @@ UXTHEME_API BOOL IsThemePartDefined(HTHEME theme, int part, int state)
     if (!part) return TRUE;
     if (id == 1) return part == BP_PUSHBUTTON || part == BP_RADIOBUTTON || part == BP_CHECKBOX;
     if (id == 2) return part == EP_EDITTEXT || part == EP_EDITBORDER_NOSCROLL;
+    if (id == 6) return panel_size(part) != NULL;
     return id == 3 || id == 4;
 }
 
@@ -436,7 +460,14 @@ UXTHEME_API HRESULT GetThemeRect(HTHEME theme, int part, int state, int property
     (void)part; (void)state; (void)property;
     if (!kind(theme)) return E_HANDLE;
     if (!out) return E_INVALIDARG;
-    return THEME_PROPERTY_ABSENT; /* Renderer has no atlas rectangles. */
+    if (kind(theme) == 6 && property == 5002) { /* TMT_DEFAULTPANESIZE */
+        const SIZE *size = panel_size(part);
+        if (size) {
+            *out = (RECT){0,0,size->cx,size->cy};
+            return S_OK;
+        }
+    }
+    return THEME_PROPERTY_ABSENT;
 }
 
 UXTHEME_API HRESULT DrawThemeText(HTHEME theme, HDC dc, int part, int state,

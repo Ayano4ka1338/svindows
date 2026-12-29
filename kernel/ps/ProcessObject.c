@@ -801,6 +801,7 @@ static NTSTATUS create_process_captured(const char *filename,
         creator && creator->Process ? creator->Process->ProcessId : 0;
     object->Process.SecurityUserRid =
         creator && creator->Process ? creator->Process->SecurityUserRid : 1000;
+    object->Process.GraphicsPriorityClass = 2;
     object->Process.PriorityClass =
         creator && creator->Process ? creator->Process->PriorityClass : 2;
     object->Process.BasePriority =
@@ -1038,6 +1039,7 @@ NTSTATUS PsForkLinuxProcess(PKTHREAD parent, UINT64 child_stack,
     target->ParentProcessId = source->ProcessId;
     target->SecurityUserRid = source->SecurityUserRid;
     target->PriorityClass = source->PriorityClass;
+    target->GraphicsPriorityClass = source->GraphicsPriorityClass;
     target->BasePriority = source->BasePriority;
     target->ExitStatus = STATUS_PENDING;
     target->Object = raw;

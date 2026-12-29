@@ -906,14 +906,14 @@ GDI32_API BOOL GetTextMetricsW(HDC hdc, LPTEXTMETRICW metrics)
     return NtGdiGetTextMetricsW(hdc, metrics, (ULONG)sizeof(TEXTMETRICW)) != 0;
 }
 
-static int draw_text(HDC hdc, const WCHAR *text, int count, LPRECT rect,
+static int draw_text_layout(HDC hdc, const WCHAR *text, int count, LPRECT rect,
                      UINT format, UINT *processed)
 {
     /* Win32's DrawText is a formatting routine, not a kernel primitive: it
      * breaks the string into lines and calls ExtTextOut for each one. This
      * implements the flags a plain editor or label needs, including end
      * ellipsis for single-line labels. Path/word ellipses, tab stops and
-     * prefix/accelerator handling remain unsupported. */
+     * accelerator underlining remain unsupported. */
     if (!hdc || !text || !rect)
         return 0;
     if (count < 0)
@@ -1035,6 +1035,45 @@ static int draw_text(HDC hdc, const WCHAR *text, int count, LPRECT rect,
     return y - (int)rect->top;
 }
 
+
+/* Prefix markers do not occupy space, including for DT_CALCRECT.
+ * An escaped && contributes one visible ampersand. */
+static int draw_text(HDC dc, const WCHAR *text, int count, LPRECT rect,
+                     UINT format, UINT *processed)
+{
+    if (!text || (format & DT_NOPREFIX))
+        return draw_text_layout(dc,text,count,rect,format,processed);
+    if (count < 0) count = sv_wcslen(text);
+    int i = 0;
+    while (i < count && text[i] != '&') ++i;
+    if (i == count) return draw_text_layout(dc,text,count,rect,format,processed);
+    WCHAR local[256], *label = local;
+    void *memory = NULL;
+    HANDLE process = (HANDLE)(ULONG_PTR)-1;
+    ULONGLONG bytes = (ULONGLONG)count * sizeof(WCHAR);
+    if (bytes > sizeof(local)) {
+        if (NtAllocateVirtualMemory(process,&memory,0,&bytes,0x3000,4) < 0) return 0;
+        label = memory;
+    }
+    int n = 0;
+    for (i = 0; i < count; ++i) {
+        if (text[i] == '&' && ++i == count) break;
+        label[n++] = text[i];
+    }
+    UINT used = 0;
+    int height = draw_text_layout(dc,label,n,rect,format,&used);
+    if (processed) {
+        UINT visible = 0;
+        for (i = 0; i < count && visible < used; ++i, ++visible)
+            if (text[i] == '&' && i+1 < count) ++i;
+        *processed = used == (UINT)n ? (UINT)count : (UINT)i;
+    }
+    if (memory) {
+        bytes = 0;
+        NtFreeVirtualMemory(process,&memory,&bytes,0x8000);
+    }
+    return height;
+}
 
 GDI32_API int DrawTextW(HDC dc, const WCHAR *text, int count, LPRECT rect,
                         UINT format)

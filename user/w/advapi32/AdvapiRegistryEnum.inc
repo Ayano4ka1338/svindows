@@ -10,11 +10,34 @@ extern void *LocalFree(void *memory);
 
 __declspec(dllexport) LONG RegDeleteValueW(HKEY key, const WCHAR *value_name)
 {
+    HKEY opened = 0;
+    if (!key) return 6;
+    if (is_predefined(key)) {
+        LONG error = RegOpenKeyExW(key, 0, 0, 2 /* KEY_SET_VALUE */, &opened);
+        if (error) return error;
+        key = opened;
+    }
     UNICODE_STRING name;
     init_ustr(&name, (WCHAR *)(value_name ? value_name : L""),
               wide_len(value_name));
     NTSTATUS st = NtDeleteValueKey((HANDLE)key, &name);
+    if (opened) RegCloseKey(opened);
     return NT_SUCCESS(st) ? ERROR_SUCCESS : (LONG)RtlNtStatusToDosError(st);
+}
+
+extern int MultiByteToWideChar(unsigned, DWORD, const char *, int, WCHAR *, int);
+
+__declspec(dllexport) LONG RegDeleteValueA(HKEY key, const char *value_name)
+{
+    if (!value_name || !*value_name) return RegDeleteValueW(key, 0);
+    int chars = MultiByteToWideChar(0, 0, value_name, -1, 0, 0);
+    if (!chars || chars > 16384) return 87;
+    WCHAR *wide = LocalAlloc(0, chars * sizeof(WCHAR));
+    if (!wide) return 8;
+    LONG result = MultiByteToWideChar(0, 0, value_name, -1, wide, chars)
+        ? RegDeleteValueW(key, wide) : 87;
+    LocalFree(wide);
+    return result;
 }
 
 __declspec(dllexport) LONG RegEnumKeyExW(HKEY key, DWORD index, WCHAR *name,
@@ -140,6 +163,21 @@ __declspec(dllexport) LONG RegQueryInfoKeyW(
     return ERROR_SUCCESS;
 }
 
+
+/* Cm currently stores an empty class for every key. */
+__declspec(dllexport) LONG RegQueryInfoKeyA(
+    HKEY key, char *class_name, DWORD *class_chars, DWORD *reserved,
+    DWORD *subkeys, DWORD *max_subkey_chars, DWORD *max_class_chars,
+    DWORD *values, DWORD *max_value_name_chars, DWORD *max_value_bytes,
+    DWORD *security_descriptor_bytes, void *last_write)
+{
+    WCHAR empty;
+    LONG result = RegQueryInfoKeyW(key, class_name ? &empty : 0, class_chars,
+        reserved, subkeys, max_subkey_chars, max_class_chars, values,
+        max_value_name_chars, max_value_bytes, security_descriptor_bytes, last_write);
+    if (!result && class_name) *class_name = 0;
+    return result;
+}
 
 extern NTSTATUS NtRenameKey(HANDLE key, const UNICODE_STRING *name);
 

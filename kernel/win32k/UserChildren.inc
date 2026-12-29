@@ -24,9 +24,9 @@ static void W32kScreenPosition(UINT16 slot, INT32 *x, INT32 *y)
         slot = g_w32k[slot].Parent;
         if (!W32kWindowExists(slot)) return;
         const W32K_WINDOW_STATE *parent = &g_w32k[slot];
-        int border = parent->Kind == W32K_KIND_TOPLEVEL ? W32K_BORDER : 0;
+        int border = W32kFrameBorder(parent);
         int top = border;
-        if (parent->Kind == W32K_KIND_TOPLEVEL && (parent->Style & WS_CAPTION))
+        if (W32kHasCaption(parent))
             top = W32K_CAPTION_HEIGHT;
         if(parent->Kind==W32K_KIND_TOPLEVEL&&parent->MenuPresent)top+=W32K_MENU_HEIGHT;
         *x += parent->X + border;
@@ -86,8 +86,9 @@ static void W32kPaintChildren(UINT16 parent, INT32 x, INT32 y, INT32 w, INT32 h,
                               unsigned unused)
 {
     (void)unused;
-    /* Iterative DFS keeps the kernel stack bounded even for 127 descendants. */
-    struct FRAME {
+    /* Paint runs under the same IRQ exclusion as g_w32k_composite.
+     * Keep the traversal stack off the syscall stack as the table grows. */
+    static struct FRAME {
         UINT16 parent, next;
         INT32 x, y, w, h;
     } frames[W32K_SLOTS];
@@ -95,7 +96,8 @@ static void W32kPaintChildren(UINT16 parent, INT32 x, INT32 y, INT32 w, INT32 h,
     /* Build per-parent paint lists, from the top of the z-order down.
      * A clipped child must stay behind all higher siblings. Unclipped
      * draws can cover earlier pixels, including those of a sibling subtree. */
-    UINT16 first[W32K_SLOTS] = {0}, next[W32K_SLOTS];
+    static UINT16 first[W32K_SLOTS], next[W32K_SLOTS];
+    memset(first, 0, sizeof(first));
     for (UINT16 child = g_w32k_top; child; child = g_w32k[child].ZPrev) {
         const W32K_WINDOW_STATE *w = &g_w32k[child];
         if (!w->Parent || !w->Visible || w->Minimized) continue;
@@ -138,12 +140,13 @@ static UINT16 KiUserNextUpdateWindow(UINT32 tid)
     if (!tid) return 0;
     UINT16 pending = 0;
     for (UINT16 i = 1; i < USER_PAINT_SLOTS; ++i) {
-        if (g_window_update[i] && g_window_owner[i] == tid) { pending = i; break; }
+        if (g_window_update[i] && g_window_owner[i] == tid && KiUserPaintVisible(i)) { pending = i; break; }
     }
     if (!pending) return 0;
 
     UINT16 first[W32K_SLOTS] = {0}, next[W32K_SLOTS], tail[W32K_SLOTS] = {0};
     for (UINT16 w = g_w32k_top; w; w = g_w32k[w].ZPrev) {
+        if (!g_w32k[w].Visible) continue;
         UINT16 parent = g_w32k[w].Parent;
         if (tail[parent]) next[tail[parent]] = w;
         else first[parent] = w;

@@ -450,6 +450,13 @@ static void check_screen_z_order(void)
     W32kRaise(2);
     assert(g_w32k_top == 2 && g_w32k[2].ZNext == 0 &&
            g_w32k[3].ZNext == 2);
+    g_w32k[5] = (W32K_WINDOW_STATE){.Kind=W32K_KIND_TOPLEVEL,.Visible=TRUE,
+                                    .X=61,.Y=30,.W=30,.H=40};
+    g_w32k[6] = (W32K_WINDOW_STATE){.Kind=W32K_KIND_CHILD,.Parent=4,.Visible=TRUE,
+                                    .W=16,.H=8};
+    W32kRaise(5);
+    W32kSetZOrder(6,0);
+    assert(g_w32k[5].ZPrev==4 && !W32kScreenPixelVisible(4,65,35));
     memset(g_w32k, 0, sizeof(g_w32k));
     g_w32k_top = 0;
     puts("PASS shell z-order, repeated raise and client occlusion");
@@ -474,9 +481,13 @@ static void check_damage_matches_full(void)
 static UINT64 create_fixture_window(UINT64 *args)
 {
     if(!args[1]){
-        USER_CLASS_LOCAL *cls=0;
-        for(UINT32 i=0;i<USER_MAX_CLASSES;i++)if(g_user_classes[i].Used&&g_user_classes[i].Process==current->Process&&g_user_classes[i].Atom==0xdfff){cls=&g_user_classes[i];break;}
-        if(!cls)for(UINT32 i=0;i<USER_MAX_CLASSES;i++)if(!g_user_classes[i].Used){cls=&g_user_classes[i];*cls=(USER_CLASS_LOCAL){.Used=TRUE,.Process=current->Process,.Atom=0xdfff};break;}
+        USER_CLASS_LOCAL *cls=KiFindUserClass(current->Process,0xdfff,NULL);
+        if(!cls){
+            cls=calloc(1,sizeof(*cls));
+            assert(cls);
+            *cls=(USER_CLASS_LOCAL){.Process=current->Process,.Atom=0xdfff,.Next=g_user_classes};
+            g_user_classes=cls;
+        }
         assert(cls);args[1]=cls->Atom;
     }
     return NtUserCreateWindowEx(args);
@@ -556,6 +567,19 @@ static void check_retained_window_painting(void)
     assert(hwnd);
     UINT16 slot = (UINT16)hwnd;
     W32kShowWindow(hwnd, 1);
+    /* The caption must be present before the first client BeginPaint. */
+    assert(screen[20 * STRIDE + 20] == 0xc8c8c8);
+    UINT32 icon_pixels[32 * 32];
+    for (unsigned i = 0; i < 32 * 32; ++i) icon_pixels[i] = 0x123456;
+    UINT64 icon = KiUserLoadCursorIcon(0, 1, TRUE, FALSE);
+    assert(icon && SvNtUserIconPixels((UINT64[]){icon, (UINT64)icon_pixels, 1}));
+    assert(!SvNtUserWindowIcon((UINT64[]){hwnd, 1, icon, TRUE}));
+    assert(SvNtUserWindowIcon((UINT64[]){hwnd, 1, 0, FALSE}) == icon);
+    assert(screen[35 * STRIDE + 30] == 0x123456);
+    assert(SvNtUserWindowIcon((UINT64[]){hwnd, 1, 0, TRUE}) == icon);
+    assert(screen[35 * STRIDE + 30] != 0x123456);
+    assert(SvNtUserDestroyIcon((UINT64[]){icon}));
+    puts("PASS initial frame and per-window caption icon before client paint");
     WCHAR title[] = {'A','A','A','A','A','A','A','A','A','A','A',0};
     W32kScreenSetTitle(slot, title);
     INT32 cx, cy, cw, ch;
@@ -621,6 +645,14 @@ static void check_retained_window_painting(void)
     args[7] = 140; args[8] = 100;
     UINT64 popup = create_fixture_window(args);
     assert(popup);
+    INT32 px,py,pw,ph;
+    W32kClientOrigin((UINT16)popup,&px,&py,&pw,&ph);
+    assert(px==0 && py==40 && pw==140 && ph==100);
+    W32kSetStyle((UINT16)popup,WS_POPUP|0x00800000u /* WS_BORDER */);
+    W32kClientOrigin((UINT16)popup,&px,&py,&pw,&ph);
+    assert(px==1 && py==41 && pw==138 && ph==98);
+    W32kSetStyle((UINT16)popup,WS_POPUP);
+    puts("PASS popup client dimensions distinguish border and caption");
     g_w32k[(UINT16)popup].Kind = W32K_KIND_TASKBAR;
     W32kShowWindow(popup, 1);
     args[0] = popup; args[1] = (UINT64)ps;
@@ -636,6 +668,13 @@ static void check_retained_window_painting(void)
     assert(NtUserEndPaint(args));
     assert(screen[75 * STRIDE + 60] == 0);
     assert(W32kWindowAt(60,75)==(UINT16)popup);
+    UINT32 old_ex=g_w32k[(UINT16)popup].ExStyle;
+    W32kSetExStyle((UINT16)popup,old_ex|0x80020);
+    assert(W32kWindowAt(60,75)==slot);
+    W32kSetExStyle((UINT16)popup,old_ex|0x80000);
+    assert(W32kWindowAt(60,75)==(UINT16)popup);
+    W32kSetExStyle((UINT16)popup,old_ex);
+    puts("PASS layered transparent overlay passes clicks to underlying window");
     g_w32k_input_root=slot;
     assert(W32kWindowAt(60,75)==slot);
     g_w32k_input_root=0;
@@ -676,7 +715,14 @@ static void check_retained_window_painting(void)
         export->Windows[popup_slot].SourceX-export->Windows[slot].SourceX);
     free(export);
     puts("PASS X11 managed and popup attributes, UTF-8 titles, owner placement and 32-bit resize values");
+    g_w32k_capture=popup_slot;
     W32kShowWindow(popup, 0);
+    assert(!g_w32k_capture);
+    UINT32 presented=g_w32k_xorg_frame_sequence;
+    W32kPresentWindowDamage(popup_slot,0,0,140,100);
+    W32kScreenSetTitle(popup_slot,title);
+    assert(g_w32k_xorg_frame_sequence==presented);
+    puts("PASS hiding a popup releases capture and skips hidden damage");
     W32kInputMouse(WIDTH - 1, HEIGHT - 1, 0); /* keep cursor off sampled pixel */
     assert(screen[75 * STRIDE + 60] == 0xFFFFFF);
     check_damage_matches_full();
@@ -790,6 +836,13 @@ static void check_retained_window_painting(void)
     UINT32 tid = g_window_owner[slot];
     g_window_update[(UINT16)child] = g_window_update[(UINT16)sibling] = 1;
     g_window_update[slot] = 1;
+    g_w32k[slot].Visible=FALSE;
+    assert(!KiUserNextUpdateWindow(tid));
+    assert(!KiUserNextFilteredUpdateWindow(tid,child));
+    assert(g_window_update[(UINT16)child]);
+    g_w32k[slot].Visible=TRUE;
+    assert(KiUserNextFilteredUpdateWindow(tid,child)==(UINT16)child);
+    puts("PASS hidden ancestors defer child WM_PAINT without losing updates");
     assert(KiUserNextUpdateWindow(tid) == slot);
     g_window_update[slot] = 0;
     assert(KiUserNextUpdateWindow(tid) == (UINT16)sibling);
@@ -1166,12 +1219,46 @@ int main(void)
     assert(KiClassForCreate(atom)->WndProc == 0x2222);
     current = &thread_a;
     assert(KiClassForCreate(atom)->WndProc == 0x1111);
+    /* More classes than the former desktop-wide limit, and enough distinct
+     * names to cross the old station atom limit as well. */
+    USER_CLASS_LOCAL *original = KiClassForCreate(atom);
+    UINT16 registrations[210];
+    WCHAR extra_name[] = {'T','0','0','0',0};
+    UNICODE_STRING extra = {8,10,extra_name};
+    args[1] = (UINT64)&extra;
+    for (unsigned i=0; i<210; ++i) {
+        extra_name[1]='0'+i/100;
+        extra_name[2]='0'+(i/10)%10;
+        extra_name[3]='0'+i%10;
+        registrations[i] = NtUserRegisterClassExWOW(args);
+        assert(registrations[i] && KiWideEqual(KiUserAtomName(registrations[i]),extra_name));
+    }
+    assert(KiClassForCreate(atom)==original);
+    current = &thread_b;
+    assert(!KiClassForCreate(registrations[209]));
+    current = &thread_a;
+    for (unsigned i=0; i<210; ++i) {
+        UINT64 class_id = registrations[i];
+        UINT64 drop[] = {0,(UINT64)&class_id};
+        assert(NtUserUnregisterClass(drop) && !KiClassForCreate(class_id));
+    }
+    puts("PASS class growth, stable pointers, atom lookup and process isolation");
     memset(args, 0, sizeof(args));
     UINT8 teb[128]={0};UINT64 saved_teb=thread_a.UserGsBase;thread_a.UserGsBase=(UINT64)teb;
     assert(!NtUserCreateWindowEx(args)&&*(UINT32*)(teb+0x68)==1407);
     args[1]=0xffff;assert(!NtUserCreateWindowEx(args));args[1]=0;thread_a.UserGsBase=saved_teb;
     UINT64 hwnd_a = create_fixture_window(args);
     assert(hwnd_a && KiUserWindowValid(hwnd_a, TRUE));
+    UINT64 busy_class[] = {0,(UINT64)&args[1]};
+    assert(!NtUserUnregisterClass(busy_class));
+    UINT64 batch[300];
+    for (unsigned i=0; i<300; ++i) {
+        batch[i] = create_fixture_window(args);
+        assert(batch[i] && KiUserWindowValid(batch[i],TRUE));
+    }
+    assert((UINT16)batch[299] >= 300);
+    for (unsigned i=0; i<300; ++i) KiUserDropWindow((UINT16)batch[i]);
+    puts("PASS concurrent windows above slot 255 and class lifetime");
     UINT64 zero_timer[] = {hwnd_a, 0, 10, 0};
     assert(NtUserSetTimer(zero_timer));
     test_tick++;

@@ -157,7 +157,7 @@ static int add_badge(HANDLE list, int size, int slot)
 
 /* Keep indices in the large and small lists in sync with overlay insertion. */
 static BYTE image_cache_lock;
-static BOOL desktop_link_target(const WCHAR *, WCHAR *);
+static BOOL desktop_read_link(const WCHAR *, WCHAR *, WCHAR *, int *);
 static int cache_file_icon(const WCHAR *path, int index)
 {
     static struct { WCHAR path[MAX_PATH]; int resource, image; } cache[62];
@@ -165,8 +165,19 @@ static int cache_file_icon(const WCHAR *path, int index)
     WCHAR full[MAX_PATH], target[MAX_PATH];
     DWORD length = GetFullPathNameW(path,MAX_PATH,full,NULL);
     if (!length || length>=MAX_PATH) return -1;
-    if (length>4 && CompareStringOrdinal(full+length-4,-1,L".lnk",-1,TRUE)==2 &&
-        desktop_link_target(full,target)) copy_path(full,target);
+    if (length>4 && CompareStringOrdinal(full+length-4,-1,L".lnk",-1,TRUE)==2) {
+        WCHAR location[MAX_PATH];
+        location[0] = 0;
+        int resource = 0;
+        if (desktop_read_link(full,target,location,&resource)) {
+            copy_path(full,location[0] ? location : target);
+            if (location[0]) index = resource;
+            else {
+                DWORD attrs = GetFileAttributesW(full);
+                if (attrs != (DWORD)-1 && (attrs & 0x10)) return 1;
+            }
+        }
+    }
     HICON icons[2] = {NULL,NULL};
     int image = index ? -1 : 0;
     for (;;) {

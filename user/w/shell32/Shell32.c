@@ -46,7 +46,11 @@ static const WCHAR *folder_path(int folder)
     };
     switch (folder & 0xff) {
     case 0x02: return L"C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs";
+    case 0x07: return L"C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup";
+    case 0x0b: return L"C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu";
     case 0x17: return L"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs";
+    case 0x18: return L"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup";
+    case 0x16: return L"C:\\ProgramData\\Microsoft\\Windows\\Start Menu";
     case 0x00: /* CSIDL_DESKTOP */
     case 0x10: return L"C:\\Users\\user\\Desktop";
     case 0x19: return L"C:\\Users\\Public\\Desktop";
@@ -198,6 +202,9 @@ static BOOL shell_execute_failed(SHELLEXECUTEINFOW *info, DWORD error)
 __declspec(dllimport) DWORD GetFileAttributesW(const WCHAR *);
 static HRESULT shell_open_directory(const WCHAR *path, int show);
 
+static BOOL shell_id_path(const void *, WCHAR *);
+static BOOL desktop_link_target(const WCHAR *, WCHAR *);
+
 __declspec(dllexport) BOOL ShellExecuteExW(SHELLEXECUTEINFOW *info)
 {
     if (!info || info->cbSize != sizeof(*info)) {
@@ -205,10 +212,23 @@ __declspec(dllexport) BOOL ShellExecuteExW(SHELLEXECUTEINFOW *info)
         return FALSE;
     }
     info->hProcess = NULL;
-    if (!info->lpFile || !*info->lpFile) return shell_execute_failed(info, 87);
-    DWORD attrs = GetFileAttributesW(info->lpFile);
+    WCHAR path[MAX_PATH], target[MAX_PATH];
+    const WCHAR *file = info->lpFile;
+    if (info->fMask & 1) { /* SEE_MASK_IDLIST */
+        if (!info->lpIDList || !shell_id_path(info->lpIDList,path))
+            return shell_execute_failed(info,1155);
+        file = path;
+    }
+    if (!file || !*file) return shell_execute_failed(info, 87);
+    unsigned n=0;
+    while (file[n]) ++n;
+    if (n>4 && CompareStringOrdinal(file+n-4,-1,L".lnk",-1,TRUE)==2) {
+        if (!desktop_link_target(file,target)) return shell_execute_failed(info,1155);
+        file=target;
+    }
+    DWORD attrs = GetFileAttributesW(file);
     BOOL directory = attrs != (DWORD)-1 && (attrs & 0x10);
-    if ((info->fMask & 0x0f) ||
+    if (((info->fMask & 0x0e) && (info->fMask & 0x0f)!=0x0d) ||
         (info->lpVerb && *info->lpVerb &&
          CompareStringOrdinal(info->lpVerb, -1, L"open", -1, TRUE) != 2 &&
          !(directory && CompareStringOrdinal(info->lpVerb, -1, L"explore", -1, TRUE) == 2))) {
@@ -218,7 +238,7 @@ __declspec(dllexport) BOOL ShellExecuteExW(SHELLEXECUTEINFOW *info)
     }
 
     if (directory) {
-        HRESULT hr = shell_open_directory(info->lpFile, info->nShow);
+        HRESULT hr = shell_open_directory(file, info->nShow);
         if (hr < 0)
             return shell_execute_failed(info, ((DWORD)hr >> 16) == 0x8007 ? (WORD)hr : 1155);
         info->hInstApp = (HANDLE)(UINT_PTR)33;
@@ -226,10 +246,10 @@ __declspec(dllexport) BOOL ShellExecuteExW(SHELLEXECUTEINFOW *info)
     }
 
     WCHAR executable[MAX_PATH];
-    DWORD length = SearchPathW(info->lpDirectory, info->lpFile, L".exe",
+    DWORD length = SearchPathW(info->lpDirectory, file, L".exe",
                                MAX_PATH, executable, NULL);
     if (!length && info->lpDirectory)
-        length = SearchPathW(NULL, info->lpFile, L".exe", MAX_PATH, executable, NULL);
+        length = SearchPathW(NULL, file, L".exe", MAX_PATH, executable, NULL);
     if (!length || length >= MAX_PATH)
         return shell_execute_failed(info, length ? 206 : GetLastError());
     if (length < 4 || CompareStringOrdinal(executable + length - 4, 4,
@@ -651,6 +671,8 @@ static HRESULT shell_item_name(SHELL_ITEM *item, DWORD format, WCHAR **out)
     WCHAR *copy = CoTaskMemAlloc(size * sizeof(*copy));
     if (!copy) return (HRESULT)0x8007000eu;
     for (unsigned i = 0; i < size; i++) copy[i] = text[i];
+    if (!format && size>5 && CompareStringOrdinal(copy+size-5,-1,L".lnk",-1,TRUE)==2)
+        copy[size-5]=0;
     *out = copy;
     return S_OK;
 }
@@ -784,8 +806,35 @@ int ShellComparePathW(const WCHAR *left, const WCHAR *right)
     return CompareStringOrdinal(left, -1, right, -1, TRUE);
 }
 
+/* The Programs namespace merges the profile and common Start Menu.
+ * Keep the virtual root as a namespace PIDL. Only its children have paths. */
+static const SHELL_GUID programs_folder_id =
+    {0x865e5e76,0xad83,0x4dca,{0xa1,0x09,0x50,0xdc,0x21,0x13,0xce,0x9a}};
+
+static BOOL programs_root(const WCHAR *path)
+{
+    SHELL_GUID guid;
+    return namespace_guid(path,&guid) && equal_guid(&guid,&programs_folder_id);
+}
+
+static BOOL programs_id(const FS_ITEM_ID *id)
+{
+    if (!namespace_id(id)) return FALSE;
+    SHELL_GUID guid;
+    for (unsigned i=0;i<sizeof(guid);++i) ((BYTE *)&guid)[i]=((const BYTE *)id)[4+i];
+    return equal_guid(&guid,&programs_folder_id);
+}
+
 static BOOL fs_append_path(WCHAR *path, const FS_ITEM_ID *id, BOOL single)
 {
+    if (programs_root(path)) {
+        if (!id || !id->Size) return FALSE;
+        WCHAR local[MAX_PATH];
+        copy_path(local,folder_path(2));
+        if (!fs_append_path(local,id,single)) return FALSE;
+        if (GetFileAttributesW(local)!=(DWORD)-1) return copy_path(path,local)!=NULL;
+        copy_path(path,folder_path(0x17));
+    }
     unsigned length = 0;
     while (path[length]) length++;
     while (id && id->Size) {
@@ -827,7 +876,12 @@ __declspec(dllexport) BOOL SHGetPathFromIDListW(const FS_ITEM_ID *id, WCHAR *pat
 {
     if (!path) return FALSE;
     path[0] = 0;
-    if (namespace_id(id)) return FALSE;
+    if (namespace_id(id)) {
+        if (!programs_id(id) || !fs_next(id)->Size) return FALSE;
+        WCHAR root[MAX_PATH];
+        return namespace_name(&programs_folder_id,root) &&
+               fs_append_path(root,fs_next(id),FALSE) && copy_path(path,root)!=NULL;
+    }
     WCHAR decoded[MAX_PATH];
     decoded[0] = 0;
     return fs_append_path(decoded, id, FALSE) && copy_path(path, decoded) != NULL;
@@ -836,6 +890,9 @@ __declspec(dllexport) BOOL SHGetPathFromIDListW(const FS_ITEM_ID *id, WCHAR *pat
 __declspec(dllimport) int WideCharToMultiByte(UINT codepage, DWORD flags,
     const WCHAR *text, int length, char *out, int capacity,
     const char *fallback, BOOL *used_fallback);
+
+static BOOL shell_id_path(const void *id, WCHAR *path)
+{ return SHGetPathFromIDListW(id,path); }
 
 __declspec(dllexport) BOOL SHGetPathFromIDListA(const FS_ITEM_ID *id, char *path)
 {
@@ -1029,12 +1086,13 @@ typedef struct {
     HRESULT (*CompareIDs)(FS_FOLDER *, ...);
     HRESULT (*CreateViewObject)(FS_FOLDER *, HWND, const SHELL_GUID *, void **);
     HRESULT (*GetAttributesOf)(FS_FOLDER *, UINT, const FS_ITEM_ID *const *, DWORD *);
-    HRESULT (*GetUIObjectOf)(FS_FOLDER *, ...);
+    HRESULT (*GetUIObjectOf)(FS_FOLDER *, HWND, UINT, const FS_ITEM_ID *const *, const SHELL_GUID *, UINT *, void **);
     HRESULT (*GetDisplayNameOf)(FS_FOLDER *, const FS_ITEM_ID *, DWORD, FS_STRRET *);
     HRESULT (*SetNameOf)(FS_FOLDER *, ...);
 } FS_FOLDER_VTABLE;
 struct FS_FOLDER {
     const FS_FOLDER_VTABLE *Vtable;
+    const void *Persist;
     DWORD References;
     WCHAR Path[MAX_PATH];
 };
@@ -1054,16 +1112,63 @@ static DWORD fs_folder_release(FS_FOLDER *folder)
     return count;
 }
 
+static FS_FOLDER *fs_persist_owner(void *self)
+{
+    return (FS_FOLDER *)((BYTE *)self - __builtin_offsetof(FS_FOLDER,Persist));
+}
+
 static HRESULT fs_folder_query(FS_FOLDER *folder, const SHELL_GUID *iid, void **out)
 {
     if (!out) return SHELL_E_POINTER;
     *out = 0;
-    if (!equal_guid(iid, &iid_shell_folder) && !equal_guid(iid, &iid_unknown))
-        return SHELL_E_NOINTERFACE;
+    static const SHELL_GUID persist={0x10c,0,0,{0xc0,0,0,0,0,0,0,0x46}};
+    static const SHELL_GUID persist_folder={0x214ea,0,0,{0xc0,0,0,0,0,0,0,0x46}};
+    static const SHELL_GUID persist_folder2={0x1ac3d9f0,0x175c,0x11d1,{0x95,0xbe,0,0x60,0x97,0x97,0xea,0x4f}};
+    if (!iid) return SHELL_E_NOINTERFACE;
+    if (equal_guid(iid,&iid_shell_folder) || equal_guid(iid,&iid_unknown)) *out=folder;
+    else if (equal_guid(iid,&persist) || equal_guid(iid,&persist_folder) ||
+             equal_guid(iid,&persist_folder2)) *out=&folder->Persist;
+    else return SHELL_E_NOINTERFACE;
     fs_folder_retain(folder);
-    *out = folder;
     return S_OK;
 }
+
+static HRESULT fs_persist_query(void *self, const SHELL_GUID *iid, void **out)
+{
+    return fs_folder_query(fs_persist_owner(self),iid,out);
+}
+static DWORD fs_persist_add(void *self) { return fs_folder_retain(fs_persist_owner(self)); }
+static DWORD fs_persist_release(void *self) { return fs_folder_release(fs_persist_owner(self)); }
+static HRESULT fs_persist_class(void *self, SHELL_GUID *out)
+{
+    (void)self;
+    if (!out) return SHELL_E_POINTER;
+    *out = (SHELL_GUID){0xf3364ba0,0x65b9,0x11ce,{0xa9,0xba,0,0xaa,0,0x4a,0xe8,0x37}};
+    return S_OK;
+}
+static HRESULT fs_persist_initialize(void *self, const FS_ITEM_ID *id)
+{
+    WCHAR path[MAX_PATH]; path[0]=0;
+    if (!id || (id->Size && !SHGetPathFromIDListW(id,path))) return (HRESULT)0x80070057u;
+    if (path[0]) {
+        DWORD attr=GetFileAttributesW(path);
+        if (attr==(DWORD)-1 || !(attr&16)) return (HRESULT)0x80070003u;
+    }
+    copy_path(fs_persist_owner(self)->Path,path);
+    return S_OK;
+}
+static HRESULT fs_persist_current(void *self, FS_ITEM_ID **out)
+{
+    if (!out) return SHELL_E_POINTER;
+    const WCHAR *path=fs_persist_owner(self)->Path;
+    FS_ITEM_ID desktop={0};
+    *out=path[0] ? ILCreateFromPathW(path) : ILClone(&desktop);
+    return *out ? S_OK : E_FAIL;
+}
+static const void *const fs_persist_methods[] = {
+    fs_persist_query, fs_persist_add, fs_persist_release, fs_persist_class,
+    fs_persist_initialize, fs_persist_current
+};
 
 static HRESULT fs_folder_unsupported(FS_FOLDER *folder, ...)
 {
@@ -1094,7 +1199,7 @@ static HRESULT fs_folder_attributes(FS_FOLDER *folder, UINT count,
         copy_path(path, folder->Path);
         if (count && (!items[i] || !fs_append_path(path, items[i], FALSE)))
             return (HRESULT)0x80070057u;
-        if (!path[0]) {
+        if (!path[0] || programs_root(path)) {
             result &= 0x20000000u; /* the desktop namespace root */
             continue;
         }
@@ -1119,11 +1224,13 @@ static HRESULT fs_folder_enum(FS_FOLDER *, HWND, DWORD, void **);
 
 static HRESULT fs_create_view(FS_FOLDER *, HWND, const SHELL_GUID *, void **);
 
+#include "ShellContextMenu.inc"
+
 static const FS_FOLDER_VTABLE fs_folder_vtable = {
     fs_folder_query, fs_folder_retain, fs_folder_release,
     fs_folder_unsupported, fs_folder_enum, fs_folder_bind,
     fs_folder_unsupported, fs_folder_unsupported, fs_create_view,
-    fs_folder_attributes, fs_folder_unsupported, fs_folder_name, fs_folder_unsupported
+    fs_folder_attributes, fs_folder_ui, fs_folder_name, fs_folder_unsupported
 };
 
 __declspec(dllexport) HRESULT SHBindToParent(const FS_ITEM_ID *id,
@@ -1145,6 +1252,7 @@ __declspec(dllexport) HRESULT SHBindToParent(const FS_ITEM_ID *id,
     FS_FOLDER *folder = CoTaskMemAlloc(sizeof(*folder));
     if (!folder) return (HRESULT)0x8007000eu;
     folder->Vtable = &fs_folder_vtable;
+    folder->Persist = fs_persist_methods;
     folder->References = 1;
     copy_path(folder->Path, path);
     HRESULT status = fs_folder_query(folder, iid, parent);
@@ -1238,7 +1346,9 @@ __declspec(dllexport) HRESULT SHBindToObject(FS_FOLDER *root,
 
     WCHAR path[MAX_PATH];
     path[0] = 0;
-    if (id && id->Size) {
+    if (programs_id(id) && !fs_next(id)->Size) {
+        if (!namespace_name(&programs_folder_id,path)) return E_FAIL;
+    } else if (id && id->Size) {
         if (!SHGetPathFromIDListW(id, path)) return (HRESULT)0x80070057u;
         DWORD attributes = GetFileAttributesW(path);
         if (attributes == (DWORD)-1 || !(attributes & 0x10))
@@ -1247,6 +1357,7 @@ __declspec(dllexport) HRESULT SHBindToObject(FS_FOLDER *root,
     FS_FOLDER *folder = CoTaskMemAlloc(sizeof(*folder));
     if (!folder) return (HRESULT)0x8007000eu;
     folder->Vtable = &fs_folder_vtable;
+    folder->Persist = fs_persist_methods;
     folder->References = 1;
     copy_path(folder->Path, path);
     HRESULT status = fs_folder_query(folder, iid, out);

@@ -30,7 +30,7 @@ static USER_OBJECT_OWNER g_user_objects[USER_OBJECT_SLOTS];
 static ULONG KiUserCountProcessObjects(PKPROCESS process)
 {
     ULONG count = 0;
-    for (UINT16 i = 200; process && i < USER_OBJECT_SLOTS; ++i)
+    for (UINT16 i = W32K_WINDOW_SLOTS; process && i < USER_OBJECT_SLOTS; ++i)
         if (g_user_objects[i].Process == process)
             count++;
     return count;
@@ -41,7 +41,7 @@ static UINT64 KiUserAllocateObject(UINT8 type, UINT64 *head_out)
     PKTHREAD caller = KeGetCurrentThread();
     if (!caller || !caller->Process || caller->Process->Exiting) return 0;
     UINT16 index;
-    for (index = 200; index < USER_OBJECT_SLOTS; index++)
+    for (index = W32K_WINDOW_SLOTS; index < USER_OBJECT_SLOTS; index++)
         if (!g_user_objects[index].Process && g_user_objects[index].Generation != 65535)
             break;
     if (index == USER_OBJECT_SLOTS) return 0;
@@ -80,7 +80,7 @@ static UINT64 KiUserAllocateObject(UINT8 type, UINT64 *head_out)
 
 static UINT64 KiUserDesktopHandle(PKPROCESS process)
 {
-    for (UINT16 i = 200; i < USER_OBJECT_SLOTS; ++i) {
+    for (UINT16 i = W32K_WINDOW_SLOTS; i < USER_OBJECT_SLOTS; ++i) {
         USER_OBJECT_OWNER *object = &g_user_objects[i];
         if (object->Process == process && object->Type == USER_TYPE_DESKTOP &&
             !object->Closeable)
@@ -118,7 +118,7 @@ static USER_OBJECT_OWNER *KiUserDesktopObject(UINT64 handle, UINT8 type)
 {
     PKTHREAD caller = KeGetCurrentThread();
     UINT16 slot = (UINT16)handle;
-    if (!caller || slot < 200 || slot >= USER_OBJECT_SLOTS) return NULL;
+    if (!caller || slot < W32K_WINDOW_SLOTS || slot >= USER_OBJECT_SLOTS) return NULL;
     USER_OBJECT_OWNER *object = &g_user_objects[slot];
     if (object->Process != caller->Process || object->Type != type ||
         handle != (((UINT64)object->Generation << 16) | slot)) return NULL;
@@ -147,7 +147,7 @@ static UINT64 NtUserGetProcessWindowStation(UINT64 *a)
     (void)a;
     PKTHREAD caller = KeGetCurrentThread();
     if (!caller || !caller->Process) return 0;
-    for (UINT16 i = 200; i < USER_OBJECT_SLOTS; ++i) {
+    for (UINT16 i = W32K_WINDOW_SLOTS; i < USER_OBJECT_SLOTS; ++i) {
         USER_OBJECT_OWNER *object = &g_user_objects[i];
         if (object->Process == caller->Process &&
             object->Type == USER_TYPE_WINDOWSTATION)
@@ -184,13 +184,15 @@ static UINT64 NtUserCloseDesktop(UINT64 *a)
 static UINT64 SvNtUserEnumDesktopWindows(UINT64 *a)
 {
     if (a[0] && !KiUserDesktopObject(a[0], USER_TYPE_DESKTOP)) return (UINT64)-1;
-    if (a[2] < 128 || !MmProbeForWrite(a[1], 128 * sizeof(UINT64)))
+    if (!a[2] || !MmProbeForWrite(a[1], (a[2] < W32K_WINDOW_SLOTS ? a[2] : W32K_WINDOW_SLOTS) * sizeof(UINT64)))
         return (UINT64)-1;
     UINT64 *windows = (UINT64 *)a[1];
     UINT32 count = 0;
-    for (UINT16 slot = 1; slot < 128; ++slot)
-        if (g_window_owner[slot] && !W32kWindowParent(slot))
+    for (UINT16 slot = 1; slot < W32K_WINDOW_SLOTS; ++slot)
+        if (g_window_owner[slot] && !W32kWindowParent(slot)) {
+            if (count == a[2]) return (UINT64)-1;
             windows[count++] = KiUserWindowHandle(slot);
+        }
     return count;
 }
 
@@ -254,7 +256,7 @@ static UINT64 SvNtUserIconPixels(UINT64 *a)
 {
     UINT16 index = (UINT16)a[0];
     const UINT32 bytes = 32 * 32 * sizeof(UINT32);
-    if (index < 200 || index >= USER_OBJECT_SLOTS || !KeGetCurrentThread()) return 0;
+    if (index < W32K_WINDOW_SLOTS || index >= USER_OBJECT_SLOTS || !KeGetCurrentThread()) return 0;
     BOOLEAN publish = a[2] != 0;
     if (publish ? !MmProbeForRead(a[1], bytes) : !MmProbeForWrite(a[1], bytes)) return 0;
     UINT64 flags = KiIrqSave();
@@ -298,7 +300,7 @@ static UINT64 KiUserDestroyObject(UINT64 handle, UINT8 type)
 {
     UINT16 index = (UINT16)handle;
     PKTHREAD caller = KeGetCurrentThread();
-    if (!caller || index < 200 || index >= USER_OBJECT_SLOTS) return 0;
+    if (!caller || index < W32K_WINDOW_SLOTS || index >= USER_OBJECT_SLOTS) return 0;
     USER_OBJECT_OWNER *object = &g_user_objects[index];
     if (object->Process != caller->Process || object->Type != type ||
         handle != (((UINT64)object->Generation << 16) | index)) return 0;
@@ -318,13 +320,38 @@ static UINT64 NtUserDestroyCursor(UINT64 *a) { return KiUserDestroyObject(a[0], 
 static UINT64 SvNtUserDestroyIcon(UINT64 *a)
 {
     UINT16 index = (UINT16)a[0];
-    if (index < 200 || index >= USER_OBJECT_SLOTS ||
+    if (index < W32K_WINDOW_SLOTS || index >= USER_OBJECT_SLOTS ||
         !g_user_objects[index].Icon || g_user_objects[index].SharedIcon)
         return 0;
     return KiUserDestroyObject(a[0], USER_TYPE_CURSOR);
 }
 
-static UINT64 NtUserSetCursor(UINT64 *a) { return 0; }
+static UINT64 NtUserSetCursor(UINT64 *a)
+{
+    PKTHREAD caller = KeGetCurrentThread();
+    if (!caller) return 0;
+    if (a[0]) {
+        UINT16 slot = (UINT16)a[0];
+        if (slot < W32K_WINDOW_SLOTS || slot >= USER_OBJECT_SLOTS) return 0;
+        USER_OBJECT_OWNER *obj = &g_user_objects[slot];
+        if (obj->Type != USER_TYPE_CURSOR || !obj->Process ||
+            a[0] != ((UINT64)obj->Generation << 16 | slot)) return 0;
+    }
+    USER_MSG_QUEUE *queue = KiUserQueueForThread(caller->ThreadId);
+    if (!queue) return 0;
+    UINT64 old = queue->Cursor;
+    queue->Cursor = a[0];
+    return old;
+}
+
+static UINT64 SvNtUserShowCursor(UINT64 *a)
+{
+    PKTHREAD caller = KeGetCurrentThread();
+    USER_MSG_QUEUE *queue = caller ? KiUserQueueForThread(caller->ThreadId) : NULL;
+    if (!queue) return 0;
+    queue->CursorCount += a[0] ? 1 : -1;
+    return (UINT64)(INT64)queue->CursorCount;
+}
 
 /* PAINTSTRUCT on x64: HDC hdc (0), BOOL fErase (8), RECT rcPaint (12..28),
  * BOOL fRestore (28), BOOL fIncUpdate (32), BYTE rgbReserved[32] (36). */
@@ -393,6 +420,8 @@ _Static_assert(KI_OFFSETOF(KTHREAD, RedirectPending) == 0xB29, "KTH_REDIRECT");
  * Image codecs and nested modal loops exceed the former two-page stacks.
  * The shared trampoline remains client-read-only RX. */
 #define CALLBACK_STACK_ARENA_VA  0x0000000001400000ULL
+_Static_assert(PROCESS_GDI_ATTR_VA + PROCESS_GDI_ATTR_SIZE <= CALLBACK_STACK_ARENA_VA,
+               "GDI attributes and callback stacks overlap");
 #define CALLBACK_STACK_SLOTS     16
 #define CALLBACK_MAX_DEPTH 8
 #define CALLBACK_STACK_PAGES 16
@@ -668,7 +697,7 @@ static UINT64 KiContinueDestroy(PKTHREAD thread, UINT16 slot, UINT64 root)
         if (!KiUserWindowValid(root_hwnd, TRUE)) {
             KiFinishCallbackToCaller(thread, 0); return 0;
         }
-        for (UINT16 child = 1; child < 128; ++child) {
+        for (UINT16 child = 1; child < W32K_WINDOW_SLOTS; ++child) {
             if (!g_window_owner[child] || W32kWindowParent(child) != slot) continue;
             UINT64 hwnd = KiUserWindowHandle(child), proc = KiWindowProcOf(hwnd);
             g_window_destroying[child] = TRUE;
@@ -739,7 +768,7 @@ static UINT64 NtCallbackReturn(UINT64 *a)
         if (result == 0) {
             /* WM_NCCREATE refused: fail the creation. */
             UINT16 slot = (UINT16)(t->CallbackWindow & 0xFFFF);
-            if (slot && slot < 128) KiUserDropWindow(slot);
+            if (slot && slot < W32K_WINDOW_SLOTS) KiUserDropWindow(slot);
             KiFinishCallbackToCaller(t, 0);
             return 0; /* CreateWindowExW sees NULL */
         }
@@ -915,9 +944,14 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
     }
     if (!KiUserQueueForThread(creator->ThreadId)) return 0;
     UINT16 index;
-    for (index = 1; index < 128; index++)
+    for (index = 1; index < W32K_WINDOW_SLOTS; index++)
         if (!g_window_owner[index] && g_window_generation[index] != 65535) break;
-    if (index == 128) return 0;
+    if (index == W32K_WINDOW_SLOTS) {
+        if (creator->UserGsBase && MmProbeForWrite(creator->UserGsBase + 0x68, 4))
+            *(UINT32 *)(creator->UserGsBase + 0x68) = 1158; /* ERROR_NO_MORE_USER_HANDLES */
+        KeLog("[user] window table full (%u slots)\n", (unsigned)W32K_WINDOW_SLOTS);
+        return 0;
+    }
     UINT16 generation = ++g_window_generation[index];
     UINT64 hwnd = ((UINT64)generation << 16) | index;
     USER_HANDLE_ENTRY_LOCAL *entries =
@@ -1011,7 +1045,7 @@ static UINT64 NtUserCreateWindowEx(UINT64 *a)
  * the shell treats as a broken window station. */
 static UINT64 NtUserRegisterHotKey(UINT64 *a)
 {
-    KeLog("[user] RegisterHotKey(hwnd=%p, id=%ld, mods=0x%lx, vk=0x%lx)\n",
+    KeTrace("[user] RegisterHotKey(hwnd=%p, id=%ld, mods=0x%lx, vk=0x%lx)\n",
           (void *)a[0], (long)(INT32)a[1], (unsigned long)(UINT32)a[2],
           (unsigned long)(UINT32)a[3]);
     return 1;
@@ -1029,13 +1063,13 @@ static UINT64 NtUserGetObjectInformation(UINT64 *a)
     UINT32 size = (UINT32)a[3];
     UINT32 *needed = (UINT32 *)a[4];
 
-    KeLog("[user] GetObjectInformation(h=%lu, idx=%lu, out=%p, size=%lu)\n",
+    KeTrace("[user] GetObjectInformation(h=%lu, idx=%lu, out=%p, size=%lu)\n",
           (unsigned long)(UINT32)handle, (unsigned long)index, (void *)out,
           (unsigned long)size);
     UINT16 object_index = (UINT16)handle;
     UINT16 object_generation = (UINT16)(handle >> 16);
     PKTHREAD caller = KeGetCurrentThread();
-    if (!caller || object_index < 200 || object_index >= USER_OBJECT_SLOTS ||
+    if (!caller || object_index < W32K_WINDOW_SLOTS || object_index >= USER_OBJECT_SLOTS ||
         !object_generation ||
         g_user_objects[object_index].Process != caller->Process ||
         g_user_objects[object_index].Generation != object_generation ||
@@ -1133,6 +1167,7 @@ static void KiUserDropOneWindow(UINT16 slot)
     UINT64 registered = handle;
     __atomic_compare_exchange_n(&g_user_shell_hwnd, &registered, 0, FALSE,
                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    g_window_classes[slot] = NULL;
     g_window_owner[slot] = 0;
     g_window_process[slot] = NULL;
     g_window_update[slot] = 0;
@@ -1159,9 +1194,9 @@ static void KiUserDropWindow(UINT16 root)
     UINT16 slot = root;
     for (;;) {
         UINT16 child;
-        for (child = 1; child < 128; ++child)
+        for (child = 1; child < W32K_WINDOW_SLOTS; ++child)
             if (g_window_owner[child] && W32kWindowParent(child) == slot) break;
-        if (child < 128) { slot = child; continue; }
+        if (child < W32K_WINDOW_SLOTS) { slot = child; continue; }
         UINT16 parent = W32kWindowParent(slot);
         KiUserDropOneWindow(slot);
         if (slot == root || !parent) return;
@@ -1178,7 +1213,7 @@ void W32kCleanupThreadUser(PKTHREAD thread)
             object->DesktopReferences--;
         thread->UserDesktop = 0;
     }
-    for (UINT16 slot = 1; slot < 128; slot++)
+    for (UINT16 slot = 1; slot < W32K_WINDOW_SLOTS; slot++)
         if (g_window_owner[slot] == thread->ThreadId && g_window_process[slot] == thread->Process)
             KiUserDropWindow(slot);
     for (UINT32 i = 0; i < USER_MAX_THREAD_QUEUES; i++) {
@@ -1194,9 +1229,14 @@ void W32kCleanupThreadUser(PKTHREAD thread)
 
 void W32kCleanupProcessUser(PKPROCESS process)
 {
-    for (UINT32 i = 0; i < USER_MAX_CLASSES; i++)
-        if (g_user_classes[i].Process == process) memset(&g_user_classes[i], 0, sizeof(g_user_classes[i]));
-    for (UINT32 i = 200; i < USER_OBJECT_SLOTS; i++)
+    USER_CLASS_LOCAL **link = &g_user_classes;
+    while (*link) {
+        USER_CLASS_LOCAL *cls = *link;
+        if (cls->Process != process) { link = &cls->Next; continue; }
+        *link = cls->Next;
+        ExFreePool(cls);
+    }
+    for (UINT32 i = W32K_WINDOW_SLOTS; i < USER_OBJECT_SLOTS; i++)
         if (g_user_objects[i].Process == process) {
             if (g_user_objects[i].IconPixels) ExFreePool(g_user_objects[i].IconPixels);
             g_user_objects[i].IconPixels = NULL;

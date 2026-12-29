@@ -107,7 +107,8 @@ __declspec(dllexport) BOOL_K LookupPrivilegeValueW(const WCHAR *system,
     static const struct { const WCHAR *Name; DWORD Id; } privileges[] = {
         { L"SeSecurityPrivilege", 8 },
         { L"SeBackupPrivilege", 17 },
-        { L"SeRestorePrivilege", 18 }
+        { L"SeRestorePrivilege", 18 },
+        { L"SeShutdownPrivilege", 19 }
     };
     if (!name || !luid) {
         SetLastError(87); /* ERROR_INVALID_PARAMETER */
@@ -238,4 +239,23 @@ __declspec(dllexport) BOOL_K SetTokenInformation(HANDLE token, DWORD information
 {
     (void)token; (void)information; (void)buffer; (void)length;
     SetLastError(50); return FALSE_K;
+}
+
+__declspec(dllexport) BOOL_K LookupPrivilegeValueA(const char *system,
+    const char *name, TOKEN_LUID *luid)
+{
+    WCHAR computer[18], privilege[64];
+    if (!name || !luid) {
+        SetLastError(87);
+        return FALSE_K;
+    }
+    if (system && system[widen(computer, system, 18)]) {
+        SetLastError(1722);
+        return FALSE_K;
+    }
+    if (name[widen(privilege, name, 64)]) {
+        SetLastError(1313);
+        return FALSE_K;
+    }
+    return LookupPrivilegeValueW(system ? computer : 0, privilege, luid);
 }

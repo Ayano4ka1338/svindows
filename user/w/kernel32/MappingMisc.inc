@@ -749,6 +749,8 @@ __declspec(dllexport) char *CharPrevExA(WORD code_page, const char *start,
 static int res_load_string(HANDLE module, UINT id, WCHAR *buf, int cch,
                            WORD lang)
 {
+    if (cch < 0) return 0;
+    id = (WORD)id;
     HANDLE info = FindResourceExW(module, (const WCHAR *)(ULONGLONG)RT_STRING_ID,
                                   (const WCHAR *)(ULONGLONG)(id / 16 + 1),
                                   lang);
@@ -759,9 +761,18 @@ static int res_load_string(HANDLE module, UINT id, WCHAR *buf, int cch,
     if (!p) {
         return 0;
     }
-    for (UINT i = 0; i < (id % 16); i++)
-        p += 1 + *p;
-    int len = (int)*p++;
+    DWORD remaining = SizeofResource(module, info) / sizeof(*p);
+    int len;
+    for (UINT i = 0; ; ++i) {
+        if (!remaining || *p >= remaining) {
+            SetLastError(13);
+            return 0;
+        }
+        len = *p++;
+        if (i == id % 16) break;
+        remaining -= len + 1;
+        p += len;
+    }
 
     /* cch == 0 is the documented "give me a pointer into the resource" form. */
     if (cch == 0) {

@@ -393,7 +393,7 @@ UINT64 NtSetEvent(UINT64 *a)
                                               g_event_type, &obj)))
         return (UINT64)STATUS_INVALID_HANDLE;
 
-    KeLog("[ps]   NtSetEvent(handle %p, thread %u)\n", (void *)handle,
+    KeTrace("[ps]   NtSetEvent(handle %p, thread %u)\n", (void *)handle,
           KeGetCurrentThread() ? KeGetCurrentThread()->ThreadId : 0);
     LONG previous = KeSetEvent((PKEVENT)obj);
     ObDereferenceObject(obj);
@@ -610,7 +610,7 @@ UINT64 NtWaitForSingleObject(UINT64 *a)
         header, timeout_to_ticks((const INT64 *)a[2]), (BOOLEAN)(a[1] != 0));
     if (process_wait) PsTraceProcessLaunch("6w.2 child signalled", NULL);
     if (indefinite)
-        KeLog("[ps]   thread %llu resumed from indefinite wait on %p "
+        KeTrace("[ps]   thread %llu resumed from indefinite wait on %p "
               "(status 0x%08lx)\n", (unsigned long long)tid,
               (void *)(ULONG_PTR)a[0], (unsigned long)st);
     ObDereferenceObject(obj);
@@ -749,9 +749,11 @@ UINT64 NtQueryInformationProcess(UINT64 *a)
     ULONG length = (ULONG)a[3];
     ULONG *return_length = (ULONG *)a[4];
     if (info_class != 0 && info_class != 18 && info_class != 27 &&
-        info_class != 0x1000 && info_class != 0x1001 && info_class != 0x1003)
+        info_class != 0x1000 && info_class != 0x1001 && info_class != 0x1003 &&
+        info_class != 0x1004)
         return (UINT64)STATUS_INVALID_INFO_CLASS;
-    ULONG required = info_class == 0x1003 ? sizeof(UINT64) :
+    ULONG required = info_class == 0x1004 ? sizeof(ULONG) :
+                     info_class == 0x1003 ? sizeof(UINT64) :
                      info_class == 0x1001 ? sizeof(ULONG) :
                      info_class == 0x1000 ? 2 * sizeof(ULONG) :
                      info_class == 18 ? sizeof(PRIORITY_CLASS_INFO) :
@@ -818,6 +820,11 @@ UINT64 NtQueryInformationProcess(UINT64 *a)
         return (UINT64)STATUS_SUCCESS;
     }
 
+    if (info_class == 0x1004) {
+        *(ULONG *)buffer = process->GraphicsPriorityClass;
+        if (referenced) ObDereferenceObject(referenced);
+        return (UINT64)STATUS_SUCCESS;
+    }
     if (info_class == 18) {
         PRIORITY_CLASS_INFO *info = buffer;
         info->Foreground = 0;
@@ -895,9 +902,11 @@ UINT64 NtSetInformationProcess(UINT64 *a)
         wide[i] = 0;
         return (UINT64)STATUS_SUCCESS;
     }
-    if (info_class != 18 && info_class != 0x1000 && info_class != 0x1001)
+    if (info_class != 18 && info_class != 0x1000 && info_class != 0x1001 &&
+        info_class != 0x1004)
         return (UINT64)STATUS_INVALID_INFO_CLASS;
-    ULONG required = info_class == 0x1001 ? 2 * sizeof(ULONG) :
+    ULONG required = info_class == 0x1004 ? sizeof(ULONG) :
+                     info_class == 0x1001 ? 2 * sizeof(ULONG) :
                      info_class == 0x1000 ? 2 * sizeof(ULONG) :
                                           sizeof(PRIORITY_CLASS_INFO);
     if ((ULONG)a[3] != required)
@@ -937,9 +946,16 @@ UINT64 NtSetInformationProcess(UINT64 *a)
         return (UINT64)STATUS_SUCCESS;
     }
     static const LONG base[] = {0, 4, 8, 13, 24, 6, 10};
-    PRIORITY_CLASS_INFO info = *(const PRIORITY_CLASS_INFO *)a[2];
-    if (info.PriorityClass < 1 || info.PriorityClass > 6)
-        return (UINT64)STATUS_INVALID_PARAMETER;
+    PRIORITY_CLASS_INFO info = {0};
+    ULONG graphics = 0;
+    if (info_class == 0x1004) {
+        graphics = *(const ULONG *)a[2];
+        if (graphics > 5) return (UINT64)STATUS_INVALID_PARAMETER;
+    } else {
+        info = *(const PRIORITY_CLASS_INFO *)a[2];
+        if (info.PriorityClass < 1 || info.PriorityClass > 6)
+            return (UINT64)STATUS_INVALID_PARAMETER;
+    }
     HANDLE handle = (HANDLE)(ULONG_PTR)a[0];
     POBJECT referenced = NULL;
     PKPROCESS process = NULL;
@@ -954,6 +970,11 @@ UINT64 NtSetInformationProcess(UINT64 *a)
     if (!process) {
         if (referenced) ObDereferenceObject(referenced);
         return (UINT64)STATUS_INVALID_HANDLE;
+    }
+    if (info_class == 0x1004) {
+        process->GraphicsPriorityClass = (UCHAR)graphics;
+        if (referenced) ObDereferenceObject(referenced);
+        return (UINT64)STATUS_SUCCESS;
     }
     process->PriorityClass = info.PriorityClass;
     process->BasePriority = base[info.PriorityClass];

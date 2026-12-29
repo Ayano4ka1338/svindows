@@ -1021,8 +1021,6 @@ __declspec(dllexport) int mbstowcs_s(SIZE_T *converted, WCHAR *out, SIZE_T cap,
     if(out){if(i>=cap)return 34;out[i]=0;} if(converted)*converted=i+1; return 0;
 }
 __declspec(dllexport) int __uncaught_exception(void) { return 0; }
-__declspec(dllexport) int __CxxFrameHandler3(void)
-{ return 0; }
 __declspec(dllexport) void msvcrt_type_info_dtor(void *self) { (void)self; }
 __declspec(dllexport) int __crtGetStringTypeW(DWORD info, const WCHAR *src,
                                                int count, unsigned short *out)
@@ -1127,6 +1125,19 @@ __declspec(dllexport) SIZE_T wcscspn(const WCHAR *text, const WCHAR *reject)
             if (text[length] == reject[i]) return length;
     }
     return length;
+}
+
+__declspec(dllexport) int _wcsupr_s(WCHAR *text, SIZE_T capacity)
+{
+    if (!text || !capacity) return g_errno = 22;
+    SIZE_T length = wcsnlen(text, capacity);
+    if (length == capacity) {
+        text[0] = 0;
+        return g_errno = 22;
+    }
+    for (SIZE_T i = 0; i < length; ++i)
+        if (text[i] >= 'a' && text[i] <= 'z') text[i] -= 'a' - 'A';
+    return 0;
 }
 
 __declspec(dllexport) WCHAR *_wcsupr(WCHAR *text)

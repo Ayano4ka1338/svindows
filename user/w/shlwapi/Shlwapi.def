@@ -14,7 +14,7 @@ EXPORTS
     SHMapHandle @11 NONAME
     SHCreateMemStream @12
     SHLockSharedEx @510 NONAME
-    ShlwapiExecuteCommand @571 NONAME
+    SHInvokeCommandWithFlagsAndSite @571 NONAME
     SHStrDupW
     PathStripPathW @149
     ShlwapiOrdinal628 @628 NONAME

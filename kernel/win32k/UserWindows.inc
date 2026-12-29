@@ -4,7 +4,6 @@
 /* Window classes and the USER atom table                              */
 /* ------------------------------------------------------------------ */
 
-#define USER_MAX_CLASSES 64
 
 static BOOLEAN W32kMessageOnly(UINT16 slot);
 
@@ -20,12 +19,22 @@ typedef struct _USER_CLASS_LOCAL {
     UINT32 WndExtra, ClassExtra;
     UINT64 Icon, Cursor, SmallIcon, MenuName, ClassName;
     UINT16 Atom;
-    BOOLEAN Used;
+    struct _USER_CLASS_LOCAL *Next;
     PKPROCESS Process;
 } USER_CLASS_LOCAL;
 
-static USER_CLASS_LOCAL g_user_classes[USER_MAX_CLASSES];
-static USER_CLASS_LOCAL *g_window_classes[128];
+/* Windows retain a direct class pointer until destruction. Allocate each
+ * registration separately so adding classes cannot move existing entries. */
+static USER_CLASS_LOCAL *g_user_classes;
+static USER_CLASS_LOCAL *KiFindUserClass(PKPROCESS process, UINT16 atom, const WCHAR *name)
+{
+    for (USER_CLASS_LOCAL *cls = g_user_classes; cls; cls = cls->Next)
+        if (cls->Process == process && (atom ? cls->Atom == atom : KiWideEqual(cls->Name, name)))
+            return cls;
+    return NULL;
+}
+
+static USER_CLASS_LOCAL *g_window_classes[W32K_WINDOW_SLOTS];
 
 /* WNDCLASSEXW x64 offsets. */
 #define WNDCLASSEX_CBSIZE      0x00
@@ -71,48 +80,45 @@ static UINT64 NtUserRegisterClassExWOW(UINT64 *a)
         KeLog("[user] RegisterClassExWOW: no usable class name\n");
         return 0;
     }
-    /* Re-registration returns the existing class atom. */
-    for (int i = 0; i < USER_MAX_CLASSES; i++)
-        if (g_user_classes[i].Used && g_user_classes[i].Process == caller->Process &&
-            KiWideEqual(g_user_classes[i].Name, local))
-            return g_user_classes[i].Atom;
+    USER_CLASS_LOCAL *cls = KiFindUserClass(caller->Process, 0, local);
+    if (cls) return cls->Atom;
+    cls = ExAllocatePoolWithTag(NonPagedPool, sizeof(*cls), 'slCU');
+    if (!cls) return 0;
+    memset(cls, 0, sizeof(*cls));
+    memcpy(cls->Name, local, (n + 1) * sizeof(WCHAR));
+    cls->Style = *(const UINT32 *)(wcex + WNDCLASSEX_STYLE);
+    if (MmProbeForRead((UINT64)(wcex + 0x14), sizeof(UINT32)))
+        cls->WndExtra =
+            *(const UINT32 *)(wcex + 0x14);
+    cls->WndProc =
+        *(const UINT64 *)(wcex + WNDCLASSEX_WNDPROC);
+    cls->Instance =
+        *(const UINT64 *)(wcex + WNDCLASSEX_HINSTANCE);
+    cls->ClassExtra=*(const UINT32 *)(wcex+16);
+    cls->Icon=*(const UINT64 *)(wcex+32);
+    cls->Cursor=*(const UINT64 *)(wcex+40);
+    cls->MenuName=*(const UINT64 *)(wcex+56);
+    cls->ClassName=*(const UINT64 *)(wcex+64);
+    cls->SmallIcon=*(const UINT64 *)(wcex+72);
+    cls->BackgroundBrush =
+        *(const UINT64 *)(wcex + WNDCLASSEX_BACKGROUND);
+    /* The class name is interned in the station atom table, so
+     * GetAtomName/FindAtom answer for it and no registered window message
+     * can be handed the same number. */
+    cls->Atom = KiUserAddAtom(local);
+    if (!cls->Atom) { ExFreePool(cls); return 0; }
+    cls->Process = caller->Process;
+    cls->Next = g_user_classes;
+    g_user_classes = cls;
+    char ascii[33];
+    UINT32 j = 0;
+    for (; j < n; j++)
+        ascii[j] = (char)local[j];
+    ascii[j] = 0;
+    KeTrace("[user] RegisterClass('%s') -> atom 0x%x\n", ascii,
+          cls->Atom);
+    return cls->Atom;
 
-    for (int i = 0; i < USER_MAX_CLASSES; i++) {
-        if (g_user_classes[i].Used)
-            continue;
-        memcpy(g_user_classes[i].Name, local, (n + 1) * sizeof(WCHAR));
-        g_user_classes[i].Style = *(const UINT32 *)(wcex + WNDCLASSEX_STYLE);
-        if (MmProbeForRead((UINT64)(wcex + 0x14), sizeof(UINT32)))
-            g_user_classes[i].WndExtra =
-                *(const UINT32 *)(wcex + 0x14);
-        g_user_classes[i].WndProc =
-            *(const UINT64 *)(wcex + WNDCLASSEX_WNDPROC);
-        g_user_classes[i].Instance =
-            *(const UINT64 *)(wcex + WNDCLASSEX_HINSTANCE);
-        g_user_classes[i].ClassExtra=*(const UINT32 *)(wcex+16);
-        g_user_classes[i].Icon=*(const UINT64 *)(wcex+32);
-        g_user_classes[i].Cursor=*(const UINT64 *)(wcex+40);
-        g_user_classes[i].MenuName=*(const UINT64 *)(wcex+56);
-        g_user_classes[i].ClassName=*(const UINT64 *)(wcex+64);
-        g_user_classes[i].SmallIcon=*(const UINT64 *)(wcex+72);
-        g_user_classes[i].BackgroundBrush =
-            *(const UINT64 *)(wcex + WNDCLASSEX_BACKGROUND);
-        /* The class name is interned in the station atom table, so
-         * GetAtomName/FindAtom answer for it and no registered window message
-         * can be handed the same number. */
-        g_user_classes[i].Atom = KiUserAddAtom(local);
-        g_user_classes[i].Used = TRUE;
-        g_user_classes[i].Process = caller->Process;
-        char ascii[33];
-        UINT32 j = 0;
-        for (; j < n; j++)
-            ascii[j] = (char)local[j];
-        ascii[j] = 0;
-        KeTrace("[user] RegisterClass('%s') -> atom 0x%x\n", ascii,
-              g_user_classes[i].Atom);
-        return g_user_classes[i].Atom;
-    }
-    return 0;
 }
 
 static UINT64 NtUserUnregisterClass(UINT64 *a)
@@ -121,15 +127,22 @@ static UINT64 NtUserUnregisterClass(UINT64 *a)
     if (!caller || !MmProbeForRead(a[1], sizeof(UINT64))) return 0;
     const WCHAR *name = *(const WCHAR **)a[1];
     WCHAR local[32];
-    UINT32 n = KiCopyWideFromUser(name, local, 32);
-    (void)n;
-    for (int i = 0; i < USER_MAX_CLASSES; i++)
-        if (g_user_classes[i].Used && g_user_classes[i].Process == caller->Process &&
-            KiWideEqual(g_user_classes[i].Name, local)) {
-            memset(&g_user_classes[i], 0, sizeof(g_user_classes[i]));
-            return 1;
+    UINT16 atom = (UINT64)name <= 0xffff ? (UINT16)(UINT64)name : 0;
+    if (!atom && !KiCopyWideFromUser(name, local, 32)) return 0;
+    USER_CLASS_LOCAL *cls = KiFindUserClass(caller->Process, atom, local);
+    if (!cls) return 0;
+    for (UINT16 i = 1; i < W32K_WINDOW_SLOTS; ++i)
+        if (g_window_classes[i] == cls) {
+            if (caller->UserGsBase && MmProbeForWrite(caller->UserGsBase + 0x68, 4))
+                *(UINT32 *)(caller->UserGsBase + 0x68) = 1412; /* ERROR_CLASS_HAS_WINDOWS */
+            return 0;
         }
-    return 0;
+    USER_CLASS_LOCAL **link = &g_user_classes;
+    while (*link && *link != cls) link = &(*link)->Next;
+    if (!*link) return 0;
+    *link = cls->Next;
+    ExFreePool(cls);
+    return 1;
 }
 
 static UINT64 NtUserGetClassInfoEx(UINT64 *a)
@@ -152,9 +165,8 @@ static UINT64 NtUserGetClassInfoEx(UINT64 *a)
         stackname[i]=ustr->Buffer[i];
     }
     stackname[chars]=0;
-    for (int i=0;i<USER_MAX_CLASSES;i++) {
-        USER_CLASS_LOCAL *cls=&g_user_classes[i];
-        if (!cls->Used || cls->Process!=caller->Process ||
+    for (USER_CLASS_LOCAL *cls=g_user_classes;cls;cls=cls->Next) {
+        if (cls->Process!=caller->Process ||
             (a[0] && cls->Instance && a[0]!=cls->Instance) ||
             (atom ? cls->Atom!=atom : !KiWideEqual(cls->Name,stackname))) continue;
         memset(out,0,80);
@@ -247,7 +259,7 @@ static UINT64 NtUserRemoveProp(UINT64 *a)
  * hWndParent/+0x100, WndProc/+0x148, and the window bytes at +0x168. */
 #define WND_STYLE_OFF     0x30
 #define WND_EXSTYLE_OFF   0x34
-static UINT64 g_window_menus[128];
+static UINT64 g_window_menus[W32K_WINDOW_SLOTS];
 #define WND_FNID_OFF      0x42
 #define WND_WND_EXTRA_OFF 0xE8
 #define WND_PARENT_OFF    0x100
@@ -303,21 +315,10 @@ static USER_CLASS_LOCAL *KiClassForCreate(UINT64 class_arg)
                 chars = n;
             }
             local[chars] = 0;
-            for (int i = 0; i < USER_MAX_CLASSES; i++)
-                if (g_user_classes[i].Used && g_user_classes[i].Process == caller->Process &&
-                    KiWideEqual(g_user_classes[i].Name, local))
-                    return &g_user_classes[i];
-            return NULL;
+            return KiFindUserClass(caller->Process, 0, local);
         }
     }
-
-    if (!atom)
-        return NULL;
-    for (int i = 0; i < USER_MAX_CLASSES; i++)
-        if (g_user_classes[i].Used && g_user_classes[i].Process == caller->Process &&
-            g_user_classes[i].Atom == atom)
-            return &g_user_classes[i];
-    return NULL;
+    return atom ? KiFindUserClass(caller->Process, atom, NULL) : NULL;
 }
 
 /* Publish the fields client-side user32 reads without a syscall. */
@@ -354,6 +355,11 @@ static UINT64 NtUserClassLong(UINT64 *a)
     case -16: old=cls->WndExtra; if(a[3])cls->WndExtra=(UINT32)a[2]; break;
     case -8: old=cls->Instance; if(a[3])cls->Instance=a[2]; break;
     default: break;
+    }
+    if (a[3] && (index == -14 || index == -34) && old != a[2]) {
+        for (UINT16 i = 1; i < W32K_WINDOW_SLOTS; ++i)
+            if (g_window_classes[i] == cls && (W32kWindowStyle(i) & 0xc00000u) == 0xc00000u)
+                W32kInvalidateFrame(i);
     }
     return old;
 }
@@ -423,7 +429,7 @@ static UINT64 NtUserGetWindowLong(UINT64 *a)
  * kept there as the single source of truth, which is why the calls below
  * forward geometry changes instead of storing a second copy. */
 
-#define WINPAINT_SLOTS    128
+#define WINPAINT_SLOTS    W32K_WINDOW_SLOTS
 
 
 static UINT64 NtUserShowWindow(UINT64 *a)
@@ -485,6 +491,10 @@ static UINT64 NtUserSetWindowPos(UINT64 *a)
         flags &= ~0xc0u; /* Message-only windows have no visibility state. */
     UINT16 slot = (UINT16)(a[0] & 0xFFFF);
 
+    /* Repeated SWP_SHOWWINDOW must not restore a minimized window or
+     * schedule another paint while the application is laying out controls. */
+    if (W32kWindowStyle(slot)&WS_VISIBLE_) flags &= ~0x40u;
+    else flags &= ~0x80u;
     /* Visibility lives in the shared window record, which is what
      * IsWindowVisible reads without a syscall. */
     if (flags & 0xC0) {
@@ -530,10 +540,12 @@ static UINT64 NtUserSetWindowPos(UINT64 *a)
     else if (flags & 0x40) W32kShowWindow(a[0], (flags & 0x10) ? 8 : 5);
     if (!(flags & 0x4)) W32kSetZOrder(slot, a[1]);
 
-    /* Anything but a pure no-op move invalidates: a resized or newly shown
-     * window has to repaint. SWP_NOREDRAW (0x8) is the caller opting out. */
-    if (!(flags & 0x8) && (flags & 0x40 || !(flags & 0x3)))
+    /* Moving a retained surface needs no client repaint. A frame change
+     * can alter the client origin even when the outer dimensions match. */
+    if ((flags & 0x20) && !(flags & 0x8)) {
+        W32kInvalidateFrame(slot);
         KiUserInvalidateWindow(slot);
+    }
     KeTrace("[wpos] hwnd=%p after=%p rect=%ld,%ld %lux%lu flags=0x%lx\n",
           (void *)a[0], (void *)a[1], (long)(INT32)a[2], (long)(INT32)a[3],
           (unsigned long)(UINT32)a[4], (unsigned long)(UINT32)a[5],

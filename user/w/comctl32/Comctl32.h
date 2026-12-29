@@ -19,6 +19,7 @@
 #define ICC_TAB_CLASSES    0x00000008u
 #define ICC_LISTVIEW_CLASSES 0x00000001u
 #define ICC_COOL_CLASSES 0x00000400u
+#define ICC_USEREX_CLASSES 0x00000200u
 typedef struct _INITCOMMONCONTROLSEX { DWORD dwSize, dwICC; } INITCOMMONCONTROLSEX;
 
 #define WM_USER         0x0400u
@@ -173,6 +174,26 @@ typedef struct _TCITEMW {
     int cchTextMax, iImage; LPARAM lParam;
 } TCITEMW;
 typedef struct _NMHDR { HWND hwndFrom; UINT_PTR idFrom; UINT code; } NMHDR;
+typedef struct TREE_NODE TREE_NODE;
+typedef struct {
+    UINT Mask;
+    TREE_NODE *Handle;
+    UINT State, StateMask;
+    WCHAR *Text;
+    int TextCapacity, Image, SelectedImage, Children;
+    LPARAM Param;
+} TREE_ITEM;
+typedef struct { TREE_NODE *Parent, *After; TREE_ITEM Item; } TREE_INSERT;
+typedef struct {
+    NMHDR Header;
+    UINT Action;
+    TREE_ITEM Old, New;
+    POINT Drag;
+} TREE_NOTIFY;
+_Static_assert(sizeof(TREE_ITEM) == 56, "TVITEMW x64");
+_Static_assert(sizeof(TREE_NOTIFY) == 152, "NMTREEVIEWW x64");
+
+
 typedef struct _LVITEMW {
     UINT mask; int iItem, iSubItem; UINT state, stateMask; WCHAR *pszText;
     int cchTextMax, iImage; LPARAM lParam; int iIndent, iGroupId;

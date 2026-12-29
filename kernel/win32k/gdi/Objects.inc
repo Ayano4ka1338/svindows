@@ -152,7 +152,7 @@ typedef struct _W32K_OBJECT {
 
 static W32K_OBJECT g_gdi_objects[GDI_MAX_OBJECTS];
 static UINT16 g_gdi_next_index = 1;
-#define W32K_DC_CACHE 128
+#define W32K_DC_CACHE W32K_WINDOW_SLOTS
 static UINT64 g_window_dc[W32K_DC_CACHE];
 
 static PKPROCESS gdi_current_process(void)

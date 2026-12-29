@@ -3,7 +3,8 @@ __declspec(dllimport) UINT64 NtUserClassLong(HWND hwnd, int index, LONG_PTR valu
  * actual windows; this client-side table keeps the small pieces of USER state
  * the current native window ABI does not expose yet. */
 __declspec(dllimport) UINT64 NtUserSetWindowLongPtr(HWND hwnd, int index, LONG_PTR value);
-#define SV_USER_WINDOWS 128
+#include "../../../kernel/include/abi/UserHandles.h"
+#define SV_USER_WINDOWS SV_USER_WINDOW_SLOTS
 #define SV_USER_PROPS 8
 #define GWL_STYLE       (-16)
 #define GWL_EXSTYLE     (-20)
@@ -361,6 +362,31 @@ USER32_API int GetClassNameW(HWND hwnd, WCHAR *buffer, int capacity)
     int n=0; while(s->ClassName[n] && n+1<capacity){buffer[n]=s->ClassName[n];n++;}
     buffer[n]=0; return n;
 }
+USER32_API HWND FindWindowExW(HWND parent, HWND after, const WCHAR *class_name,
+                               const WCHAR *title)
+{
+    if (parent == GetDesktopWindow()) parent = NULL;
+    WCHAR name[256];
+    for (HWND child = GetWindow(parent,5); child; child = GetWindow(child,2)) {
+        if (after) {
+            if (child == after) after = NULL;
+            continue;
+        }
+        if (class_name) {
+            if (IS_INTRESOURCE(class_name)) {
+                if ((ATOM)NtUserClassLong(child,-32,0,0) != (ATOM)(UINT_PTR)class_name) continue;
+            } else if (!GetClassNameW(child,name,256) ||
+                       !sv_user_wide_equal(name,class_name)) continue;
+        }
+        if (title) {
+            name[0] = 0;
+            GetWindowTextW(child,name,256);
+            if (!sv_user_wide_equal(name,title)) continue;
+        }
+        return child;
+    }
+    return NULL;
+}
 USER32_API HWND FindWindowW(const WCHAR *class_name, const WCHAR *title)
 {
     for(UINT i=0;i<SV_USER_WINDOWS;i++) { SV_USER_WINDOW_STATE *s=&g_sv_windows[i];
@@ -500,7 +526,10 @@ USER32_API WORD SetClassWord(HWND hwnd, int index, WORD value)
 USER32_API LONG_PTR GetClassLongPtrW(HWND hwnd, int index)
 { return (LONG_PTR)NtUserClassLong(hwnd,index,0,0); }
 USER32_API LONG_PTR SetClassLongPtrW(HWND hwnd, int index, LONG_PTR value)
-{ return (LONG_PTR)NtUserClassLong(hwnd,index,value,1); }
+{
+    if (index == -14 || index == -34) publish_class_icon((HICON)value);
+    return (LONG_PTR)NtUserClassLong(hwnd,index,value,1);
+}
 USER32_API LONG GetClassLongW(HWND hwnd, int index)
 { return (LONG)GetClassLongPtrW(hwnd,index); }
 USER32_API LONG SetClassLongW(HWND hwnd, int index, LONG value)
@@ -705,6 +734,32 @@ __declspec(dllimport) UINT64 SvNtUserChildWindowFromPointEx(HWND parent,
 USER32_API HWND ChildWindowFromPointEx(HWND parent, POINT point, UINT flags)
 {
     return (HWND)(UINT_PTR)SvNtUserChildWindowFromPointEx(parent, point.x, point.y, flags);
+}
+
+USER32_API HWND RealChildWindowFromPoint(HWND parent, POINT point)
+{
+    return ChildWindowFromPointEx(parent,point,1|4); /* CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT */
+}
+USER32_API BOOL GetComboBoxInfo(HWND hwnd,void *info)
+{
+    return info && SendMessageW(hwnd,0x164,0,(LPARAM)info)!=0;
+}
+USER32_API UINT RealGetWindowClassW(HWND hwnd,WCHAR *name,UINT capacity)
+{
+    return GetClassNameW(hwnd,name,(int)capacity);
+}
+/* Svindows currently uses a single unscaled desktop coordinate space. */
+USER32_API BOOL GetPhysicalCursorPos(POINT *point) { return GetCursorPos(point); }
+USER32_API HWND WindowFromPhysicalPoint(POINT point) { return WindowFromPoint(point); }
+USER32_API BOOL LogicalToPhysicalPoint(HWND hwnd,POINT *point)
+{
+    RECT r;
+    return point && GetWindowRect(hwnd,&r) && point->x>=r.left && point->x<=r.right &&
+           point->y>=r.top && point->y<=r.bottom;
+}
+USER32_API BOOL PhysicalToLogicalPoint(HWND hwnd,POINT *point)
+{
+    return LogicalToPhysicalPoint(hwnd,point);
 }
 
 __declspec(dllimport) UINT64 SvNtUserAppBar(DWORD, void *);
@@ -917,13 +972,17 @@ USER32_API BOOL EnumDesktopWindows(HANDLE desktop,
         BOOL (*callback)(HWND,LONG_PTR), LONG_PTR data)
 {
     __declspec(dllimport) UINT64 SvNtUserEnumDesktopWindows(HANDLE, HWND *, UINT);
-    HWND windows[128];
     if (!callback) { SetLastError(87); return FALSE; }
-    UINT64 count = SvNtUserEnumDesktopWindows(desktop, windows, 128);
-    if (count == (UINT64)-1) { SetLastError(6); return FALSE; }
-    for (UINT i = 0; i < count; ++i)
-        if (!callback(windows[i], data)) return FALSE;
-    return TRUE;
+    HANDLE heap = GetProcessHeap();
+    HWND *windows = HeapAlloc(heap, 0, SV_USER_WINDOWS * sizeof(*windows));
+    if (!windows) { SetLastError(8); return FALSE; }
+    UINT64 count = SvNtUserEnumDesktopWindows(desktop, windows, SV_USER_WINDOWS);
+    BOOL result = count != (UINT64)-1;
+    for (UINT i = 0; result && i < count; ++i)
+        result = callback(windows[i], data);
+    HeapFree(heap, 0, windows);
+    if (count == (UINT64)-1) SetLastError(6);
+    return result;
 }
 USER32_API BOOL EnumChildWindows(HWND parent,
         BOOL (*callback)(HWND,LONG_PTR), LONG_PTR data)
@@ -937,18 +996,17 @@ USER32_API HWND GetDlgItem(HWND dialog, int id)
 }
 USER32_API HWND GetNextDlgGroupItem(HWND dialog,HWND control,BOOL previous)
 {
-    HWND children[SV_USER_WINDOWS];UINT count=0,current=0;
-    for(UINT i=0;i<SV_USER_WINDOWS;i++)if(g_sv_windows[i].Used&&g_sv_windows[i].Parent==dialog){
-        children[count]=g_sv_windows[i].Window;if(children[count]==control)current=count;count++;
+    WORD starts[SV_USER_WINDOWS];
+    UINT groups = 0, current = 0;
+    for (UINT i = 0; i < SV_USER_WINDOWS; ++i) {
+        SV_USER_WINDOW_STATE *child = &g_sv_windows[i];
+        if (!child->Used || child->Parent != dialog) continue;
+        if (!groups || (child->Style & WS_GROUP)) starts[groups++] = (WORD)i;
+        if (child->Window == control) current = groups - 1;
     }
-    if(!count)return NULL;
-    if(!control){for(UINT i=0;i<count;i++){SV_USER_WINDOW_STATE *s=sv_user_state(children[i]);if(i==0||(s&&(s->Style&WS_GROUP)))return children[i];}return children[0];}
-    int starts[SV_USER_WINDOWS],groups=0;
-    for(UINT i=0;i<count;i++){SV_USER_WINDOW_STATE *s=sv_user_state(children[i]);if(i==0||(s&&(s->Style&WS_GROUP)))starts[groups++]=(int)i;}
-    if(groups<=1)return children[starts[0]];
-    int group=0;for(int i=0;i<groups;i++)if((UINT)starts[i]<=current)group=i;
-    group=previous?(group+groups-1)%groups:(group+1)%groups;
-    return children[starts[group]];
+    if (!groups) return NULL;
+    if (control) current = (current + (previous ? groups - 1 : 1)) % groups;
+    return g_sv_windows[starts[current]].Window;
 }
 USER32_API LRESULT SendDlgItemMessageW(HWND dialog, int id, UINT message,
                                        WPARAM wparam, LPARAM lparam)

@@ -15,8 +15,8 @@ static LOCAL_MOVEABLE *local_moveable(void *handle)
     ULONGLONG value = (ULONGLONG)handle;
     if ((value & 7) != LOCAL_HANDLE_TAG) return 0;
     LOCAL_MOVEABLE *block = (LOCAL_MOVEABLE *)(value & ~7ull);
-    BLOCK *heap_block = heap_find_block(GetProcessHeap(), block);
-    if (!heap_block || heap_block->free || heap_block->size < sizeof(*block) ||
+    SIZE_T size = HeapSize(GetProcessHeap(), 0, block);
+    if (size == (SIZE_T)-1 || size < sizeof(*block) ||
         block->Magic != LOCAL_MOVE_MAGIC)
         return 0;
     return block;

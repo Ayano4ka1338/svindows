@@ -14,6 +14,7 @@ void SvComctlFree(void *memory)
 #include "Pager.inc"
 #include "Tooltip.inc"
 #include "Rebar.inc"
+#include "ComboEx.inc"
 #include "ClientRect.inc"
 #include "MenuHelp.inc"
 
@@ -35,6 +36,13 @@ COMCTL32_API BOOL InitCommonControlsEx(const INITCOMMONCONTROLSEX *controls)
 {
     if (!controls || controls->dwSize != sizeof(*controls)) return FALSE;
     DWORD flags = controls->dwICC;
+    if (flags & ICC_USEREX_CLASSES) {
+        WNDCLASSEXW wc = {0};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = comboex_proc;
+        wc.lpszClassName = L"ComboBoxEx32";
+        if (!RegisterClassExW(&wc)) return FALSE;
+    }
     static BOOL link_registered, pager_registered, tooltip_registered;
     if ((flags & (ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | 2)) && !tooltip_registered) {
         WNDCLASSEXW wc = {0};
@@ -135,6 +143,46 @@ __declspec(dllexport) int ImageList_Add(HANDLE handle,HBITMAP image,HBITMAP mask
     BITMAP bm={0};if(!GetObjectW(image,sizeof(bm),&bm)){return -1;}
     int count=bm.bmWidth/list->Width;
     if(count<1||list->Count+count>SV_IMAGE_LIST_MAX){return -1;}
+    /* A 32-bit image strip can carry per-pixel alpha. SRCCOPY to a
+     * compatible bitmap loses that channel on a display DC. */
+    if (!mask && (list->Flags & 0xfe) == 0x20 && bm.bmBits &&
+        bm.bmBitsPixel == 32 && bm.bmHeight >= list->Height) {
+        DWORD header[10] = {40, (DWORD)list->Width, (DWORD)-list->Height, 0x00200001};
+        int first = list->Count;
+        for (int i=0; i<count; ++i) {
+            void *bits = NULL;
+            HBITMAP image_copy = CreateDIBSection(NULL,header,0,&bits,NULL,0);
+            if (!image_copy) break;
+            DWORD *dst = bits;
+            BOOL alpha = FALSE, straight = FALSE;
+            for (int y=0; y<list->Height; ++y) {
+                const DWORD *row = (const DWORD *)((const BYTE *)bm.bmBits + y*bm.bmWidthBytes);
+                for (int x=0; x<list->Width; ++x) {
+                    DWORD pixel = row[i*list->Width+x];
+                    DWORD a = pixel >> 24;
+                    if (a) alpha = TRUE;
+                    if (a && ((pixel&255)>a || ((pixel>>8)&255)>a || ((pixel>>16)&255)>a))
+                        straight = TRUE;
+                    *dst++ = pixel;
+                }
+            }
+            /* GdiAlphaBlend takes premultiplied BGRA. Resource DIBs may
+             * instead store unassociated RGB, unlike rendered icon DIBs. */
+            if (straight) {
+                DWORD *pixels = bits;
+                for (int j=0; j<list->Width*list->Height; ++j) {
+                    DWORD p = pixels[j], a = p >> 24;
+                    DWORD r = (((p>>16)&255)*a+127)/255;
+                    DWORD g = (((p>>8)&255)*a+127)/255;
+                    DWORD b = ((p&255)*a+127)/255;
+                    pixels[j] = (a<<24)|(r<<16)|(g<<8)|b;
+                }
+            }
+            list->HasAlpha[list->Count] = alpha;
+            list->Images[list->Count++] = image_copy;
+        }
+        return list->Count>first ? first : -1;
+    }
     HDC src=CreateCompatibleDC(0),dst=CreateCompatibleDC(0);
     if(!src||!dst){if(src)DeleteDC(src);if(dst)DeleteDC(dst);return -1;}
     HGDIOBJ oldsrc=SelectObject(src,image),olddst=0;
@@ -469,7 +517,8 @@ __declspec(dllexport) HANDLE ImageList_LoadImageW(HINSTANCE module, const WCHAR 
     int width, int grow, COLORREF mask, UINT type, UINT flags)
 {
     if (!resource || width < 0 || grow < 0 || type > 2) return NULL;
-    HANDLE source = LoadImageW(module, resource, type, 0, 0, flags);
+    /* Keep the resource alpha until we have separated the strip. */
+    HANDLE source = LoadImageW(module, resource, type, 0, 0, type ? flags : flags | 0x2000);
     if (!source) return NULL;
     SV_IMAGELIST *list = NULL;
     if (type) {
@@ -494,29 +543,25 @@ __declspec(dllexport) HANDLE ImageList_LoadImageW(HINSTANCE module, const WCHAR 
         ((mask & 255) << 16) | (mask & 0xff00) | ((mask >> 16) & 255);
     list = ImageList_Create(width, bm.bmHeight, 0x20 | keyed, count, grow);
     if (!list) goto done;
-    DWORD header[10] = {40, (DWORD)width, (DWORD)-bm.bmHeight, 0x00200001};
-    for (int i = 0; i < count; ++i) {
-        void *bits = NULL;
-        HBITMAP image = CreateDIBSection(NULL, header, 0, &bits, NULL, 0);
-        if (!image) {
-            ImageList_Destroy(list);
-            list = NULL;
-            break;
-        }
-        DWORD *dst = bits;
-        BOOL alpha = FALSE;
-        for (int y = 0; y < bm.bmHeight; ++y) {
-            const DWORD *row = (const DWORD *)((const BYTE *)bm.bmBits + y * bm.bmWidthBytes);
-            for (int x = 0; x < width; ++x) {
-                DWORD pixel = row[i * width + x];
-                if (keyed) pixel = (pixel & 0xffffffu) == key ? 0 : pixel | 0xff000000u;
-                if (pixel >> 24) alpha = TRUE;
-                *dst++ = pixel;
+    if (ImageList_Add(list,source,NULL) != 0 || list->Count != count) {
+        ImageList_Destroy(list);
+        list = NULL;
+        goto done;
+    }
+    if (keyed) {
+        for (int i=0; i<count; ++i) {
+            BITMAP part;
+            if (GetObjectW(list->Images[i],sizeof(part),&part) != sizeof(part) || !part.bmBits)
+                continue;
+            DWORD *pixels = part.bmBits;
+            for (int j=0; j<width*bm.bmHeight; ++j) {
+                int y = j/width;
+                const DWORD *row = (const DWORD *)((const BYTE *)bm.bmBits + y*bm.bmWidthBytes);
+                if ((row[i*width+j%width]&0xffffffu)==key) pixels[j]=0;
+                else if (!list->HasAlpha[i]) pixels[j]|=0xff000000u;
             }
+            list->HasAlpha[i]=TRUE;
         }
-        list->Images[i] = image;
-        list->HasAlpha[i] = keyed || alpha;
-        ++list->Count;
     }
 done:
     DeleteObject(source);

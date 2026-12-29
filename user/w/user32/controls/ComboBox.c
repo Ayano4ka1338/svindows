@@ -1,4 +1,5 @@
 #include "Control.h"
+USER32_API HWND GetDlgItem(HWND,int);
 USER32_API HMENU CreatePopupMenu(void);
 USER32_API BOOL AppendMenuW(HMENU,UINT,UINT_PTR,const WCHAR*);
 USER32_API BOOL DestroyMenu(HMENU);
@@ -58,6 +59,22 @@ static void combo_drop(SV_CONTROL *c,COMBO_STATE *s)
 LRESULT SvComboMessage(SV_CONTROL *c,UINT msg,WPARAM wp,LPARAM lp)
 {
     COMBO_STATE *s=combo_state(c);if(!s)return -1;
+    if(msg==WM_COMMAND && lp && (HWND)lp==GetDlgItem(c->hwnd,1001))
+        return SendMessageW(c->parent,msg,wp,lp);
+    if(msg==0x164){ /* CB_GETCOMBOBOXINFO */
+        struct { DWORD size; RECT item,button; DWORD state; HWND combo,edit,list; } *info=(void *)lp;
+        if(!info || info->size!=sizeof(*info))return FALSE;
+        RECT r;
+        if(!GetClientRect(c->hwnd,&r))return FALSE;
+        int split=r.right>20?r.right-20:0;
+        info->item=(RECT){3,2,split,r.bottom-2};
+        info->button=(RECT){split,0,r.right,r.bottom};
+        info->state=s->dropped?8:0;
+        info->combo=c->hwnd;
+        info->edit=GetDlgItem(c->hwnd,1001);
+        info->list=NULL; /* TrackPopupMenu owns the transient drop-down. */
+        return TRUE;
+    }
     if(msg==WM_SIZE){
         int height=(int)((lp>>16)&65535),width=(int)(lp&65535);TEXTMETRICW metrics={0};
         HDC dc=GetDC(c->hwnd);HGDIOBJ old=SelectObject(dc,c->font);GetTextMetricsW(dc,&metrics);if(old)SelectObject(dc,old);ReleaseDC(c->hwnd,dc);

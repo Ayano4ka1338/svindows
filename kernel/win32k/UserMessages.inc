@@ -46,6 +46,8 @@ typedef struct _USER_MSG_QUEUE {
     UINT32 Tail;
     UINT32 Changed, Synthetic;
     UINT8 KeyState[256];
+    UINT64 Cursor;
+    INT32 CursorCount;
     INT32 LastMessageX, LastMessageY;
     UINT32 LastMessageTime;
     /* The thread's USER "input event": a notification event ring 3 waits on
@@ -127,18 +129,18 @@ void W32kPollUserTimers(UINT64 now)
 /* Owner thread of each created window slot: input goes to the queue of the
  * thread that created the window, as in win32k. */
 static UINT64 g_user_shell_hwnd;
-static UINT32 g_window_owner[128];
-static PKPROCESS g_window_process[128];
-static UINT16 g_window_generation[128];
-static BOOLEAN g_window_destroying[128];
-static BOOLEAN g_window_shell_hook[128];
-static BOOLEAN g_window_shell_ready[128];
+static UINT32 g_window_owner[W32K_WINDOW_SLOTS];
+static PKPROCESS g_window_process[W32K_WINDOW_SLOTS];
+static UINT16 g_window_generation[W32K_WINDOW_SLOTS];
+static BOOLEAN g_window_destroying[W32K_WINDOW_SLOTS];
+static BOOLEAN g_window_shell_hook[W32K_WINDOW_SLOTS];
+static BOOLEAN g_window_shell_ready[W32K_WINDOW_SLOTS];
 typedef struct {
     UINT64 Listener, Window;
     INT32 Left, Top, Right, Bottom;
 } USER_MIN_RECT;
-static USER_MIN_RECT g_shell_min_rect[128];
-static BOOLEAN g_window_shell_visible[128];
+static USER_MIN_RECT g_shell_min_rect[W32K_WINDOW_SLOTS];
+static BOOLEAN g_window_shell_visible[W32K_WINDOW_SLOTS];
 static UINT16 g_shell_hook_message;
 static void KiUserDropWindow(UINT16 slot);
 static void KiUserUpdateShellWindow(UINT16 slot);
@@ -151,7 +153,7 @@ static UINT64 KiUserWindowHandle(UINT16 slot)
 static BOOLEAN KiUserWindowValid(UINT64 hwnd, BOOLEAN own_process)
 {
     UINT16 slot = (UINT16)hwnd;
-    if (!slot || slot >= 128 || !g_window_owner[slot] ||
+    if (!slot || slot >= W32K_WINDOW_SLOTS || !g_window_owner[slot] ||
         hwnd != KiUserWindowHandle(slot)) return FALSE;
     PKTHREAD current = KeGetCurrentThread();
     return !own_process || (current && current->Process == g_window_process[slot]);
@@ -175,7 +177,7 @@ static UINT32 KiUserWindowOwner(UINT64 hwnd)
  * BeginPaint/ValidateRect clear it, and the count bounds redelivery so a
  * client that ignores the message cannot spin its loop forever.
  */
-#define USER_PAINT_SLOTS 128
+#define USER_PAINT_SLOTS W32K_WINDOW_SLOTS
 #define USER_PAINT_REDELIVERY 4
 #define WM_PAINT_ 0x000F
 
@@ -214,12 +216,23 @@ static UINT64 SvNtUserGetQueueStatus(UINT64 *a)
     return result;
 }
 
+/* Retain invalid regions while a window or one of its parents is hidden.
+ * They become eligible for WM_PAINT when the hierarchy is shown. */
+static BOOLEAN KiUserPaintVisible(UINT16 slot)
+{
+    for (unsigned depth=0; slot && depth<USER_PAINT_SLOTS; ++depth) {
+        if (!(W32kWindowStyle(slot) & 0x10000000u)) return FALSE;
+        slot=W32kWindowParent(slot);
+    }
+    return !slot;
+}
+
 static UINT16 KiUserNextFilteredUpdateWindow(UINT32 tid, UINT64 hwnd)
 {
     if (!hwnd) return KiUserNextUpdateWindow(tid);
     for (UINT16 slot = 1; slot < USER_PAINT_SLOTS; ++slot)
         if (g_window_update[slot] && g_window_owner[slot] == tid &&
-            KiUserWindowHandle(slot) == hwnd)
+            KiUserWindowHandle(slot) == hwnd && KiUserPaintVisible(slot))
             return slot;
     return 0;
 }
@@ -497,7 +510,7 @@ static BOOLEAN KiUserTakeMessage(USER_MSG_LOCAL *out, BOOLEAN remove,
  * a class and a message, and leaves GetAtomName unable to answer at all, which
  * is what stopped the shell from creating its worker window.
  */
-#define USER_MAX_ATOMS   192
+#define USER_ATOMS_PER_BLOCK 32
 #define USER_ATOM_CHARS  64
 #define USER_ATOM_FIRST  0xC000
 
@@ -506,7 +519,14 @@ typedef struct _USER_ATOM_ENTRY {
     UINT16 Atom;
 } USER_ATOM_ENTRY;
 
-static USER_ATOM_ENTRY g_user_atoms[USER_MAX_ATOMS];
+/* Stable names for the window station's registered messages and classes.
+ * Allocate storage on demand over the registered atom range C000..FFFF. */
+#define USER_MAX_ATOMS (0x10000u - USER_ATOM_FIRST)
+static USER_ATOM_ENTRY *g_user_atoms[USER_MAX_ATOMS / USER_ATOMS_PER_BLOCK];
+static USER_ATOM_ENTRY *KiUserAtomEntry(UINT32 index)
+{
+    return &g_user_atoms[index / USER_ATOMS_PER_BLOCK][index % USER_ATOMS_PER_BLOCK];
+}
 static UINT32 g_user_atom_count;
 
 /* Copy a NUL-terminated wide string from user memory (bounded). */
@@ -545,11 +565,17 @@ static UINT16 KiUserAddAtom(const WCHAR *name)
     if (!name || !name[0])
         return 0;
     for (UINT32 i = 0; i < g_user_atom_count; i++)
-        if (KiWideEqual(g_user_atoms[i].Name, name))
-            return g_user_atoms[i].Atom;
+        if (KiWideEqual(KiUserAtomEntry(i)->Name, name))
+            return KiUserAtomEntry(i)->Atom;
     if (g_user_atom_count >= USER_MAX_ATOMS)
         return 0;
-    USER_ATOM_ENTRY *entry = &g_user_atoms[g_user_atom_count];
+    UINT32 block = g_user_atom_count / USER_ATOMS_PER_BLOCK;
+    if (!g_user_atoms[block]) {
+        g_user_atoms[block] = ExAllocatePoolWithTag(NonPagedPool,
+            USER_ATOMS_PER_BLOCK * sizeof(USER_ATOM_ENTRY), 'mAtU');
+        if (!g_user_atoms[block]) return 0;
+    }
+    USER_ATOM_ENTRY *entry = KiUserAtomEntry(g_user_atom_count);
     UINT32 n = 0;
     for (; n + 1 < USER_ATOM_CHARS && name[n]; n++)
         entry->Name[n] = name[n];
@@ -597,7 +623,7 @@ static UINT64 SvNtUserSetMinRect(UINT64 *a)
 static void KiUserNotifyShell(UINT16 slot, UINT32 event)
 {
     if (!g_shell_hook_message) return;
-    for (UINT16 listener = 1; listener < 128; ++listener) {
+    for (UINT16 listener = 1; listener < W32K_WINDOW_SLOTS; ++listener) {
         if (g_window_shell_hook[listener] && listener != slot)
             KiUserEnqueueMessagePrivate(KiUserWindowHandle(listener), g_shell_hook_message,
                 event, (INT64)KiUserWindowHandle(slot), 0, 0,
@@ -607,10 +633,8 @@ static void KiUserNotifyShell(UINT16 slot, UINT32 event)
 
 static const WCHAR *KiUserAtomName(UINT16 atom)
 {
-    for (UINT32 i = 0; i < g_user_atom_count; i++)
-        if (g_user_atoms[i].Atom == atom)
-            return g_user_atoms[i].Name;
-    return NULL;
+    UINT32 index = (UINT32)atom - USER_ATOM_FIRST;
+    return index < g_user_atom_count ? KiUserAtomEntry(index)->Name : NULL;
 }
 
 /* Capture the atom name a win32u service was handed: modern win32u passes a
@@ -660,7 +684,7 @@ static UINT64 NtUserRegisterWindowMessage(UINT64 *a)
     for (; j < n && j + 1 < sizeof(ascii); j++)
         ascii[j] = (char)name[j];
     ascii[j] = 0;
-    KeLog("[user] RegisterWindowMessage('%s') -> 0x%x\n", ascii, atom);
+    KeTrace("[user] RegisterWindowMessage('%s') -> 0x%x\n", ascii, atom);
     return atom;
 }
 

@@ -306,26 +306,153 @@ static HRESULT cache_pinned_count(MENU_CACHE *c,DWORD *count)
     return S_OK;
 }
 
-/* The menu consumes two independent enumerators. Never report success
- * until both outputs are live, even on a fresh profile with no usage data. */
-static HRESULT cache_programs(MENU_CACHE *c,DWORD limit,PIN_ENUM **programs,
+#include "ShellResolver.inc"
+
+/* The Win7 menu enumerates records, not bare PIDLs. The enumerator owns
+ * the two PIDLs and the application ID until its snapshot is released. */
+typedef struct {
+    FS_ITEM_ID *parent, *child;
+    WCHAR *app_id;
+    BYTE usage[36];
+    int pin;
+    DWORD flags;
+} MENU_PROGRAM;
+_Static_assert(__builtin_offsetof(MENU_PROGRAM,pin)==60, "menu position");
+typedef struct {
+    SHELL_COMPONENT base;
+    DWORD index, count;
+    MENU_PROGRAM *items;
+} PROGRAM_ENUM;
+
+static DWORD programs_release(PROGRAM_ENUM *e)
+{
+    DWORD refs = __atomic_sub_fetch(&e->base.refs,1,__ATOMIC_ACQ_REL);
+    if (!refs) {
+        for (DWORD i=0;i<e->count;++i) {
+            ILFree(e->items[i].parent);
+            ILFree(e->items[i].child);
+            CoTaskMemFree(e->items[i].app_id);
+        }
+        CoTaskMemFree(e->items);
+        CoTaskMemFree(e);
+    }
+    return refs;
+}
+
+static HRESULT programs_next(PROGRAM_ENUM *e,DWORD n,MENU_PROGRAM *items,DWORD *fetched)
+{
+    if (!items || (!fetched && n!=1)) return SHELL_E_POINTER;
+    DWORD i=0;
+    while (i<n && e->index<e->count) items[i++]=e->items[e->index++];
+    if (fetched) *fetched=i;
+    return i==n ? S_OK : 1;
+}
+
+static HRESULT programs_add(PROGRAM_ENUM *e,const FS_ITEM_ID *id,const WCHAR *app,int pin)
+{
+    for (DWORD i=0;i<e->count;i++)
+        if (CompareStringOrdinal(e->items[i].app_id,-1,app,-1,TRUE)==2) return 1;
+    MENU_PROGRAM *items=CoTaskMemRealloc(e->items,((UINT_PTR)e->count+1)*sizeof(*items));
+    if (!items) return PIN_NOMEM;
+    e->items=items;
+    MENU_PROGRAM *p=&items[e->count++];
+    *p=(MENU_PROGRAM){0};
+    p->pin=pin;
+    p->parent=ILClone(id);
+    p->child=ILCloneFirst(ILFindLastID(id));
+    if (!p->parent || !p->child) return PIN_NOMEM;
+    ILRemoveLastID(p->parent);
+    return resolver_copy(app,&p->app_id);
+}
+
+static HRESULT programs_skip(PROGRAM_ENUM *e,DWORD n)
+{
+    if (n>e->count-e->index) { e->index=e->count; return 1; }
+    e->index+=n;
+    return S_OK;
+}
+static HRESULT programs_reset(PROGRAM_ENUM *e) { e->index=0; return S_OK; }
+static HRESULT programs_clone(PROGRAM_ENUM *e,PROGRAM_ENUM **out)
+{
+    if (!out) return SHELL_E_POINTER;
+    *out=NULL;
+    PROGRAM_ENUM *copy=CoTaskMemAlloc(sizeof(*copy));
+    if (!copy) return PIN_NOMEM;
+    *copy=(PROGRAM_ENUM){.base={e->base.methods,1,&iid_unknown,0}};
+    for (DWORD i=0;i<e->count;++i) {
+        MENU_PROGRAM *p=&e->items[i];
+        FS_ITEM_ID *id=ILCombine(p->parent,p->child);
+        HRESULT hr=id ? programs_add(copy,id,p->app_id,p->pin) : PIN_NOMEM;
+        ILFree(id);
+        if (hr<0) { programs_release(copy); return hr; }
+    }
+    copy->index=e->index;
+    *out=copy;
+    return S_OK;
+}
+
+/* Populate an unused profile from installed shortcuts, with per-user
+ * entries taking precedence over common ones for the same application. */
+static HRESULT programs_directory(PROGRAM_ENUM *e,const WCHAR *dir,DWORD limit)
+{
+    WCHAR path[MAX_PATH],target[MAX_PATH];
+    unsigned n=0;
+    while (dir[n]) ++n;
+    if (n+3>MAX_PATH) return PIN_INVALID;
+    copy_path(path,dir);
+    path[n++]='\\'; path[n]='*'; path[n+1]=0;
+    SHELL_FIND_DATA data;
+    HANDLE search=FindFirstFileW(path,&data);
+    if (!search || search==(HANDLE)-1) return S_OK;
+    HRESULT hr=S_OK;
+    do {
+        if (e->count>=limit) break;
+        if (data.attributes & (16|2|4)) continue;
+        unsigned len=0;
+        while (data.name[len]) ++len;
+        if (len<=4 || n+len>=MAX_PATH ||
+            CompareStringOrdinal(data.name+len-4,-1,L".lnk",-1,TRUE)!=2) continue;
+        for (unsigned i=0;i<=len;++i) path[n+i]=data.name[i];
+        if (!desktop_link_target(path,target)) continue;
+        FS_ITEM_ID *id=ILCreateFromPathW(path);
+        if (!id) continue;
+        hr=programs_add(e,id,target,-1);
+        ILFree(id);
+        if (hr<0) break;
+    } while (FindNextFileW(search,&data));
+    FindClose(search);
+    return hr;
+}
+
+static HRESULT cache_programs(MENU_CACHE *c,DWORD limit,PROGRAM_ENUM **programs,
                               PIN_ENUM **ids,unsigned long long *stamp)
 {
-    (void)limit;
+    static const void *const methods[]={component_query,component_add,programs_release,
+        programs_next,programs_skip,programs_reset,programs_clone};
     if (!programs || !ids || !stamp) return SHELL_E_POINTER;
     *programs=NULL;
     *ids=NULL;
     *stamp=c->generation;
-    DWORD count;
-    cache_pinned_count(c,&count);
-    if (count) return (HRESULT)0x80004001u; /* MFU records require usage metadata. */
-    HRESULT hr=pin_snapshot(NULL,0,0,programs);
-    if (hr<0) return hr;
-    hr=pin_snapshot(NULL,0,0,ids);
-    if (hr<0) {
-        pin_enum_release(*programs);
-        *programs=NULL;
+    PROGRAM_ENUM *e=CoTaskMemAlloc(sizeof(*e));
+    if (!e) return PIN_NOMEM;
+    *e=(PROGRAM_ENUM){.base={methods,1,&iid_unknown,0}};
+    PIN_ENUM *pins=NULL;
+    SHELL_COMPONENT list={pin_methods,1,&pin_iid,0};
+    HRESULT hr=pin_enum(&list,&pins);
+    if (hr>=0) {
+        for (DWORD i=0;i<pins->count && e->count<limit;++i) {
+            WCHAR path[MAX_PATH],target[MAX_PATH];
+            if (!SHGetPathFromIDListW(pins->items[i],path)) continue;
+            hr=programs_add(e,pins->items[i],desktop_link_target(path,target)?target:path,(int)i);
+            if (hr<0) break;
+        }
+        pin_enum_release(pins);
     }
+    if (hr>=0) hr=programs_directory(e,folder_path(2),limit);
+    if (hr>=0) hr=programs_directory(e,folder_path(0x17),limit);
+    if (hr>=0) hr=pin_snapshot(NULL,0,0,ids);
+    if (hr<0) programs_release(e);
+    else *programs=e;
     return hr;
 }
 static HRESULT cache_resume(MENU_CACHE *c)
@@ -348,7 +475,6 @@ static const void *const cache_methods[] = {component_query,component_add,cache_
 #include "ShellScheduler.inc"
 #include "ShellProgress.inc"
 #include "ShellViewFrame.inc"
-#include "ShellResolver.inc"
 
 static HRESULT shell_component_create(SHELL_COMPONENT *factory,void *outer,
                                       const SHELL_GUID *iid,void **out)

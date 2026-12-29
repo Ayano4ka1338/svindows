@@ -485,6 +485,7 @@ typedef struct _KPROCESS {
     ULONG      ParentProcessId;
     ULONG      SecurityUserRid;
     UCHAR      PriorityClass;  /* native PROCESS_PRIORITY_CLASS value */
+    UCHAR      GraphicsPriorityClass; /* D3DKMT_SCHEDULINGPRIORITYCLASS */
     LONG       BasePriority;
     NTSTATUS   ExitStatus;
     BOOLEAN    Exiting;

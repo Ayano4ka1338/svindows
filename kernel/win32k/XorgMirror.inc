@@ -517,7 +517,7 @@ static void W32kXEvents(W32K_XORG *x)
             UINT16 focus=W32kFocusWindow();
             if (W32kRootSlot(focus)==slot) w->Focus=KiUserWindowHandle(focus);
             W32kInputWindowMouse(slot,w->SourceX, w->SourceY, 0); w->Buttons = 0;
-            for (UINT16 scan = 1; scan < 128; ++scan)
+            for (UINT16 scan = 1; scan < W32K_WINDOW_SLOTS; ++scan)
                 if (w->Keys[scan >> 3] & (1u << (scan & 7))) {
                     W32kInputKey((UINT16)(scan | 0x100), 0);
                     w->Keys[scan >> 3] &= (UINT8)~(1u << (scan & 7));

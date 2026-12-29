@@ -285,9 +285,17 @@ USER32_API LRESULT CallWindowProcW(WNDPROC proc, HWND hwnd, UINT message,
 USER32_API BOOL ClientToScreen(HWND hwnd, POINT *point);
 USER32_API LONG GetWindowLongW(HWND hwnd, int index);
 
+__declspec(dllimport) UINT64 SvNtUserWindowIcon(HWND, WPARAM, HICON, BOOL);
+
 USER32_API LRESULT DefWindowProcW(HWND hwnd, UINT message, WPARAM wparam,
                                   LPARAM lparam)
 {
+    if (message == 0x007f /* WM_GETICON */)
+        return SvNtUserWindowIcon(hwnd, wparam, NULL, FALSE);
+    if (message == 0x0080 /* WM_SETICON */ && wparam <= 1) {
+        publish_class_icon((HICON)lparam);
+        return SvNtUserWindowIcon(hwnd, wparam, (HICON)lparam, TRUE);
+    }
     /* Wine's DefWindowProc forwards WM_MOUSEACTIVATE from a child to its
      * parent before applying the standard MA_ACTIVATE result. Ribbon hosts
      * use this path to activate their owning frame on the first click. */

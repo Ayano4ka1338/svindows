@@ -1,5 +1,6 @@
 #include "Control.h"
 #include <SvImageList.h>
+USER32_API HWND GetCapture(void);
 static int inside(SV_CONTROL *c, LPARAM lp)
 {
     RECT r; GetClientRect(c->hwnd, &r);
@@ -179,9 +180,17 @@ LRESULT SvButtonMessage(SV_CONTROL *c, UINT msg, WPARAM wp, LPARAM lp)
     case BM_SETCHECK: c->checked = wp == BST_CHECKED; SvControlInvalidate(c); return 0;
     case BM_GETSTATE: return (c->checked ? BST_CHECKED : 0) | (c->pressed ? BST_PUSHED : 0) | (c->focused ? BST_FOCUS : 0);
     case BM_SETSTATE: c->pressed = !!wp; SvControlInvalidate(c); return 0;
-    case BM_CLICK: click(c); return 0;
+    case BM_CLICK:
+        if (!(c->style & WS_DISABLED)) {
+            SendMessageW(c->hwnd,WM_LBUTTONDOWN,0,0);
+            if (!c->dead) SendMessageW(c->hwnd,WM_LBUTTONUP,0,0);
+        }
+        return 0;
     case WM_MOUSEMOVE: {
         int hot = inside(c, lp);
+        if (c->dragging && (wp & 1) && c->pressed != hot)
+            SendMessageW(c->hwnd,BM_SETSTATE,hot,0);
+        if (c->dead) return 0;
         if (hot) { TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, c->hwnd, 0}; TrackMouseEvent(&track); }
         if (c->hot != hot) { c->hot = hot; SvControlInvalidate(c); }
         return 0;
@@ -197,25 +206,44 @@ LRESULT SvButtonMessage(SV_CONTROL *c, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
         }
-        if (!(c->style & WS_DISABLED)) { c->pressed = 1; SetFocus(c->hwnd); SetCapture(c->hwnd); SvControlInvalidate(c); }
+        if (!(c->style & WS_DISABLED)) {
+            SetCapture(c->hwnd);
+            if (c->dead) return 0;
+            SetFocus(c->hwnd);
+            if (c->dead) return 0;
+            /* Subclass procedures must see the state transition. A popup
+             * can take capture synchronously during BM_SETSTATE. */
+            c->dragging = 1;
+            SendMessageW(c->hwnd,BM_SETSTATE,TRUE,0);
+        }
         return 0;
     case WM_LBUTTONUP: {
-        if (!c->pressed) return 0;
-        int activate = inside(c, lp);
-        c->pressed = 0; ReleaseCapture(); SvControlInvalidate(c);
-        if (activate) click(c);
+        if (!c->dragging) return 0;
+        int activate = c->pressed && inside(c, lp);
+        c->dragging = 0;
+        SendMessageW(c->hwnd,BM_SETSTATE,FALSE,0);
+        if (!c->dead && GetCapture()==c->hwnd) ReleaseCapture();
+        if (!c->dead && activate) click(c);
         return 0;
     }
-    case WM_CAPTURECHANGED: c->pressed = 0; SvControlInvalidate(c); return 0;
+    case WM_CAPTURECHANGED:
+        if (c->dragging) {
+            c->dragging = 0;
+            if (c->pressed) SendMessageW(c->hwnd,BM_SETSTATE,FALSE,0);
+        }
+        return 0;
     case WM_KEYDOWN:
         if (wp==VK_DOWN && is_split(c) && !(c->style & WS_DISABLED)) {
             split_dropdown(c);
             return 0;
         }
-        if (wp == VK_SPACE && !(c->style & WS_DISABLED)) { c->pressed = 1; SvControlInvalidate(c); }
+        if (wp == VK_SPACE && !(c->style & WS_DISABLED)) SendMessageW(c->hwnd,BM_SETSTATE,TRUE,0);
         return 0;
     case WM_KEYUP:
-        if (wp == VK_SPACE && c->pressed) { c->pressed = 0; click(c); }
+        if (wp == VK_SPACE && c->pressed) {
+            SendMessageW(c->hwnd,BM_SETSTATE,FALSE,0);
+            if (!c->dead) click(c);
+        }
         return 0;
     }
     return DefWindowProcW(c->hwnd, msg, wp, lp);

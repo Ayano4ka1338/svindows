@@ -117,14 +117,6 @@ __declspec(dllexport) DWORD CharLowerBuffW(WCHAR *text, DWORD length)
     return length;
 }
 
-__declspec(dllexport) HWND FindWindowExW(HWND parent, HWND child_after,
-                                         const WCHAR *class_name,
-                                         const WCHAR *window_name)
-{
-    (void)parent; (void)child_after; (void)class_name; (void)window_name;
-    return 0;
-}
-
 #include "controls/Control.h"
 _Static_assert(sizeof(CREATESTRUCTW) == 80, "CREATESTRUCTW x64");
 

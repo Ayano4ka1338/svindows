@@ -1265,6 +1265,33 @@ __declspec(dllexport) BOOL VirtualFree(LPVOID addr, SIZE_T size, DWORD type)
     return 1;
 }
 
+__declspec(dllexport) DWORD GetProcessId(HANDLE process);
+
+/* The native VM services currently operate in the caller's address space.
+ * Never redirect a request for another process into the current one. */
+static BOOL virtual_memory_local_process(HANDLE process)
+{
+    if (process == NT_INVALID_HANDLE) return 1;
+    DWORD id = GetProcessId(process);
+    if (!id) return 0;
+    if (id == GetCurrentProcessId()) return 1;
+    SetLastError(50); /* ERROR_NOT_SUPPORTED */
+    return 0;
+}
+
+__declspec(dllexport) LPVOID VirtualAllocEx(HANDLE process, LPVOID addr,
+                                            SIZE_T size, DWORD type, DWORD protect)
+{
+    if (!virtual_memory_local_process(process)) return 0;
+    return VirtualAlloc(addr, size, type, protect);
+}
+
+__declspec(dllexport) BOOL VirtualFreeEx(HANDLE process, LPVOID addr, SIZE_T size, DWORD type)
+{
+    if (!virtual_memory_local_process(process)) return 0;
+    return VirtualFree(addr, size, type);
+}
+
 __declspec(dllexport) BOOL VirtualProtect(LPVOID addr, SIZE_T size,
                                           DWORD newProtect, DWORD *oldProtect)
 {

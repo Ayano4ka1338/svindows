@@ -91,7 +91,7 @@ WIN32K_USER_PARTS := $(wildcard kernel/win32k/User*.inc)
 WIN32K_GDI_PARTS  := $(wildcard kernel/win32k/gdi/*.inc)
 LDR_PARTS         := $(wildcard kernel/ldr/pe/*.inc)
 KERNEL32_PARTS    := $(wildcard user/w/kernel32/*.inc)
-USER32_PARTS      := $(wildcard user/w/user32/*.inc)
+USER32_PARTS      := $(wildcard user/w/user32/*.inc) kernel/include/abi/UserHandles.h
 CONTROL_SRC       := $(wildcard user/w/user32/controls/*.c)
 CONTROL_OBJ       := $(patsubst user/w/user32/controls/%.c,$(BUILD)/control_%.obj,$(CONTROL_SRC))
 CONTROL_HEADERS   := user/w/include/SvImageList.h $(wildcard user/w/user32/controls/*.h)
@@ -186,6 +186,8 @@ WINDOWS3_FILES := $(shell find user/d/windows3 -type f -print | sort)
 WINDOWS3_DIRS := $(shell find user/d/windows3 -mindepth 1 -type d -print | sort)
 WINDOWS3_NAMES := $(notdir $(WINDOWS3_FILES))
 WINDOWS7_FILES := $(sort $(wildcard user/w/windows7/*.exe user/w/windows7/*.dll user/w/windows7/*.mui))
+DWM_FILES := dwm.exe dwmcore.dll dwmredir.dll udwm.dll dxgi.dll d3d10_1.dll d3d10_1core.dll avrt.dll
+WINDOWS7_FILES += $(wildcard $(addprefix $(BUILD)/dwm-deps/,$(DWM_FILES)))
 EXPLORER_DLL_NAMES := dui70.dll duser.dll explorerframe.dll
 WINDOWS7_FILES += $(wildcard $(addprefix $(BUILD)/explorer-deps/,$(EXPLORER_DLL_NAMES)))
 WINDOWS7_MUI_FILES := $(wildcard user/w/windows7/en-US/*)
@@ -419,8 +421,11 @@ $(MSVCRT): user/w/msvcrt/Msvcrt.c $(MSVCRT_PARTS) $(KERNEL32)
 	           "/export:?what@exception@@UEBAPEBDXZ=msvcrt_exception_what" \
 	           "/export:?terminate@@YAXXZ=msvcrt_terminate" \
 	           "/export:??1type_info@@UEAA@XZ=msvcrt_type_info_dtor" \
+	           "/export:??_U@YAPEAX_K@Z=msvcrt_operator_new" \
+	           "/export:??_V@YAXPEAX@Z=msvcrt_operator_delete" \
 	           "/export:??2@YAPEAX_K@Z=msvcrt_operator_new" \
 	           "/export:??3@YAXPEAX@Z=msvcrt_operator_delete" \
+	           /export:__CxxFrameHandler3=ntdll.__CxxFrameHandler3 \
 	           /export:_CxxThrowException=ntdll._CxxThrowException \
 	           $(BUILD)/msvcrt.obj $(NTDLLLIB) $(KERNEL32LIB)
 	@echo "  DLL   $(MSVCRT)"
@@ -476,7 +481,7 @@ $(UXTHEME): user/w/uxtheme/Uxtheme.c user/w/uxtheme/Uxtheme.h $(GDI32) $(KERNEL3
 # Shared common controls are a separate Win32 library layered on USER32/GDI32.
 COMCTL32_SRC := user/w/comctl32/Comctl32.c user/w/comctl32/Progress.c user/w/comctl32/Status.c \
                 user/w/comctl32/Trackbar.c user/w/comctl32/Tab.c user/w/comctl32/ListView.c user/w/comctl32/Toolbar.c user/w/comctl32/DateTime.c user/w/comctl32/UpDown.c user/w/comctl32/TaskDialog.c user/w/comctl32/TreeView.c user/w/comctl32/ClientRect.inc user/w/comctl32/MenuHelp.inc
-COMCTL32_HEADERS := user/w/include/SvImageList.h user/w/comctl32/ImageListCom.inc user/w/comctl32/Comctl32.h user/w/comctl32/Internal.h user/w/comctl32/PointerArray.inc user/w/comctl32/StructureArray.inc user/w/comctl32/SysLink.inc user/w/comctl32/Pager.inc user/w/comctl32/Tooltip.inc user/w/comctl32/Rebar.inc user/w/comctl32/TaskDialog.h
+COMCTL32_HEADERS := user/w/include/SvImageList.h user/w/comctl32/ImageListCom.inc user/w/comctl32/Comctl32.h user/w/comctl32/Internal.h user/w/comctl32/PointerArray.inc user/w/comctl32/StructureArray.inc user/w/comctl32/SysLink.inc user/w/comctl32/Pager.inc user/w/comctl32/Tooltip.inc user/w/comctl32/Rebar.inc user/w/comctl32/ComboEx.inc user/w/comctl32/TaskDialog.h
 $(COMCTL32): $(UXTHEME) $(COMCTL32_SRC) $(COMCTL32_HEADERS) user/w/comctl32/Comctl32.def $(USER32) $(GDI32) $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -DSV_COMCTL32_BUILD $(NOTEPAD_INC) -Iuser/w/comctl32 -c user/w/comctl32/Comctl32.c -o $(BUILD)/comctl32.obj
@@ -741,7 +746,8 @@ $(INITRD): Makefile tools/DesktopLinks.py $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) 
 	# Keep each Windows release together; root batch files are launchers.
 	mmd -i $(INITRD) ::WINDOWS1 ::WINDOWS3 ::WINDOWS7
 	mmd -i $(INITRD) ::Users ::Users/user ::Users/user/Desktop ::Users/Public ::Users/Public/Desktop
-	mmd -i $(INITRD) ::ProgramData ::ProgramData/Microsoft ::ProgramData/Microsoft/Windows "::ProgramData/Microsoft/Windows/Start Menu" "::ProgramData/Microsoft/Windows/Start Menu/Programs"
+	mmd -i $(INITRD) ::Users/user/AppData ::Users/user/AppData/Roaming ::Users/user/AppData/Roaming/Microsoft ::Users/user/AppData/Roaming/Microsoft/Windows "::Users/user/AppData/Roaming/Microsoft/Windows/Start Menu" "::Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" "::Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup"
+	mmd -i $(INITRD) ::ProgramData ::ProgramData/Microsoft ::ProgramData/Microsoft/Windows "::ProgramData/Microsoft/Windows/Start Menu" "::ProgramData/Microsoft/Windows/Start Menu/Programs" "::ProgramData/Microsoft/Windows/Start Menu/Programs/Startup"
 	python3 tools/DesktopLinks.py $(BUILD)/desktop-links $(BUILD)/program-links
 	for link in $(BUILD)/program-links/*.lnk; do if [ -f "$$link" ]; then mcopy -i $(INITRD) "$$link" "::ProgramData/Microsoft/Windows/Start Menu/Programs/"; fi; done
 	for link in $(BUILD)/desktop-links/*.lnk; do if [ -f "$$link" ]; then mcopy -i $(INITRD) "$$link" ::Users/Public/Desktop/; fi; done
@@ -966,7 +972,7 @@ shell-desktop-check: $(ISO) shell-desktop-guest
 shell-desktop-guest: $(SHELL32) $(NTDLL) tools/checks/ShellDesktopGuest.c
 	$(CLANGWIN) $(NOTEPAD_INC) -c tools/checks/ShellDesktopGuest.c -o $(BUILD)/desktop-guest.obj
 	$(LLDLINK) /entry:start /subsystem:console /nodefaultlib /out:$(BUILD)/DESKTEST.EXE \
-	           $(BUILD)/desktop-guest.obj $(SHELL32LIB) $(USER32LIB) $(KERNEL32LIB) $(NTDLLLIB) $(ADVAPI32LIB) $(BUILD)/shlwapi.lib $(GDI32LIB)
+	           $(BUILD)/desktop-guest.obj $(SHELL32LIB) $(USER32LIB) $(KERNEL32LIB) $(NTDLLLIB) $(ADVAPI32LIB) $(BUILD)/shlwapi.lib $(GDI32LIB) $(COMCTL32LIB)
 
 shell-path-check:
 	@mkdir -p $(BUILD)
@@ -1029,6 +1035,12 @@ copy-file-ex-check:
 	mkdir -p $(BUILD)
 	clang -O1 -g -fsanitize=address,undefined tools/checks/CopyFileExChecks.c -o $(BUILD)/CopyFileExChecks
 	$(BUILD)/CopyFileExChecks
+
+.PHONY: heap-check
+heap-check:
+	mkdir -p $(BUILD)
+	clang -O2 -g -pthread -fsanitize=address,undefined tools/checks/HeapChecks.c -o $(BUILD)/HeapChecks
+	$(BUILD)/HeapChecks
 
 .PHONY: resource-range-check
 resource-range-check:

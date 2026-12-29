@@ -1380,6 +1380,9 @@ void KiInitializeServiceTable(void)
     KiServiceTable[0x1F0A] = NtAdjustPrivilegesToken;
     KiServiceTable[0x1F0B] = SvNtGdiCreateDisplayDC;
     KiServiceTable[0x1F0C] = SvNtUserGetCursorPos;
+    KiServiceTable[0x1F40] = SvNtUserGetCursorInfo;
+    KiServiceTable[0x1F41] = SvNtUserShowCursor;
+    KiServiceTable[0x1F42] = SvNtUserWindowIcon;
     KiServiceTable[0x1F0D] = SvNtUserChildWindowFromPoint;
     KiServiceTable[0x1F0E] = SvNtGdiViewportOrigin;
     KiServiceTable[0x1F0F] = SvNtGdiClipRect;

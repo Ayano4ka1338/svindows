@@ -65,11 +65,11 @@ NTSTATUS PsSetProcessEnvironment(PKPROCESS process,
 #define PROCESS_SERVER_INFO_SIZE 0x0000000000004000ULL
 
 #define PROCESS_USER_OBJECT_ARENA_VA   0x0000000001304000ULL
-/* 0x200 bytes per USER object head. Windows take indices 1..127;
- * cursors, accelerator tables and the other USER object types are
- * allocated above them, so the arena has to be larger than the window
- * range alone. */
-#define PROCESS_USER_OBJECT_ARENA_SIZE 0x0000000000040000ULL
+#include <abi/UserHandles.h>
+/* Reserve separate heads for non-window objects, including application
+ * icons. Growing the window table must not consume their space. */
+#define PROCESS_USER_OBJECT_ARENA_SIZE \
+    ((SV_USER_WINDOW_SLOTS + SV_USER_OTHER_SLOTS) * 0x200ULL)
 
 /* User-writable arena for the per-object GDI attribute blocks (DC_ATTR and
  * friends) that a GDI cell's pUserInfo points at. GDI32 caches DC state there
@@ -77,7 +77,7 @@ NTSTATUS PsSetProcessEnvironment(PKPROCESS process,
  * read the drawing colours back out of it. */
 /* Leave the page immediately after the USER arena for its heap-range
  * descriptor (Process.c); the GDI attributes must not overlap either map. */
-#define PROCESS_GDI_ATTR_VA   0x0000000001350000ULL
+#define PROCESS_GDI_ATTR_VA   0x0000000001390000ULL
 #define PROCESS_GDI_ATTR_SIZE 0x0000000000010000ULL
 
 _Static_assert(PROCESS_GDI_SHARED_TABLE_VA + PROCESS_GDI_SHARED_TABLE_SIZE <=

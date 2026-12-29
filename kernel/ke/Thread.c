@@ -362,6 +362,7 @@ void KeInitializeScheduler(void)
                    "cannot allocate System loader context");
     g_system_process.ProcessId = 4;
     g_system_process.PriorityClass = 2;
+    g_system_process.GraphicsPriorityClass = 2;
     g_system_process.BasePriority = 8;
     g_system_process.Object = NULL;
     g_system_process.ParentProcessId = 0;

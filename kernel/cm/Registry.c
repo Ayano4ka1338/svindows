@@ -255,8 +255,8 @@ static NTSTATUS cm_resolve_oa(POBJECT_ATTRIBUTES oa, BOOLEAN create,
 
     CM_KEY *k = cm_walk(parent, name, create, was_created);
     if (!k) {
-        KeLog("[cm]   key %s%s not found\n",
-              create ? "" : "(open) ", name);
+        if (create) KeLog("[cm]   failed to create key %s\n", name);
+        else KeTrace("[cm]   key (open) %s not found\n", name);
         return create ? STATUS_NO_MEMORY : STATUS_OBJECT_NAME_NOT_FOUND;
     }
     *out = k;
@@ -602,6 +602,7 @@ void CmInitialize(void)
     if (classes) {
         /* ExplorerFrame supplies the rebar band site, menu and folder launcher. */
         static const char *const band_classes[] = {
+            "{AE054212-3535-4430-83ED-D501AA6680E6}", /* NamespaceTreeControl */
             "{056440FD-8568-48E7-A632-72157243B55B}", /* Docking window frame */
             "{C4EC38BD-4E9E-4B5E-935A-D1BFF237D980}",
             "{6D8BB3D3-9D87-4A91-AB56-4F30CFFEFE9F}",

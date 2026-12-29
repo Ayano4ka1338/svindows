@@ -142,6 +142,9 @@ EXPORTS
     NtUserGetWindowRect
     NtUserGetClientRect
     SvNtUserGetCursorPos
+    SvNtUserGetCursorInfo
+    SvNtUserShowCursor
+    SvNtUserWindowIcon
     SvNtUserSetCursorPos
     SvNtUserGetMessagePos
     SvNtUserIsIconic
