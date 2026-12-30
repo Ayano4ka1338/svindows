@@ -92,6 +92,7 @@ void W32kDestroyWindowDc(UINT64 hwnd);
 #define W32K_KIND_MESSAGE  5
 #define W32K_KIND_TASKBAR  3  /* Shell_TrayWnd: an always-on-top strip     */
 
+BOOLEAN W32kStopRedirection(struct _KPROCESS *process);
 void W32kScreenCompose(void);
 void W32kAdvanceAnimations(void);
 void W32kScreenDamage(INT32 x, INT32 y, INT32 width, INT32 height);
@@ -175,6 +176,8 @@ UINT64 NtGdiMoveTo(UINT64 *args);
 UINT64 NtGdiLineTo(UINT64 *args);
 UINT64 NtGdiCreateCompatibleDC(UINT64 *args);
 UINT64 SvNtGdiCreateDisplayDC(UINT64 *args);
+UINT64 SvNtGdiRendering(UINT64 *args);
+UINT64 SvNtGdiKeyedMutex(UINT64 *args);
 UINT64 SvNtGdiViewportOrigin(UINT64 *args);
 UINT64 SvNtGdiClipRect(UINT64 *args);
 UINT64 NtGdiCreateCompatibleBitmap(UINT64 *args);

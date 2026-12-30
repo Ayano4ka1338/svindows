@@ -18,7 +18,7 @@ extern long NtCreateUserProcessSimple(const char *application,
                                       HANDLE input, HANDLE output,
                                       HANDLE error,
                                       const char *current_directory,
-                                      const char *environment_block);
+                                      const char *environment_block, DWORD creation_flags);
 extern void SetLastError(DWORD error);
 extern DWORD GetCurrentDirectoryW(DWORD size, unsigned short *out);
 extern long NtQueryInformationProcess(HANDLE process, DWORD info_class,
@@ -473,7 +473,10 @@ __declspec(dllexport) BOOL CreateProcessA(
     PROCESS_INFORMATION *process_information)
 {
     (void)process_attributes; (void)thread_attributes;
-    (void)creation_flags;
+    if ((creation_flags & 0x18) == 0x18) { /* detached and new console */
+        SetLastError(87);
+        return 0;
+    }
     if (!application_name || !process_information) {
         SetLastError(87); /* ERROR_INVALID_PARAMETER */
         return 0;
@@ -505,7 +508,7 @@ __declspec(dllexport) BOOL CreateProcessA(
                                             &process, &pid,
                                             input, output, error,
                                             current_directory,
-                                            (const char *)environment);
+                                            (const char *)environment, creation_flags);
     if (status < 0) {
         SetLastError(status == (long)0xC0000034 ? 2 :
                      status == (long)0xC0000023 ? 122 :
@@ -580,4 +583,46 @@ __declspec(dllexport) BOOL CreateProcessW(
                           thread_attributes, inherit_handles, creation_flags,
                           environment, ascii_cwd, startup_info,
                           process_information);
+}
+
+extern DWORD SvNtGetThreadId(HANDLE thread);
+
+__declspec(dllexport) DWORD GetThreadId(HANDLE thread)
+{
+    DWORD id = SvNtGetThreadId(thread);
+    if (!id) SetLastError(6);
+    return id;
+}
+
+/* Reporting policy is private to each process. */
+static volatile DWORD wer_flags;
+
+__declspec(dllexport) long WerSetFlags(DWORD flags)
+{
+    if (flags & ~0x7fu) return (long)0x80070057;
+    wer_flags = flags;
+    return 0;
+}
+
+__declspec(dllexport) long WerGetFlags(HANDLE process, DWORD *flags)
+{
+    if (!flags) return (long)0x80070057;
+    if (process && process != (HANDLE)-1) {
+        DWORD id = GetProcessId(process);
+        if (!id) return (long)0x80070006;
+        if (id != GetProcessId((HANDLE)-1)) return (long)0x80070005;
+    }
+    *flags = wer_flags;
+    return 0;
+}
+
+extern long SvRtlReportMemoryBlock(void *,DWORD,BOOL);
+__declspec(dllexport) long WerRegisterMemoryBlock(void *base,DWORD size)
+{
+    return SvRtlReportMemoryBlock(base,size,0);
+}
+
+__declspec(dllexport) long WerUnregisterMemoryBlock(void *base)
+{
+    return SvRtlReportMemoryBlock(base,0,1);
 }

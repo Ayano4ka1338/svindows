@@ -23,6 +23,7 @@ EXPORTS
     RtlLookupFunctionEntry
     RtlVirtualUnwind
     RtlSetUnhandledExceptionFilter
+    SvRtlReportMemoryBlock
     RtlCallUnhandledExceptionFilter
     __C_specific_handler
     NtAllocateVirtualMemory
@@ -32,6 +33,8 @@ EXPORTS
     NtProtectVirtualMemory
     NtCreateFile
     NtReadFile
+    NtCancelSynchronousIoFile
+    NtFsControlFile
     NtQueryInformationFile
     NtWriteFile
     NtClose
@@ -145,6 +148,28 @@ EXPORTS
     SvNtUserGetCursorInfo
     SvNtUserShowCursor
     SvNtUserWindowIcon
+    SvNtUserWindowRelation
+    NtRequestPort
+    NtRequestWaitReplyPort
+    NtReplyPort
+    NtReplyWaitReceivePort
+    NtConnectPort
+    NtAcceptConnectPort
+    NtCompleteConnectPort
+    NtAlpcConnectPort
+    NtAlpcSendWaitReceivePort
+    SvNtGetThreadId
+    NtSignalAndWaitForSingleObject
+    NtOpenSemaphore
+    NtOpenMutant
+    NtPulseEvent
+    NtAllocateLocallyUniqueId
+    NtCreateWaitablePort
+    SvNtUserComposition
+    SvNtGdiRedirectedSurface
+    SvNtUserRedirection
+    SvNtUserSessionPort
+    SvNtUserCheckThreadDesktop
     SvNtUserSetCursorPos
     SvNtUserGetMessagePos
     SvNtUserIsIconic
@@ -153,6 +178,7 @@ EXPORTS
     SvNtUserSetMinRect
     SvNtUserSetNonClientTheme
     SvNtUserDestroyIcon
+    NtUserFindWindowEx
     SvNtUserGetShellWindow
     SvNtUserSetShellWindow
     SvNtLoadResourceImage
@@ -202,6 +228,9 @@ EXPORTS
     NtGdiLineTo
     NtGdiCreateCompatibleDC
     SvNtGdiCreateDisplayDC
+    SvNtGdiRendering
+    SvNtGdiKeyedMutex
+    SvNtGdiShareSection
     SvNtGdiViewportOrigin
     SvNtGdiClipRect
     NtGdiCreateCompatibleBitmap
@@ -251,6 +280,26 @@ EXPORTS
     RtlUnicodeStringToInteger
     RtlGetIntegerAtom
     RtlPrefixString
+    RtlInitializeBitMap
+    RtlSetBits
+    RtlClearBits
+    RtlFindClearBits
+    RtlFindClearBitsAndSet
+    RtlInterlockedFlushSList=kernel32.InterlockedFlushSList
+    RtlIsCriticalSectionLockedByThread
+    RtlInitializeGenericTable
+    RtlInsertElementGenericTable
+    RtlLookupElementGenericTable
+    RtlDeleteElementGenericTable
+    RtlEnumerateGenericTableWithoutSplaying
+    RtlIsGenericTableEmpty
+    RtlNumberGenericTableElements
+    DbgPrompt
+    DbgPrintEx
+    strlen
+    RtlUpcaseUnicodeChar
+    RtlAllocateAndInitializeSid
+    RtlFreeSid
     RtlLengthRequiredSid
     wcscmp
     _wcsicmp
@@ -320,6 +369,7 @@ EXPORTS
     EtwUnregisterTraceGuids
     EtwEventRegister
     EtwEventUnregister
+    EtwEventWriteNoRegistration
     EtwEventWrite
     EtwEventWriteTransfer
     EtwEventEnabled
@@ -384,6 +434,7 @@ EXPORTS
     RtlCmDecodeMemIoResource
     SvNtUserQueryWindowState
     NtUserGetClassInfoEx
+    SvNtUserImeDisabled
     NtUserGetThreadDesktop
     NtUserSetThreadDesktop
     NtUserCallOneParam

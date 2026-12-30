@@ -105,3 +105,27 @@ NTSTATUS RtlDeleteCriticalSection(void *cs)
     memset(cs, 0, sizeof(RTL_CRITICAL_SECTION_NT));
     return STATUS_SUCCESS;
 }
+
+BOOL RtlIsCriticalSectionLockedByThread(void *cs)
+{
+    RTL_CRITICAL_SECTION_NT *c = cs;
+    return __atomic_load_n(&c->OwningThread, __ATOMIC_ACQUIRE) ==
+           (HANDLE)read_teb_qword(0x48) && c->RecursionCount > 0;
+}
+
+/* The x64 PEB exposes the loader's recursive critical section to modules
+ * which must avoid re-entering the loader during process attachment. */
+static RTL_CRITICAL_SECTION_NT loader_lock;
+
+void LdrpBeginProcessAttach(void)
+{
+    BYTE *peb = (BYTE *)read_teb_qword(0x60);
+    RtlInitializeCriticalSection(&loader_lock);
+    *(RTL_CRITICAL_SECTION_NT **)(peb + 0x110) = &loader_lock;
+    RtlEnterCriticalSection(&loader_lock);
+}
+
+void LdrpEndProcessAttach(void)
+{
+    RtlLeaveCriticalSection(&loader_lock);
+}

@@ -12,6 +12,8 @@
 #include <svindows/Ob.h>
 #include <svindows/Ke.h>
 #include <svindows/Mm.h>
+#include <svindows/Win32k.h>
+#include <svindows/Ex.h>
 #include <svindows/Rtl.h>
 #include <svindows/Ldr.h>
 #include <svindows/Io.h>
@@ -23,15 +25,17 @@ typedef struct _THREAD_OBJECT {
     DISPATCHER_HEADER Header;   /* signaled on thread exit */
     PKTHREAD          Thread;
     NTSTATUS          ExitStatus;
+    ULONG             ThreadId;
 } THREAD_OBJECT;
 
+static POBJECT_TYPE g_port_type;
 static POBJECT_TYPE g_event_type;
 static POBJECT_TYPE g_thread_type;
 static POBJECT_TYPE g_semaphore_type;
 static POBJECT_TYPE g_mutant_type;
 static struct _OBJECT_DIRECTORY *g_named_objects;
 
-NTSTATUS PsCaptureNamedObjectPath(POBJECT_ATTRIBUTES attributes,
+static NTSTATUS PsCaptureObjectName(POBJECT_ATTRIBUTES attributes,
                                    char *path, SIZE_T capacity)
 {
     if (!attributes || !MmProbeForRead((UINT64)attributes,
@@ -52,6 +56,15 @@ NTSTATUS PsCaptureNamedObjectPath(POBJECT_ATTRIBUTES attributes,
         path[i] = (char)c;
     }
     path[chars] = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS PsCaptureNamedObjectPath(POBJECT_ATTRIBUTES attributes,
+                                   char *path, SIZE_T capacity)
+{
+    NTSTATUS status = PsCaptureObjectName(attributes, path, capacity);
+    if (!NT_SUCCESS(status)) return status;
+    SIZE_T chars = strlen(path);
     static const char prefix[] = "\\BaseNamedObjects\\";
     if (chars < sizeof(prefix)) return STATUS_OBJECT_NAME_INVALID;
     for (SIZE_T i = 0; i < sizeof(prefix) - 1; i++)
@@ -104,6 +117,7 @@ UINT64 NtOpenThread(UINT64 *a)
         to->Header.Type = ThreadObject;
         to->Header.SignalState = 0;
         InitializeListHead(&to->Header.WaitListHead);
+        to->ThreadId = thread->ThreadId;
         to->Thread = thread;
         to->ExitStatus = thread->ExitStatus;
         created = TRUE;
@@ -158,6 +172,27 @@ static LONG effective_thread_priority(PKTHREAD thread, LONG relative)
     if (value < minimum) value = minimum;
     if (value > maximum) value = maximum;
     return value;
+}
+
+UINT64 NtCancelSynchronousIoFile(UINT64 *a)
+{
+    PIO_STATUS_BLOCK result = (PIO_STATUS_BLOCK)a[2];
+    if (!MmProbeForWrite(a[2], sizeof(*result))) return (UINT64)STATUS_ACCESS_VIOLATION;
+    POBJECT referenced;
+    PKTHREAD thread;
+    NTSTATUS status = reference_live_thread((HANDLE)a[0], 1, &referenced, &thread);
+    if (NT_SUCCESS(status)) {
+        UINT64 irq = KiAcquireRawSpinLock(&thread->SynchronousIoLock);
+        if (!thread->SynchronousIoStatus || (a[1] && a[1] != thread->SynchronousIoStatus))
+            status = STATUS_NOT_FOUND;
+        else
+            KeSetEvent(&thread->SynchronousCancel);
+        KiReleaseRawSpinLock(&thread->SynchronousIoLock, irq);
+        if (referenced) ObDereferenceObject(referenced);
+    }
+    result->Information = 0;
+    result->Status = status;
+    return (UINT64)status;
 }
 
 UINT64 NtQueryThreadPriority(UINT64 *a)
@@ -235,15 +270,30 @@ NTSTATUS PsTerminateThreadByHandle(HANDLE handle, NTSTATUS exit_status)
     return status;
 }
 
+static void LpcDeletePort(POBJECT object);
+static void LpcClosePort(POBJECT object);
+
+#include "GraphicsMutex.inc"
+
 void PsInitialize(void)
 {
+    MmInitializeGraphicsShares();
+    graphics_open_type = ObCreateObjectType("GraphicsKeyedMutex", GraphicsDelete);
+    if (!graphics_open_type) KeBugCheck(KE_PHASE0_INITIALIZATION_FAILED, "graphics mutex type");
+    graphics_open_type->LastHandleClosed = GraphicsClose;
     PsInitializeTimerObjects();
     PsInitializeTokens();
+    g_port_type = ObCreateObjectType("WaitablePort", LpcDeletePort);
+    if (!g_port_type) KeBugCheck(KE_PHASE0_INITIALIZATION_FAILED, "port type");
+    g_port_type->LastHandleClosed = LpcClosePort;
+    g_port_type->UnlinkNameOnLastHandle = TRUE;
     g_event_type = ObCreateObjectType("Event", NULL);
     if (g_event_type) g_event_type->UnlinkNameOnLastHandle = TRUE;
     g_thread_type = ObCreateObjectType("Thread", NULL);
     g_semaphore_type = ObCreateObjectType("Semaphore", NULL);
+    if (g_semaphore_type) g_semaphore_type->UnlinkNameOnLastHandle = TRUE;
     g_mutant_type = ObCreateObjectType("Mutant", NULL);
+    if (g_mutant_type) g_mutant_type->UnlinkNameOnLastHandle = TRUE;
     PsInitializeJobObjects();
     if (!NT_SUCCESS(ObCreateDirectory(ObRootDirectory, "BaseNamedObjects",
                                       &g_named_objects)))
@@ -258,13 +308,164 @@ void PsInitialize(void)
 /* Events                                                             */
 /* ------------------------------------------------------------------ */
 
-/* NtCreateEvent(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, EVENT_TYPE, InitialState).
- * EVENT_TYPE 0 = notification (manual reset), 1 = synchronization (auto). */
-UINT64 NtCreateEvent(UINT64 *a)
+/* A connection port remains nonsignaled until a message is queued.  Like
+ * events it may be waited on, but only the port subsystem may signal it. */
+typedef struct _PS_WAITABLE_PORT {
+    KEVENT Ready;
+    struct _PS_WAITABLE_PORT *Listener, *Peer;
+    struct _LPC_PACKET *Handshake;
+    UINT64 Context;
+    ULONG ConnectionId;
+    BOOLEAN Server;
+    ULONG ConnectionBytes, MessageBytes, PoolBytes;
+    struct _LPC_PACKET *Head, *Tail, *Pending;
+    ULONG Used;
+    BOOLEAN Closed;
+    char Name[260];
+} PS_WAITABLE_PORT;
+
+static UINT64 timeout_to_ticks(const INT64 *timeout);
+#include "PortMessages.inc"
+
+UINT64 NtCreateWaitablePort(UINT64 *a)
+{
+    if (!MmProbeForWrite(a[0], sizeof(HANDLE))) return (UINT64)STATUS_ACCESS_VIOLATION;
+    POBJECT_ATTRIBUTES attrs = (POBJECT_ATTRIBUTES)a[1];
+    char path[260];
+    BOOLEAN named = FALSE;
+    if (attrs) {
+        if (!MmProbeForRead(a[1], sizeof(*attrs))) return (UINT64)STATUS_ACCESS_VIOLATION;
+        if (attrs->Length != sizeof(*attrs)) return (UINT64)STATUS_INVALID_PARAMETER;
+        if (attrs->RootDirectory) return (UINT64)STATUS_NOT_SUPPORTED;
+        if (attrs->ObjectName) {
+            NTSTATUS status = PsCaptureObjectName(attrs, path, sizeof(path));
+            if (!NT_SUCCESS(status)) return (UINT64)status;
+            if (path[0] != '\\' || !path[1]) return (UINT64)STATUS_OBJECT_NAME_INVALID;
+            for (char *p = path + 1; *p; ++p) {
+                if (*p == '/') return (UINT64)STATUS_OBJECT_NAME_INVALID;
+                if (*p == '\\') {
+                    status = PsCaptureNamedObjectPath(attrs, path, sizeof(path));
+                    if (!NT_SUCCESS(status)) return (UINT64)status;
+                    break;
+                }
+            }
+            named = TRUE;
+        }
+    }
+    ULONG max_message = (ULONG)a[3];
+    if (max_message < 40 || max_message > 0xffff || (ULONG)a[2] > max_message - 40)
+        return (UINT64)STATUS_INVALID_PARAMETER;
+
+    POBJECT obj;
+    NTSTATUS status = ObCreateObject(g_port_type, sizeof(PS_WAITABLE_PORT), &obj);
+    if (!NT_SUCCESS(status)) return (UINT64)status;
+    PS_WAITABLE_PORT *port = (PS_WAITABLE_PORT *)obj;
+    KeInitializeEvent(&port->Ready, TRUE, FALSE);
+    port->ConnectionBytes = (ULONG)a[2];
+    port->MessageBytes = max_message;
+    port->PoolBytes = (ULONG)a[4];
+    if (named) {
+        char *leaf = path;
+        for (char *p = path; *p; ++p) if (*p == '\\') leaf = p;
+        *leaf++ = 0;
+        POBJECT parent;
+        status = ObLookupObjectByName(*path ? path : "\\", &parent);
+        if (!NT_SUCCESS(status)) goto done;
+        memcpy(port->Name, leaf, strlen(leaf) + 1);
+        status = ObInsertObjectByName((struct _OBJECT_DIRECTORY *)parent, port->Name, obj);
+        ObDereferenceObject(parent);
+        if (!NT_SUCCESS(status)) goto done;
+    }
+    HANDLE handle;
+    status = ObCreateHandle(obj, GENERIC_ALL, &handle);
+    if (NT_SUCCESS(status)) *(HANDLE *)a[0] = handle;
+    else if (named) ObRemoveObjectName(obj);
+done:
+    ObDereferenceObject(obj);
+    return (UINT64)status;
+}
+
+/* Svindows currently has a single interactive session. Retain the objects,
+ * not the caller's handle values, which can be closed and reused. */
+static KSPIN_LOCK session_lock;
+static PKPROCESS session_owner;
+static POBJECT session_port, session_event;
+
+BOOLEAN PsOwnsSessionPort(PKPROCESS process)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&session_lock, &irql);
+    BOOLEAN owns = process && process == session_owner;
+    KeReleaseSpinLock(&session_lock, irql);
+    return owns;
+}
+
+BOOLEAN PsReleaseSessionPort(PKPROCESS process)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&session_lock, &irql);
+    if (!process || session_owner != process) {
+        KeReleaseSpinLock(&session_lock, irql);
+        return FALSE;
+    }
+    POBJECT port = session_port, event = session_event;
+    session_owner = NULL;
+    session_port = session_event = NULL;
+    KeReleaseSpinLock(&session_lock, irql);
+    W32kStopRedirection(process);
+    ObDereferenceObject(event);
+    ObDereferenceObject(port);
+    return TRUE;
+}
+
+UINT64 SvNtUserSessionPort(UINT64 *a)
+{
+    PKPROCESS caller = KeGetCurrentThread()->Process;
+    if (!caller) return 0;
+    if (!a[2]) return PsReleaseSessionPort(caller);
+    if (a[2] == 2) {
+        KIRQL irql;
+        KeAcquireSpinLock(&session_lock, &irql);
+        UINT64 pid = session_owner ? session_owner->ProcessId : 0;
+        KeReleaseSpinLock(&session_lock, irql);
+        return pid;
+    }
+    if (a[2] != 1) return 0;
+    POBJECT port, event;
+    if (!NT_SUCCESS(ObReferenceObjectByHandle((HANDLE)a[0], 0, g_port_type, &port)))
+        return 0;
+    if (!NT_SUCCESS(ObReferenceObjectByHandle((HANDLE)a[1], 0, g_event_type, &event))) {
+        ObDereferenceObject(port);
+        return 0;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&session_lock, &irql);
+    BOOLEAN registered = !session_owner;
+    if (registered) {
+        session_owner = caller;
+        session_port = port;
+        session_event = event;
+    }
+    KeReleaseSpinLock(&session_lock, irql);
+    if (!registered) {
+        ObDereferenceObject(event);
+        ObDereferenceObject(port);
+    }
+    return registered;
+}
+
+static void PsDropNewSyncObject(POBJECT obj, POBJECT_TYPE type, UINT64 initial)
+{
+    if (type == g_mutant_type && initial) {
+        LONG count;
+        KeReleaseMutant(obj, &count);
+    }
+    ObDereferenceObject(obj);
+}
+
+static UINT64 PsCreateSyncObject(UINT64 *a, POBJECT_TYPE type, SIZE_T size)
 {
     PHANDLE out = (PHANDLE)a[0];
-    UINT64 event_type = a[3], initial = a[4];
-    if (event_type > 1) return (UINT64)STATUS_INVALID_PARAMETER;
     if (!MmProbeForWrite((UINT64)out, sizeof(HANDLE)))
         return (UINT64)STATUS_ACCESS_VIOLATION;
 
@@ -277,7 +478,7 @@ UINT64 NtCreateEvent(UINT64 *a)
         POBJECT existing;
         status = ObLookupObjectByName(path, &existing);
         if (NT_SUCCESS(status)) {
-            if (ObHeaderFromObject(existing)->Type != g_event_type) {
+            if (ObHeaderFromObject(existing)->Type != type) {
                 ObDereferenceObject(existing);
                 return (UINT64)STATUS_OBJECT_TYPE_MISMATCH;
             }
@@ -292,48 +493,56 @@ UINT64 NtCreateEvent(UINT64 *a)
     }
 
     POBJECT obj;
-    if (!NT_SUCCESS(ObCreateObject(g_event_type, sizeof(KEVENT) +
+    if (!NT_SUCCESS(ObCreateObject(type, size +
                                     (named ? sizeof(path) : 0), &obj)))
         return (UINT64)STATUS_NO_MEMORY;
-    KeInitializeEvent((PKEVENT)obj, (BOOLEAN)(event_type == 0), (BOOLEAN)initial);
+    /* x64 stack slots are eight bytes wide. The caller only writes
+     * the declared argument width, including one byte for InitialState. */
+    if (type == g_event_type) KeInitializeEvent(obj, (UINT32)a[3] == 0, (UINT8)a[4] != 0);
+    else if (type == g_semaphore_type) KeInitializeSemaphore(obj, (LONG)a[3], (LONG)a[4]);
+    else KeInitializeMutant(obj, a[3] != 0);
 
     if (named) {
         char *last = path;
         for (char *p = path; *p; p++) if (*p == '\\') last = p;
         if (last == path || !last[1]) {
-            ObDereferenceObject(obj); return (UINT64)STATUS_OBJECT_NAME_INVALID;
+            PsDropNewSyncObject(obj, type, a[3]); return (UINT64)STATUS_OBJECT_NAME_INVALID;
         }
         *last = 0;
         POBJECT parent;
         NTSTATUS status = ObLookupObjectByName(path, &parent);
         if (!NT_SUCCESS(status)) {
-            ObDereferenceObject(obj); return (UINT64)status;
+            PsDropNewSyncObject(obj, type, a[3]); return (UINT64)status;
         }
-        char *owned_name = (char *)obj + sizeof(KEVENT);
+        char *owned_name = (char *)obj + size;
         SIZE_T i = 0;
         do { owned_name[i] = last[1+i]; } while (owned_name[i++]);
         status = ObInsertObjectByName((struct _OBJECT_DIRECTORY *)parent,
                                       owned_name, obj);
         ObDereferenceObject(parent);
         if (!NT_SUCCESS(status)) {
-            ObDereferenceObject(obj); return (UINT64)status;
+            PsDropNewSyncObject(obj, type, a[3]); return (UINT64)status;
         }
     }
 
     HANDLE h;
     if (!NT_SUCCESS(ObCreateHandle(obj, (ACCESS_MASK)a[1], &h))) {
         if (named) ObRemoveObjectName(obj);
-        ObDereferenceObject(obj);
+        PsDropNewSyncObject(obj, type, a[3]);
         return (UINT64)STATUS_NO_MEMORY;
     }
-    ObDereferenceObject(obj); /* the handle keeps it alive */
+    ObDereferenceObject(obj);
     *out = h;
-    KeLog("[ps]   NtCreateEvent -> handle %p (thread %u)\n", (void *)h,
-          KeGetCurrentThread() ? KeGetCurrentThread()->ThreadId : 0);
-    return (UINT64)STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
-UINT64 NtOpenEvent(UINT64 *a)
+UINT64 NtCreateEvent(UINT64 *a)
+{
+    if ((UINT32)a[3] > 1) return (UINT64)STATUS_INVALID_PARAMETER;
+    return PsCreateSyncObject(a, g_event_type, sizeof(KEVENT));
+}
+
+static UINT64 PsOpenSyncObject(UINT64 *a, POBJECT_TYPE type)
 {
     PHANDLE out = (PHANDLE)a[0];
     if (!MmProbeForWrite((UINT64)out, sizeof(HANDLE)))
@@ -346,7 +555,7 @@ UINT64 NtOpenEvent(UINT64 *a)
     POBJECT object;
     status = ObLookupObjectByName(path, &object);
     if (!NT_SUCCESS(status)) return (UINT64)status;
-    if (ObHeaderFromObject(object)->Type != g_event_type) {
+    if (ObHeaderFromObject(object)->Type != type) {
         ObDereferenceObject(object);
         return (UINT64)STATUS_OBJECT_TYPE_MISMATCH;
     }
@@ -355,6 +564,22 @@ UINT64 NtOpenEvent(UINT64 *a)
     ObDereferenceObject(object);
     if (NT_SUCCESS(status)) *out = handle;
     return (UINT64)status;
+}
+
+UINT64 NtOpenEvent(UINT64 *a) { return PsOpenSyncObject(a, g_event_type); }
+UINT64 NtOpenSemaphore(UINT64 *a) { return PsOpenSyncObject(a, g_semaphore_type); }
+UINT64 NtOpenMutant(UINT64 *a) { return PsOpenSyncObject(a, g_mutant_type); }
+
+UINT64 NtPulseEvent(UINT64 *a)
+{
+    if (a[1] && !MmProbeForWrite(a[1], sizeof(LONG))) return (UINT64)STATUS_ACCESS_VIOLATION;
+    POBJECT obj;
+    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)a[0], 2, g_event_type, &obj);
+    if (!NT_SUCCESS(status)) return (UINT64)status;
+    LONG previous = KePulseEvent(obj);
+    if (a[1]) *(LONG *)a[1] = previous;
+    ObDereferenceObject(obj);
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -424,26 +649,9 @@ UINT64 NtResetEvent(UINT64 *a)
 
 UINT64 NtCreateSemaphore(UINT64 *a)
 {
-    PHANDLE out = (PHANDLE)a[0];
-    LONG initial = (LONG)a[3];
-    LONG limit = (LONG)a[4];
-    if (!MmProbeForWrite((UINT64)out, sizeof(HANDLE)))
-        return (UINT64)STATUS_ACCESS_VIOLATION;
-    if (limit <= 0 || initial < 0 || initial > limit)
+    if ((LONG)a[4] <= 0 || (LONG)a[3] < 0 || (LONG)a[3] > (LONG)a[4])
         return (UINT64)STATUS_INVALID_PARAMETER;
-
-    POBJECT obj;
-    if (!NT_SUCCESS(ObCreateObject(g_semaphore_type, sizeof(KSEMAPHORE), &obj)))
-        return (UINT64)STATUS_NO_MEMORY;
-    KeInitializeSemaphore((PKSEMAPHORE)obj, initial, limit);
-
-    HANDLE handle;
-    NTSTATUS status = ObCreateHandle(obj, GENERIC_ALL, &handle);
-    ObDereferenceObject(obj);
-    if (!NT_SUCCESS(status))
-        return (UINT64)status;
-    *out = handle;
-    return (UINT64)STATUS_SUCCESS;
+    return PsCreateSyncObject(a, g_semaphore_type, sizeof(KSEMAPHORE));
 }
 
 UINT64 NtReleaseSemaphore(UINT64 *a)
@@ -475,23 +683,7 @@ UINT64 NtReleaseSemaphore(UINT64 *a)
 
 UINT64 NtCreateMutant(UINT64 *a)
 {
-    PHANDLE out = (PHANDLE)a[0];
-    if (!MmProbeForWrite((UINT64)out, sizeof(HANDLE)))
-        return (UINT64)STATUS_ACCESS_VIOLATION;
-
-    POBJECT object;
-    NTSTATUS status = ObCreateObject(g_mutant_type, sizeof(KMUTANT), &object);
-    if (!NT_SUCCESS(status))
-        return (UINT64)status;
-    KeInitializeMutant((PKMUTANT)object, (BOOLEAN)a[3]);
-
-    HANDLE handle;
-    status = ObCreateHandle(object, GENERIC_ALL, &handle);
-    ObDereferenceObject(object);
-    if (!NT_SUCCESS(status))
-        return (UINT64)status;
-    *out = handle;
-    return (UINT64)STATUS_SUCCESS;
+    return PsCreateSyncObject(a, g_mutant_type, sizeof(KMUTANT));
 }
 
 UINT64 NtReleaseMutant(UINT64 *a)
@@ -535,7 +727,7 @@ static NTSTATUS reference_waitable(HANDLE handle, POBJECT *object,
         return STATUS_INVALID_HANDLE;
 
     POBJECT_TYPE type = ObHeaderFromObject(obj)->Type;
-    if (type != g_event_type && type != g_thread_type &&
+    if (type != g_event_type && type != g_thread_type && type != g_port_type &&
         type != g_semaphore_type && type != g_mutant_type &&
         !PsIsProcessObjectType(type) && !PsIsTimerObjectType(type)) {
         ObDereferenceObject(obj);
@@ -1079,6 +1271,8 @@ UINT64 NtCreateThreadEx(UINT64 *a)
     memcpy((UINT8 *)teb + 0x800,
            (const UINT8 *)PROCESS_MAIN_TEB_VA + 0x800,
            PROCESS_TEB_SIZE - 0x800);
+    /* TEB.ActiveFrame points into this thread's stack, never its creator's. */
+    *(UINT64 *)((UINT8 *)teb + 0x17c0) = 0;
     teb->NtTib.Self = (struct _NT_TIB *)teb_va;
     teb->NtTib.StackBase = (PVOID)stack_top;
     teb->NtTib.StackLimit = (PVOID)stack_base;
@@ -1135,6 +1329,7 @@ UINT64 NtCreateThreadEx(UINT64 *a)
     kt->OwnedUserTebPages = PROCESS_TEB_SIZE / PAGE_SIZE;
     kt->OwnedTlsBase = tls_base;
     kt->OwnedTlsPages = tls_pages;
+    to->ThreadId = kt->ThreadId;
     to->Thread = kt;
     /* The KTHREAD keeps a raw pointer to this object until it exits, so it owns
      * a reference of its own: user mode routinely closes the thread handle long
@@ -1183,4 +1378,60 @@ UINT64 SvNtQueryThreadExitStatus(UINT64 *a)
     *(ULONG *)a[1] = (ULONG)((THREAD_OBJECT *)object)->ExitStatus;
     ObDereferenceObject(object);
     return (UINT64)STATUS_SUCCESS;
+}
+
+UINT64 SvNtGetThreadId(UINT64 *a)
+{
+    if (a[0] == (UINT64)-2) return KeGetCurrentThread()->ThreadId;
+    POBJECT obj;
+    if (!NT_SUCCESS(ObReferenceObjectByHandle((HANDLE)a[0], 0x0800, g_thread_type, &obj)) &&
+        !NT_SUCCESS(ObReferenceObjectByHandle((HANDLE)a[0], 0x0040, g_thread_type, &obj)))
+        return 0;
+    ULONG id = ((THREAD_OBJECT *)obj)->ThreadId;
+    ObDereferenceObject(obj);
+    return id;
+}
+
+UINT64 NtSignalAndWaitForSingleObject(UINT64 *a)
+{
+    if (a[3] && !MmProbeForRead(a[3], sizeof(INT64)))
+        return (UINT64)STATUS_ACCESS_VIOLATION;
+    UINT64 ticks = timeout_to_ticks((const INT64 *)a[3]);
+    POBJECT wait, signal;
+    PDISPATCHER_HEADER header;
+    NTSTATUS status = reference_waitable((HANDLE)a[1], &wait, &header);
+    if (!NT_SUCCESS(status)) return (UINT64)status;
+    status = ObReferenceObjectByHandle((HANDLE)a[0], 0, NULL, &signal);
+    if (NT_SUCCESS(status)) {
+        POBJECT_TYPE type = ObHeaderFromObject(signal)->Type;
+        /* On the single CPU keep the awakened thread from running until
+         * the caller has entered the dispatcher wait. */
+        UINT64 irq = KiIrqSave();
+        if (type == g_event_type) KeSetEvent(signal);
+        else if (type == g_mutant_type) {
+            LONG previous;
+            if (!KeReleaseMutant(signal, &previous))
+                status = (NTSTATUS)0xc0000046; /* STATUS_MUTANT_NOT_OWNED */
+        } else if (type == g_semaphore_type) {
+            PKSEMAPHORE sem = signal;
+            if (sem->Header.SignalState >= sem->Limit)
+                status = (NTSTATUS)0xc0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
+            else KeReleaseSemaphore(sem, 1);
+        } else status = STATUS_OBJECT_TYPE_MISMATCH;
+        if (NT_SUCCESS(status))
+            status = KeWaitForSingleObjectTimeoutAlertable(header, ticks, a[2] != 0);
+        KiIrqRestore(irq);
+        ObDereferenceObject(signal);
+    }
+    ObDereferenceObject(wait);
+    return (UINT64)status;
+}
+
+UINT64 NtAllocateLocallyUniqueId(UINT64 *a)
+{
+    static UINT64 next_luid = 0x1000;
+    if (!MmProbeForWrite(a[0], sizeof(UINT64))) return (UINT64)STATUS_ACCESS_VIOLATION;
+    UINT64 id = __sync_fetch_and_add(&next_luid, 1);
+    memcpy((void *)a[0], &id, sizeof(id));
+    return STATUS_SUCCESS;
 }

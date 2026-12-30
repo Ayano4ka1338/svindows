@@ -219,6 +219,11 @@ int main(void)
     import_image(file_image, FALSE, "child.dll");
     strcpy((char *)file_image + 902, "Missing");
     nt_headers((UINT64)file_image)->OptionalHeader.ImageBase = (UINT64)target;
+    PEB peb = {0};
+    UINT64 loader_storage[1024];
+    LdrBuildProcessModuleList(&peb, (UINT64)loader_storage, sizeof(loader_storage));
+    LIST_ENTRY *load_tail = g_peb_ldr->InLoadOrderModuleList.Blink;
+    LIST_ENTRY *init_tail = g_peb_ldr->InInitializationOrderModuleList.Blink;
     provide_file = TRUE;
     for (unsigned i = 0; i < 3; i++) {
         unsigned freed_before = frees;
@@ -234,6 +239,15 @@ int main(void)
     strcpy((char *)file_image + 902, "Present");
     assert(LdrLoadLibrary("broken.dll") == (UINT64)target);
     assert(*(UINT64 *)(target + 800) == (UINT64)child + 1024);
+    PLDR_DATA_TABLE_ENTRY parent_entry = (PLDR_DATA_TABLE_ENTRY)load_tail->Flink;
+    PLDR_DATA_TABLE_ENTRY child_entry = (PLDR_DATA_TABLE_ENTRY)load_tail->Flink->Flink;
+    assert(parent_entry->DllBase == target && child_entry->DllBase == child);
+    assert(init_tail->Flink == &child_entry->InInitializationOrderLinks);
+    assert(init_tail->Flink->Flink == &parent_entry->InInitializationOrderLinks);
+    assert(LdrLoadLibrary("broken.dll") == (UINT64)target);
+    assert(parent_entry->InInitializationOrderLinks.Flink ==
+           &g_peb_ldr->InInitializationOrderModuleList);
+    puts("PASS runtime dependency-first initialization, stable load order and no duplicate attach");
     LdrpReleaseImagePages((UINT64)target, 4096);
     LdrpReleaseImagePages((UINT64)child, 4096);
     puts("PASS failed DLL rollback, repeated failure and repaired retry");

@@ -1010,7 +1010,16 @@ static DWORD copy_wide_value(const WCHAR *value, WCHAR *out, DWORD size)
     return n;
 }
 
-__declspec(dllexport) WCHAR *GetEnvironmentStringsW(void)
+static unsigned env_busy;
+static WCHAR *owned_environment;
+static void env_lock(void)
+{
+    while (__atomic_exchange_n(&env_busy, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause");
+}
+static void env_unlock(void) { __atomic_store_n(&env_busy, 0, __ATOMIC_RELEASE); }
+
+static WCHAR *copy_environment(void)
 {
     PEB *peb = NtCurrentPeb();
     unsigned char *params = peb ? (unsigned char *)peb->ProcessParameters : 0;
@@ -1038,13 +1047,101 @@ __declspec(dllexport) WCHAR *GetEnvironmentStringsW(void)
     return result;
 }
 
+__declspec(dllexport) WCHAR *GetEnvironmentStringsW(void)
+{
+    env_lock();
+    WCHAR *result = copy_environment();
+    env_unlock();
+    return result;
+}
+
+static void install_environment(WCHAR **slot, WCHAR *block)
+{
+    WCHAR *old = owned_environment;
+    *slot = owned_environment = block;
+    if (old) HeapFree(GetProcessHeap(), 0, old);
+}
+
+__declspec(dllexport) BOOL SetEnvironmentStringsW(const WCHAR *block)
+{
+    if (!block) { SetLastError(87); return 0; }
+    env_lock();
+    SIZE_T length = 0;
+    while (block[length]) {
+        while (block[length]) ++length;
+        ++length;
+    }
+    length = length ? length + 1 : 2;
+    WCHAR *copy = HeapAlloc(GetProcessHeap(), 8, length * sizeof(WCHAR));
+    if (copy) {
+        if (*block) memcpy(copy, block, length * sizeof(WCHAR));
+        install_environment((WCHAR **)((BYTE *)NtCurrentPeb()->ProcessParameters + 0x80), copy);
+    }
+    env_unlock();
+    if (!copy) SetLastError(8);
+    return copy != 0;
+}
+
+static int env_compare(const WCHAR *entry, const WCHAR *key)
+{
+    unsigned i = 0;
+    while (key[i] && entry[i] && (!i || entry[i] != '=')) {
+        int diff = nls_fold_w(entry[i]) - nls_fold_w(key[i]);
+        if (diff) return diff;
+        ++i;
+    }
+    return key[i] ? -1 : entry[i] == '=' ? 0 : 1;
+}
+
+__declspec(dllexport) BOOL SetEnvironmentVariableW(const WCHAR *name, const WCHAR *value)
+{
+    if (!name || !*name) { SetLastError(87); return 0; }
+    SIZE_T n = 0, v = 0;
+    for (; name[n]; ++n) {
+        if (n && name[n] == '=') { SetLastError(87); return 0; }
+    }
+    if (value) while (value[v]) ++v;
+    if (v >= 32767 || n >= 32767) { SetLastError(87); return 0; }
+    env_lock();
+    WCHAR **slot = (WCHAR **)((BYTE *)NtCurrentPeb()->ProcessParameters + 0x80);
+    const WCHAR *base = *slot ? *slot : L"", *end = base;
+    int found = 0;
+    while (*end) {
+        if (!env_compare(end, name)) found = 1;
+        while (*end) ++end;
+        ++end;
+    }
+    if (!value && !found) { env_unlock(); SetLastError(203); return 0; }
+    WCHAR *block = HeapAlloc(GetProcessHeap(), 8, (end-base+n+v+4)*sizeof(WCHAR));
+    if (!block) { env_unlock(); SetLastError(8); return 0; }
+    WCHAR *dest = block;
+    for (const WCHAR *p = base; ; ) {
+        int cmp = *p ? env_compare(p, name) : 1;
+        if (value && cmp >= 0) {
+            memcpy(dest, name, n*2); dest += n;
+            *dest++ = '=';
+            memcpy(dest, value, (v+1)*2); dest += v+1;
+            value = 0;
+        }
+        if (!*p) break;
+        const WCHAR *next = p;
+        while (*next) ++next;
+        ++next;
+        if (cmp) { memcpy(dest, p, (next-p)*2); dest += next-p; }
+        p = next;
+    }
+    install_environment(slot, block);
+    env_unlock();
+    SetLastError(0);
+    return 1;
+}
+
 __declspec(dllexport) BOOL FreeEnvironmentStringsW(WCHAR *block)
 {
     return block && HeapFree(GetProcessHeap(), 0, block);
 }
 
-__declspec(dllexport) DWORD GetEnvironmentVariableW(const WCHAR *name,
-                                                     WCHAR *out, DWORD size)
+static const WCHAR *lookup_environment_value(const WCHAR *name)
 {
     static const WCHAR path_name[] = {'P','A','T','H',0};
     static const WCHAR path_value[] =
@@ -1071,7 +1168,7 @@ __declspec(dllexport) DWORD GetEnvironmentVariableW(const WCHAR *name,
                 key++; scan++;
             }
             if (!*key && *scan == '=')
-                return copy_wide_value(scan + 1, out, size);
+                return scan + 1;
             while (*entry) entry++;
             entry++;
         }
@@ -1084,7 +1181,17 @@ __declspec(dllexport) DWORD GetEnvironmentVariableW(const WCHAR *name,
         SetLastError(203); /* ERROR_ENVVAR_NOT_FOUND */
         return 0;
     }
-    return copy_wide_value(value, out, size);
+    return value;
+}
+
+__declspec(dllexport) DWORD GetEnvironmentVariableW(const WCHAR *name,
+                                                     WCHAR *out, DWORD size)
+{
+    env_lock();
+    const WCHAR *value = lookup_environment_value(name);
+    DWORD result = value ? copy_wide_value(value, out, size) : 0;
+    env_unlock();
+    return result;
 }
 
 static DWORD expand_environment_pass(const WCHAR *source, WCHAR *out)
@@ -1514,4 +1621,91 @@ __declspec(dllexport) int wsprintfA(char *out, const char *fmt, ...)
 __declspec(dllexport) WORD GetThreadUILanguage(void)
 {
     return GetUserDefaultUILanguage();
+}
+
+__declspec(dllexport) ULONGLONG VerSetConditionMask(ULONGLONG mask, DWORD type, BYTE op)
+{
+    if (!op || !(type & 255)) return mask;
+    unsigned field = 31u - __builtin_clz((unsigned)type & 255u);
+    return mask | ((ULONGLONG)(op & 7) << (3 * field));
+}
+
+__declspec(dllexport) BOOL VerifyVersionInfoA(const void *info, DWORD types, ULONGLONG mask)
+{
+    typedef struct {
+        DWORD size, major, minor, build, platform;
+        char csd[128];
+        WORD sp_major, sp_minor, suite;
+        BYTE product, reserved;
+    } VERSION_A;
+    VERSION_A current = {sizeof(VERSION_A)};
+    const VERSION_A *want = info;
+    if (!want || want->size != sizeof(current) || !types || types & ~255u || !mask) {
+        SetLastError(87); return 0;
+    }
+    if (!GetVersionExA(&current)) return 0;
+    DWORD actual[] = {current.minor,current.major,current.build,current.platform,
+                      current.sp_minor,current.sp_major,current.suite,current.product};
+    DWORD desired[] = {want->minor,want->major,want->build,want->platform,
+                       want->sp_minor,want->sp_major,want->suite,want->product};
+    static const BYTE order[] = {1,0,5,4,2,3,6,7};
+    BOOL decided = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned field = order[i];
+        if (!(types & (1u << field))) continue;
+        DWORD op = (DWORD)(mask >> (field*3)) & 7;
+        DWORD a = actual[field], b = desired[field];
+        if (field == 6) {
+            if (op != 6 && op != 7) { SetLastError(87); return 0; }
+            if (op == 6 ? (a & b) != b : b && !(a & b)) goto mismatch;
+            continue;
+        }
+        if (!op || op > 5) { SetLastError(87); return 0; }
+        if (i < 4) {
+            if (decided) continue;
+            DWORD lower = (i < 1 ? 1u : 0) | (i < 2 ? 32u : 0) | (i < 3 ? 16u : 0);
+            if (a == b && (types & lower)) continue;
+            decided = 1;
+        }
+        if (!(op == 1 ? a == b : op == 2 ? a > b : op == 3 ? a >= b :
+              op == 4 ? a < b : a <= b)) goto mismatch;
+    }
+    return 1;
+mismatch:
+    SetLastError(1150);
+    return 0;
+}
+
+__declspec(dllexport) BOOL EnumUILanguagesW(BOOL (*callback)(WCHAR *, long long),
+                                             DWORD flags, long long param)
+{
+    if (!callback) { SetLastError(87); return 0; }
+    if (flags && flags != 4 && flags != 8) { SetLastError(1004); return 0; }
+    WCHAR name[] = L"en-US", id[] = L"0409";
+    callback(flags == 8 ? name : id, param);
+    return 1;
+}
+
+__declspec(dllexport) BOOL NeedCurrentDirectoryForExePathW(const WCHAR *name)
+{
+    if (!name) return 0;
+    for (; *name; ++name) if (*name == '\\') return 1;
+    env_lock();
+    BOOL search = !lookup_environment_value(L"NoDefaultCurrentDirectoryInExePath");
+    env_unlock();
+    return search;
+}
+
+/* Only the installed US English locale and its default aliases are valid. */
+__declspec(dllexport) BOOL SetThreadLocale(DWORD locale)
+{
+    if (locale == 0x400 || locale == 0x800 || locale == LANG_ENGLISH_US) return 1;
+    SetLastError(87);
+    return 0;
+}
+
+
+__declspec(dllexport) DWORD GetSystemWindowsDirectoryW(WCHAR *out, DWORD capacity)
+{
+    return GetWindowsDirectoryW(out, capacity);
 }

@@ -45,7 +45,86 @@ __declspec(dllexport) long long _telli64(int fd)
 {
     return _lseek(fd, 0, 1);
 }
-__declspec(dllexport) int _dup(int fd) { return fd >= 0 && fd < 64 ? fd : -1; }
+__declspec(dllimport) BOOL DuplicateHandle(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
+__declspec(dllimport) BOOL SetStdHandle(DWORD, HANDLE);
+__declspec(dllimport) BOOL CreatePipe(HANDLE *, HANDLE *, void *, DWORD);
+__declspec(dllimport) HANDLE OpenConsoleW(const WCHAR *, DWORD, BOOL, DWORD);
+__declspec(dllimport) BOOL GetConsoleMode(HANDLE, DWORD *);
+__declspec(dllimport) BOOL SetConsoleMode(HANDLE, DWORD);
+
+__declspec(dllexport) int _dup2(int source, int target)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(source), copy;
+    if (!h || h == (HANDLE)-1 || target < 0 || target >= 64) {
+        g_errno = 9;
+        return -1;
+    }
+    if (source == target) return 0;
+    if (!DuplicateHandle((HANDLE)-1, h, (HANDLE)-1, &copy, 0, 0, 2)) {
+        g_errno = 9;
+        return -1;
+    }
+    HANDLE previous = g_crt_fds[target];
+    if (target < 3 && !SetStdHandle((DWORD)-10 - target, copy)) {
+        CloseHandle(copy);
+        g_errno = 9;
+        return -1;
+    }
+    g_crt_fds[target] = copy;
+    if (previous && previous != h) CloseHandle(previous);
+    return 0;
+}
+
+__declspec(dllexport) int _dup(int fd)
+{
+    for (int i = 3; i < 64; ++i)
+        if (!g_crt_fds[i]) return _dup2(fd, i) ? -1 : i;
+    g_errno = 24;
+    return -1;
+}
+
+__declspec(dllexport) int _pipe(int *fds, unsigned size, int flags)
+{
+    if (!fds || (flags & ~0xc080) || (flags & 0xc000) == 0xc000) {
+        g_errno = 22;
+        return -1;
+    }
+    HANDLE r, w;
+    if (!CreatePipe(&r, &w, 0, size)) { g_errno = 24; return -1; }
+    int input = _open_osfhandle((long long)r, flags);
+    int output = input < 0 ? -1 : _open_osfhandle((long long)w, flags | 1);
+    if (output < 0) {
+        if (input < 0) CloseHandle(r);
+        else _close(input);
+        CloseHandle(w);
+        g_errno = 24;
+        return -1;
+    }
+    fds[0] = input;
+    fds[1] = output;
+    return 0;
+}
+
+__declspec(dllexport) long _tell(int fd)
+{
+    long long offset = _telli64(fd);
+    if (offset > 0x7fffffff) { g_errno = 132; return -1; }
+    return (long)offset;
+}
+
+__declspec(dllexport) int _getch(void)
+{
+    HANDLE in = OpenConsoleW(L"CONIN$", 0xc0000000u, 0, 3);
+    if (in == (HANDLE)-1) return EOF;
+    DWORD mode, count = 0;
+    unsigned char ch;
+    if (GetConsoleMode(in, &mode) && SetConsoleMode(in, mode & ~7u)) {
+        if (!ReadFile(in, &ch, 1, &count, 0)) count = 0;
+        SetConsoleMode(in, mode);
+    }
+    CloseHandle(in);
+    return count == 1 ? ch : EOF;
+}
 __declspec(dllexport) long long _lseek(int fd, long long offset, int origin)
 {
     HANDLE h = (HANDLE)(ULONGLONG)_get_osfhandle(fd);

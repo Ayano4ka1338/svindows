@@ -57,7 +57,7 @@ void SvControlFill(HDC dc, int x, int y, int w, int h, COLORREF color)
 }
 static int class_kind(const WCHAR *name)
 {
-    const WCHAR *names[] = {L"BUTTON", L"EDIT", L"STATIC", L"COMBOBOX", L"SCROLLBAR"};
+    const WCHAR *names[] = {L"BUTTON", L"EDIT", L"STATIC", L"COMBOBOX", L"SCROLLBAR", L"GHOST"};
     if (IS_INTRESOURCE(name)) return 0;
     for (int k = 0; k < sizeof(names) / sizeof(names[0]); ++k) {
         unsigned i = 0;
@@ -197,7 +197,8 @@ int SvRegisterControl(const WCHAR *name)
     if (!kind) return register_common_control(name);
     /* Registration itself is process scoped and idempotent in win32k. */
     WNDCLASSEXW cls = {0};
-    cls.cbSize = sizeof(cls); cls.lpfnWndProc = kind == SV_BUTTON ? ButtonWndProc : kind == SV_EDIT ? EditWndProc : kind==SV_COMBO?ComboWndProc:kind==SV_SCROLLBAR?ScrollbarWndProc:StaticWndProc;
+    cls.cbSize = sizeof(cls);
+    cls.lpfnWndProc = kind == SV_GHOST ? DefWindowProcW : kind == SV_BUTTON ? ButtonWndProc : kind == SV_EDIT ? EditWndProc : kind==SV_COMBO?ComboWndProc:kind==SV_SCROLLBAR?ScrollbarWndProc:StaticWndProc;
     cls.hCursor = LoadCursorW(NULL, IDC_ARROW);
     cls.lpszClassName = name;
     return RegisterClassExW(&cls) != 0;

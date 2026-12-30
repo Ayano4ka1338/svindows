@@ -19,14 +19,44 @@ void LdrResetProcessContext(void)
     LdrpCurrentContext()->TlsRegionNext = LDR_TLS_VA_BASE;
 }
 
+static void LdrpAppendInitDfs(int index, UINT8 *state, UINT8 *order, int *count)
+{
+    if (index < 0 || index >= MAX_LOADED_MODULES ||
+        !g_loaded[index].Valid || state[index] == 2)
+        return;
+    if (state[index] == 1)
+        return; /* import cycle: the outer visit will append both members */
+
+    state[index] = 1;
+    UINT64 dependencies = g_loaded[index].Dependencies;
+    for (int i = 0; i < MAX_LOADED_MODULES; i++)
+        if (dependencies & (1ULL << i))
+            LdrpAppendInitDfs(i, state, order, count);
+    state[index] = 2;
+
+    order[(*count)++] = (UINT8)index;
+}
+
+/* The executable and runtime loaders share the same ordering for cycles,
+ * forwarded exports and DLLs pulled in by other DLLs. */
+static int LdrpInitOrder(UINT8 *order)
+{
+    UINT8 state[MAX_LOADED_MODULES] = {0};
+    int count = 0;
+    for (int i = 0; i < MAX_LOADED_MODULES; ++i)
+        if (g_loaded[i].Valid && !state[i])
+            LdrpAppendInitDfs(i, state, order, &count);
+    return count;
+}
+
 /* Append one cached module to the PEB->Ldr lists (bump-allocated from the Ldr
  * region). Marks it linked so it isn't added twice. */
-static void ldr_link_module(LDR_LOADED *m)
+static PLDR_DATA_TABLE_ENTRY ldr_link_module(LDR_LOADED *m)
 {
     if (!g_peb_ldr || m->Linked)
-        return;
+        return NULL;
     if (g_ldr_cursor + sizeof(LDR_DATA_TABLE_ENTRY) + 800 > g_ldr_end)
-        return; /* out of room */
+        return NULL; /* out of room */
 
     PLDR_DATA_TABLE_ENTRY e = (PLDR_DATA_TABLE_ENTRY)g_ldr_cursor;
     g_ldr_cursor += sizeof(LDR_DATA_TABLE_ENTRY);
@@ -34,8 +64,8 @@ static void ldr_link_module(LDR_LOADED *m)
 
     PIMAGE_NT_HEADERS64 nt = nt_headers(m->Base);
     e->DllBase = (PVOID)m->Base;
-    e->EntryPoint = nt ? (PVOID)(m->Base + nt->OptionalHeader.AddressOfEntryPoint)
-                       : NULL;
+    e->EntryPoint = nt && nt->OptionalHeader.AddressOfEntryPoint
+        ? (PVOID)(m->Base + nt->OptionalHeader.AddressOfEntryPoint) : NULL;
     e->SizeOfImage = nt ? nt->OptionalHeader.SizeOfImage : 0;
 
     /* Keep the base name for loader lookups and the resolved path for APIs
@@ -68,17 +98,26 @@ static void ldr_link_module(LDR_LOADED *m)
 
     InsertTailList(&g_peb_ldr->InLoadOrderModuleList, &e->InLoadOrderLinks);
     InsertTailList(&g_peb_ldr->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
-    InsertTailList(&g_peb_ldr->InInitializationOrderModuleList,
-                   &e->InInitializationOrderLinks);
     m->Linked = TRUE;
+    return e;
 }
 
-/* Link any cached-but-not-yet-listed modules (used after a runtime load). */
+/* Keep load order intact. Append only the new batch to the initialization
+ * list, with every dependency preceding its importer. */
 static void ldr_sync_module_list(void)
 {
-    for (int i = 0; i < MAX_LOADED_MODULES; i++)
+    if (!g_peb_ldr) return;
+    PLDR_DATA_TABLE_ENTRY added[MAX_LOADED_MODULES] = {0};
+    UINT8 order[MAX_LOADED_MODULES];
+    int count = LdrpInitOrder(order);
+    for (int i = 0; i < MAX_LOADED_MODULES; ++i)
         if (g_loaded[i].Valid && !g_loaded[i].Linked)
-            ldr_link_module(&g_loaded[i]);
+            added[i] = ldr_link_module(&g_loaded[i]);
+    for (int i = 0; i < count; ++i) {
+        PLDR_DATA_TABLE_ENTRY e = added[order[i]];
+        if (e) InsertTailList(&g_peb_ldr->InInitializationOrderModuleList,
+                              &e->InInitializationOrderLinks);
+    }
 }
 
 void LdrBuildProcessModuleList(struct _PEB *peb_opaque, UINT64 ldr_va,
@@ -358,35 +397,6 @@ typedef struct _LDR_INIT_BLOCK {
 
 #define LDR_INIT_BLOCK_VA 0x0000000000090000ULL
 
-static void LdrpAppendInitDfs(int index, UINT8 *state, LDR_INIT_BLOCK *block)
-{
-    if (index < 0 || index >= MAX_LOADED_MODULES ||
-        !g_loaded[index].Valid || state[index] == 2)
-        return;
-    if (state[index] == 1)
-        return; /* import cycle: the outer visit will append both members */
-
-    state[index] = 1;
-    UINT64 dependencies = g_loaded[index].Dependencies;
-    for (int i = 0; i < MAX_LOADED_MODULES; i++)
-        if (dependencies & (1ULL << i))
-            LdrpAppendInitDfs(i, state, block);
-    state[index] = 2;
-
-    if (index == 0)
-        return; /* executable is entered after all DLL process attaches */
-    PIMAGE_NT_HEADERS64 nt = nt_headers(g_loaded[index].Base);
-    if (!nt || !nt->OptionalHeader.AddressOfEntryPoint ||
-        block->Count >= MAX_LOADED_MODULES)
-        return;
-    UINT64 n = block->Count++;
-    block->Entries[n].ModuleBase = g_loaded[index].Base;
-    block->Entries[n].EntryPoint =
-        g_loaded[index].Base + nt->OptionalHeader.AddressOfEntryPoint;
-    KeLog("[ldr]  init[%lu] %s entry %p\n", (unsigned long)n,
-          g_loaded[index].Name, (void *)block->Entries[n].EntryPoint);
-}
-
 static NTSTATUS LdrpBuildInitBlock(UINT64 executable_entry,
                                    UINT64 *bootstrap_entry,
                                    UINT64 *bootstrap_arg)
@@ -401,17 +411,18 @@ static NTSTATUS LdrpBuildInitBlock(UINT64 executable_entry,
     memset(block, 0, PAGE_SIZE);
     block->FinalEntry = executable_entry;
 
-    /* Windows initializes DLLs in dependency-first topological order. A plain
-     * reverse load list fails when sibling DLLs import one another (USERENV
-     * called UCRT before UCRT's cookie/callback initialization, for example). */
-    UINT8 state[MAX_LOADED_MODULES];
-    memset(state, 0, sizeof(state));
-    LdrpAppendInitDfs(0, state, block);
-    /* Forwarded exports and delay-load helpers can pull in an otherwise
-     * disconnected module. Initialize those too, still honoring known edges. */
-    for (int i = 1; i < MAX_LOADED_MODULES; i++)
-        if (g_loaded[i].Valid && state[i] == 0)
-            LdrpAppendInitDfs(i, state, block);
+    UINT8 order[MAX_LOADED_MODULES];
+    int count = LdrpInitOrder(order);
+    for (int i = 0; i < count; ++i) {
+        if (!order[i]) continue; /* EXE entry follows all process attaches. */
+        LDR_LOADED *m = &g_loaded[order[i]];
+        PIMAGE_NT_HEADERS64 nt = nt_headers(m->Base);
+        if (!nt || !nt->OptionalHeader.AddressOfEntryPoint) continue;
+        UINT64 entry = m->Base + nt->OptionalHeader.AddressOfEntryPoint;
+        KeLog("[ldr]  init[%lu] %s entry %p\n", (unsigned long)block->Count,
+              m->Name, (void *)entry);
+        block->Entries[block->Count++] = (LDR_INIT_ENTRY){m->Base, entry};
+    }
 
     /* TLS callbacks run before DLL initialization (DLL_PROCESS_ATTACH). The
      * ring-3 bootstrap walks this list and calls each callback with its module

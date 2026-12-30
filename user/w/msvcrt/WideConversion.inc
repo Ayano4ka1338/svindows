@@ -29,11 +29,9 @@ static int scan_wide_digit(WCHAR c)
     return -1;
 }
 
-__declspec(dllexport) int swscanf_s(const WCHAR *input, const WCHAR *format, ...)
+static int scan_wide(const WCHAR *input, const WCHAR *format, __builtin_va_list args, int secure)
 {
     if (!input || !format) { g_errno = 22; return -1; }
-    __builtin_va_list args;
-    __builtin_va_start(args, format);
     int assigned = 0, consumed = 0, input_failure = 0;
     while (*format) {
         if (scan_wide_space(*format)) {
@@ -72,7 +70,7 @@ __declspec(dllexport) int swscanf_s(const WCHAR *input, const WCHAR *format, ...
             if (!count || (spec == 'c' && count != limit)) { input_failure = 1; break; }
             if (!suppress) {
                 WCHAR *out = __builtin_va_arg(args, WCHAR *);
-                unsigned capacity = __builtin_va_arg(args, unsigned);
+                unsigned capacity = secure ? __builtin_va_arg(args, unsigned) : ~0u;
                 if (!out || !capacity) { g_errno = 22; break; }
                 if (count + (spec == 's') > capacity) {
                     out[0] = 0; g_errno = 34; break;
@@ -121,7 +119,6 @@ __declspec(dllexport) int swscanf_s(const WCHAR *input, const WCHAR *format, ...
         input = p; consumed = 1;
     }
 done:
-    __builtin_va_end(args);
     return !assigned && !consumed && input_failure ? -1 : assigned;
 }
 
@@ -130,4 +127,22 @@ __declspec(dllexport) int _ultow_s(unsigned long value, WCHAR *out,
 {
     /* Windows unsigned long is 32 bits on both x86 and x64. */
     return _ui64tow_s((unsigned int)value, out, capacity, radix);
+}
+
+__declspec(dllexport) int swscanf_s(const WCHAR *input, const WCHAR *format, ...)
+{
+    __builtin_va_list args;
+    __builtin_va_start(args, format);
+    int result = scan_wide(input, format, args, 1);
+    __builtin_va_end(args);
+    return result;
+}
+
+__declspec(dllexport) int swscanf(const WCHAR *input, const WCHAR *format, ...)
+{
+    __builtin_va_list args;
+    __builtin_va_start(args, format);
+    int result = scan_wide(input, format, args, 0);
+    __builtin_va_end(args);
+    return result;
 }

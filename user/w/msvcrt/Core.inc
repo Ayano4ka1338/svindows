@@ -335,14 +335,16 @@ __declspec(dllexport) int atoi(const char *s)
 /* Classic MSVCRT compatibility used by Windows 11 console utilities  */
 /* ------------------------------------------------------------------ */
 
-static unsigned char g_iob[3][48]; /* old MSVCRT FILE objects are 48 bytes */
+__declspec(dllexport) __declspec(align(8)) unsigned char _iob[3][48] = {
+    { [20] = 1 }, { [20] = 2, [24] = 1 }, { [20] = 2, [24] = 2 }
+}; /* x64 FILE._flag and FILE._file */
 static HANDLE g_crt_fds[64];
 
-__declspec(dllexport) void *__iob_func(void) { return g_iob; }
+__declspec(dllexport) void *__iob_func(void) { return _iob; }
 
 __declspec(dllexport) int _fileno(void *stream)
 {
-    long long index = ((unsigned char *)stream - &g_iob[0][0]) / 48;
+    long long index = ((unsigned char *)stream - &_iob[0][0]) / 48;
     return (index >= 0 && index < 3) ? (int)index : -1;
 }
 
@@ -350,6 +352,7 @@ __declspec(dllexport) long long _get_osfhandle(int fd)
 {
     if (fd >= 3 && fd < 64 && g_crt_fds[fd])
         return (long long)(ULONGLONG)g_crt_fds[fd];
+    if (fd < 0 || fd >= 3) { g_errno = 9; return -1; }
     DWORD which = fd == 0 ? (DWORD)-10 : (fd == 2 ? (DWORD)-12
                                                     : STD_OUTPUT_HANDLE);
     return (long long)(ULONGLONG)GetStdHandle(which);

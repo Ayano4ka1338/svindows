@@ -54,7 +54,20 @@ enum {
     ConsoleControlSetForegroundProcess,
     ConsoleControlRedraw,
     ConsoleControlStreamControl,
+    ConsoleControlScroll,
+    ConsoleControlSetTitle,
+    ConsoleControlGetTitle,
+    ConsoleControlGetWindow,
+    ConsoleControlBatch,
+
 };
+
+typedef struct {
+    INT16 Left, Top, Right, Bottom;
+    INT16 ClipLeft, ClipTop, ClipRight, ClipBottom;
+    INT16 X, Y;
+    UINT8 Character, Attribute;
+} CONSOLE_SCROLL;
 
 void ConInitialize(void);
 void ConRedraw(void);
@@ -73,4 +86,11 @@ NTSTATUS ConControl(UINT32 operation, UINT64 argument1, UINT64 argument2,
                     UINT64 argument3, UINT64 *result);
 void ConUpdateCursor(UINT64 tick);
 
+void *ConCreateScreen(void);
+void ConDeleteScreen(void *screen);
+SIZE_T ConScreenRead(void *, void *, SIZE_T, BOOLEAN);
+SIZE_T ConScreenWrite(void *, const void *, SIZE_T);
+void ConScreenFlush(void *);
+BOOLEAN ConScreenAvailable(void *);
+NTSTATUS ConScreenControl(void *, UINT32, UINT64, UINT64, UINT64, UINT64 *);
 #endif /* _SVINDOWS_CONSOLE_H_ */

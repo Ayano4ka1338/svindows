@@ -87,7 +87,7 @@ static void dc_damage(W32K_DC *dc, INT32 x, INT32 y, INT32 w, INT32 h)
 
 static void dc_present(W32K_DC *dc)
 {
-    if (!dc->Hwnd || dc->Painting || !dc->Dirty) return;
+    if (!dc->Hwnd || dc->Painting || dc->RenderingThread || !dc->Dirty) return;
     UINT64 flags = KiIrqSave();
     INT32 left = dc->DirtyLeft, top = dc->DirtyTop;
     INT32 width = dc->DirtyRight - left, height = dc->DirtyBottom - top;

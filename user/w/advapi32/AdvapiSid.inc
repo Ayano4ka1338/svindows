@@ -244,3 +244,32 @@ __declspec(dllexport) BOOL_K CreateWellKnownSid(DWORD type,
     *size = needed;
     return TRUE_K;
 }
+
+__declspec(dllexport) DWORD GetSidLengthRequired(BYTE count)
+{ return 8u + 4u * count; }
+
+__declspec(dllexport) BOOL_K InitializeSid(void *sid, const BYTE *authority, BYTE count)
+{
+    if (!sid || !authority || count > SID_MAX_SUBAUTHORITIES) {
+        SetLastError(SID_ERROR_INVALID_PARAMETER);
+        return FALSE_K;
+    }
+    BYTE *data = sid;
+    data[0] = 1;
+    data[1] = count;
+    sid_copy(data + 2, authority, 6);
+    return TRUE_K;
+}
+
+__declspec(dllexport) BOOL_K ConvertStringSidToSidA(const char *text, void **out)
+{
+    WCHAR wide[192];
+    if (!text || !out) { SetLastError(87); return FALSE_K; }
+    *out = 0;
+    for (unsigned i = 0; i < sizeof(wide)/sizeof(*wide); ++i) {
+        wide[i] = (BYTE)text[i];
+        if (!wide[i]) return ConvertStringSidToSidW(wide, out);
+    }
+    SetLastError(SID_ERROR_INVALID_SID);
+    return FALSE_K;
+}

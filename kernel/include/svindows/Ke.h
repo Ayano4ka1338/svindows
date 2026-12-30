@@ -376,6 +376,7 @@ typedef struct _KTHREAD {
     KUSER_APC        UserApcs[KE_MAXIMUM_USER_APCS];
     UINT8            UserApcHead;
     UINT8            UserApcCount;
+    BOOLEAN          WaitAll, PulseSatisfied;
     BOOLEAN          WaitAlertable;
     /* Mappings owned by NtCreateThreadEx; main-thread mappings belong to the
      * process image and are intentionally left at zero. */
@@ -406,6 +407,10 @@ typedef struct _KTHREAD {
     ULONG           ContextSwitches;
     UINT64          CallbackOriginalStackBase;
     UINT64          CallbackOriginalStackLimit;
+    BOOLEAN         ImeDisabled;
+    KEVENT SynchronousCancel;
+    KSPIN_LOCK SynchronousIoLock;
+    UINT64 SynchronousIoStatus;
 } KTHREAD, *PKTHREAD;
 
 /* Per-processor state reached through GS after swapgs. Keep the first three
@@ -498,6 +503,9 @@ typedef struct _KPROCESS {
     HANDLE     StandardInput;
     HANDLE     StandardOutput;
     HANDLE     StandardError;
+    BOOLEAN    GuiSubsystem;
+    HANDLE     ConsoleHandle;
+    UINT32     CreationFlags;
     const char *Name;
     char       ImagePath[260];
     char       CurrentDirectory[260];
@@ -511,6 +519,7 @@ typedef struct _KPROCESS {
     /* Number of CPUs currently executing non-idle threads in this address
      * space. Used to keep teardown from reclaiming a live process. */
     volatile ULONG ActiveProcessorCount;
+    BOOLEAN         ImeDisabled;
 } KPROCESS, *PKPROCESS;
 
 typedef struct _KE_PROCESS_THREAD_INFO {
@@ -604,6 +613,7 @@ void      KiCancelThreadWaitWithSchedulerLock(PKTHREAD thread, NTSTATUS status);
 /* ------------------------------------------------------------------ */
 
 void KeInitializeEvent(PKEVENT event, BOOLEAN notification, BOOLEAN signaled);
+LONG KePulseEvent(PKEVENT event);
 LONG KeSetEvent(PKEVENT event);   /* returns the previous state */
 void KeResetEvent(PKEVENT event);
 

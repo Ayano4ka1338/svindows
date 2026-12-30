@@ -91,11 +91,11 @@ WIN32K_USER_PARTS := $(wildcard kernel/win32k/User*.inc)
 WIN32K_GDI_PARTS  := $(wildcard kernel/win32k/gdi/*.inc)
 LDR_PARTS         := $(wildcard kernel/ldr/pe/*.inc)
 KERNEL32_PARTS    := $(wildcard user/w/kernel32/*.inc)
-USER32_PARTS      := $(wildcard user/w/user32/*.inc) kernel/include/abi/UserHandles.h
+USER32_PARTS      := user/w/include/SvDisplay.h kernel/include/abi/DisplayIdentity.h $(wildcard user/w/user32/*.inc) kernel/include/abi/UserHandles.h
 CONTROL_SRC       := $(wildcard user/w/user32/controls/*.c)
 CONTROL_OBJ       := $(patsubst user/w/user32/controls/%.c,$(BUILD)/control_%.obj,$(CONTROL_SRC))
 CONTROL_HEADERS   := user/w/include/SvImageList.h $(wildcard user/w/user32/controls/*.h)
-GDI32_PARTS       := $(wildcard user/w/gdi32/*.inc)
+GDI32_PARTS       := user/w/include/SvDisplay.h kernel/include/abi/DisplayIdentity.h $(wildcard user/w/gdi32/*.inc)
 NTDLLRTL_PARTS    := $(wildcard user/w/ntdll/Rtl/*.inc)
 MSVCRT_PARTS      := $(wildcard user/w/msvcrt/*.inc)
 CMD_PARTS         := $(wildcard user/w/cmd/*.inc)
@@ -140,7 +140,7 @@ OLEAUT32   := $(BUILD)/oleaut32.dll
 ODBC32     := $(BUILD)/odbc32.dll
 PROPSYS    := $(BUILD)/propsys.dll
 MSFTEDIT   := $(BUILD)/msftedit.dll
-SHELL_SERVICES := $(addprefix $(BUILD)/,dwmapi.dll powrprof.dll slc.dll sndvolsso.dll winsta.dll)
+SHELL_SERVICES := $(addprefix $(BUILD)/,dwmapi.dll powrprof.dll slc.dll sndvolsso.dll winsta.dll setupapi.dll)
 RPCRT4     := $(BUILD)/rpcrt4.dll
 WINMM      := $(BUILD)/winmm.dll
 WINDOWSCODECS := $(BUILD)/windowscodecs.dll
@@ -186,7 +186,13 @@ WINDOWS3_FILES := $(shell find user/d/windows3 -type f -print | sort)
 WINDOWS3_DIRS := $(shell find user/d/windows3 -mindepth 1 -type d -print | sort)
 WINDOWS3_NAMES := $(notdir $(WINDOWS3_FILES))
 WINDOWS7_FILES := $(sort $(wildcard user/w/windows7/*.exe user/w/windows7/*.dll user/w/windows7/*.mui))
-DWM_FILES := dwm.exe dwmcore.dll dwmredir.dll udwm.dll dxgi.dll d3d10_1.dll d3d10_1core.dll avrt.dll
+ifeq ($(filter %/cmd.exe,$(WINDOWS7_FILES)),)
+WINDOWS7_FILES += $(wildcard $(BUILD)/cmd7-deps/cmd.exe $(BUILD)/cmd7-deps/winbrand.dll)
+endif
+ifneq ($(filter %/dwm.exe,$(WINDOWS7_FILES))$(wildcard $(BUILD)/dwm-deps/dwm.exe),)
+WINDOWS7_FILES += $(BUILD)/uxsms.exe
+endif
+DWM_FILES := dwm.exe dwmcore.dll dwmredir.dll udwm.dll dxgi.dll d3d10_1.dll d3d10_1core.dll avrt.dll d3d10level9.dll
 WINDOWS7_FILES += $(wildcard $(addprefix $(BUILD)/dwm-deps/,$(DWM_FILES)))
 EXPLORER_DLL_NAMES := dui70.dll duser.dll explorerframe.dll
 WINDOWS7_FILES += $(wildcard $(addprefix $(BUILD)/explorer-deps/,$(EXPLORER_DLL_NAMES)))
@@ -333,7 +339,8 @@ $(BUILD)/kernel/io/BlockCache.c.o: kernel/io/BlockCache.c .FORCE
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/kernel/ke/Syscall.c.o: $(WIN32K_USER_PARTS)
+$(BUILD)/kernel/ps/Psobj.c.o: kernel/ps/PortMessages.inc kernel/ps/GraphicsMutex.inc
+$(BUILD)/kernel/ke/Syscall.c.o: $(WIN32K_USER_PARTS) kernel/mm/Sections.inc kernel/mm/GraphicsShare.inc
 $(BUILD)/kernel/win32k/Gdiobj.c.o: $(WIN32K_GDI_PARTS)
 $(BUILD)/kernel/ldr/Pe.c.o: $(LDR_PARTS)
 
@@ -371,13 +378,14 @@ $(BUILD)/%.asm.o: %.asm
 # Each user DLL gets a distinct preferred base so the loader (which loads at the
 # preferred base) never has two images collide. Ntdllrtl.c provides the C side
 # (Rtl heap, critical sections, string helpers) real binaries import.
-$(NTDLL): user/w/ntdll/Ntdll.asm user/w/ntdll/Ntdll.def user/w/ntdll/Ntdllrtl.c $(NTDLLRTL_PARTS)
+$(NTDLL): user/w/ntdll/Ntdll.asm user/w/ntdll/Ntdll.def user/w/ntdll/Ntdllrtl.c $(NTDLLRTL_PARTS) kernel/rtl/Print.c kernel/include/abi/ConsoleHost.h
 	@mkdir -p $(BUILD)
 	$(NASM) -f win64 user/w/ntdll/Ntdll.asm -o $(BUILD)/ntdll.obj
 	$(CLANGWIN) -c user/w/ntdll/Ntdllrtl.c -o $(BUILD)/ntdllrtl.obj
+	$(CLANGWIN) -Ikernel/include -c kernel/rtl/Print.c -o $(BUILD)/ntdllprint.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x180000000 \
 	           /def:user/w/ntdll/Ntdll.def /out:$(NTDLL) /implib:$(NTDLLLIB) \
-	           $(BUILD)/ntdll.obj $(BUILD)/ntdllrtl.obj
+	           $(BUILD)/ntdll.obj $(BUILD)/ntdllrtl.obj $(BUILD)/ntdllprint.obj
 	@echo "  DLL   $(NTDLL)"
 
 # kernel32.dll: the Win32 subsystem library, built from C over ntdll.
@@ -390,6 +398,14 @@ $(KERNEL32): user/w/kernel32/Kernel32.c user/w/kernel32/Kernel32Process.c $(KERN
 	           /export:RtlCaptureContext=ntdll.RtlCaptureContext \
 	           /export:RtlLookupFunctionEntry=ntdll.RtlLookupFunctionEntry \
 	           /export:RtlVirtualUnwind=ntdll.RtlVirtualUnwind \
+	           /export:RegCreateKeyExW=advapi32.RegCreateKeyExW \
+	           /export:RegGetValueW=advapi32.RegGetValueW \
+	           /export:RegSetValueExW=advapi32.RegSetValueExW \
+	           /export:RegOpenKeyExW=advapi32.RegOpenKeyExW \
+	           /export:RegQueryValueExW=advapi32.RegQueryValueExW \
+	           /export:RegCloseKey=advapi32.RegCloseKey \
+	           /export:RegDeleteKeyExW=advapi32.RegDeleteKeyExW \
+	           /export:RegDeleteValueW=advapi32.RegDeleteValueW \
 	           /export:RegOpenKeyExA=advapi32.RegOpenKeyExA \
 	           /export:RegQueryValueExA=advapi32.RegQueryValueExA \
 	           /export:RegQueryInfoKeyW=advapi32.RegQueryInfoKeyW \
@@ -397,7 +413,7 @@ $(KERNEL32): user/w/kernel32/Kernel32.c user/w/kernel32/Kernel32Process.c $(KERN
 	@echo "  DLL   $(KERNEL32)"
 
 # advapi32.dll: the registry Reg* API (C), built over ntdll's Nt*Key services.
-$(ADVAPI32): user/w/advapi32/Advapi32.c user/w/advapi32/AdvapiSid.inc user/w/advapi32/AdvapiToken.inc user/w/advapi32/AdvapiRegistryEnum.inc user/w/advapi32/AdvapiService.inc user/w/advapi32/AdvapiSecurityDescriptor.inc user/w/advapi32/AdvapiLsa.inc user/w/advapi32/AdvapiCrypto.inc $(NTDLL) $(KERNEL32)
+$(ADVAPI32): user/w/advapi32/Advapi32.c user/w/advapi32/AdvapiSid.inc user/w/advapi32/AdvapiToken.inc user/w/advapi32/AdvapiRegistryEnum.inc user/w/advapi32/AdvapiService.inc user/w/advapi32/AdvapiSecurityDescriptor.inc user/w/advapi32/AdvapiLsa.inc user/w/advapi32/AdvapiCrypto.inc $(NTDLL) $(KERNEL32) user/w/advapi32/AdvapiEventLog.inc
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/advapi32/Advapi32.c -o $(BUILD)/advapi32.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x1D0000000 \
@@ -438,6 +454,16 @@ $(CRT0): user/w/crt/Crt0.c
 
 # cmd.exe is a normal user-mode PE. Like Windows cmd.exe, filesystem and shell
 # syntax commands are built into the command processor rather than the kernel.
+$(INITRD): $(BUILD)/conhost.exe
+$(KERNEL32): kernel/include/abi/ConsoleHost.h
+$(BUILD)/conhost.exe: user/w/conhost/Conhost.c kernel/include/abi/ConsoleHost.h $(KERNEL32) $(NTDLL) $(USER32) $(GDI32)
+	$(CLANGWIN) -Iuser/w/user32 -Iuser/w/gdi32 -c $< -o $(BUILD)/conhost.obj
+	$(LLDLINK) /entry:start /subsystem:windows /nodefaultlib /out:$@ $(BUILD)/conhost.obj $(KERNEL32LIB) $(NTDLLLIB) $(USER32LIB) $(GDI32LIB)
+
+$(BUILD)/uxsms.exe: user/w/uxsms/UxSms.c $(KERNEL32) $(NTDLL)
+	$(CLANGWIN) -c $< -o $(BUILD)/uxsms.obj
+	$(LLDLINK) /entry:start /subsystem:windows /nodefaultlib /out:$@ $(BUILD)/uxsms.obj $(KERNEL32LIB) $(NTDLLLIB)
+
 $(CMD): user/w/cmd/Cmd.c $(CMD_PARTS) $(CRT0) $(KERNEL32) $(NTDLL)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -c user/w/cmd/Cmd.c -o $(BUILD)/cmd.obj
@@ -452,6 +478,17 @@ $(GDI32): user/w/gdi32/Gdi32.c user/w/gdi32/Gdi32.h $(GDI32_PARTS) $(NTDLL)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -DSV_GDI32_BUILD -Iuser/w/gdi32 -c user/w/gdi32/Gdi32.c -o $(BUILD)/gdi32.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x230000000 \
+	           /export:DwmHLsurfSetPresentFlags,@1001,NONAME \
+	           /export:DwmHLSurfSetSignalOnDirty,@1000,NONAME \
+	           /export:DwmHLsurfSetUpdatedId,@1002,NONAME \
+	           /export:DwmGetSurfaceData,@1003,NONAME \
+	           /export:DwmGetRedirectionStyle,@1006,NONAME \
+	           /export:DwmGetNotificationTokens,@1011,NONAME \
+	           /export:DrvQueryAdapterPopulationUniqueness,@1004,NONAME \
+	           /export:DwmQueryCompositionId,@1005,NONAME \
+	           /export:DwmHLSurfGetDirtyRgn,@1007,NONAME \
+	           /export:DwmHLSurfOpenCompositorRef,@1009,NONAME \
+	           /export:DwmHLSurfCloseCompositorRef,@1010,NONAME \
 	           /out:$@ /implib:$(GDI32LIB) $(BUILD)/gdi32.obj $(NTDLLLIB)
 	@echo "  DLL   $@"
 
@@ -585,6 +622,8 @@ $(MSFTEDIT): user/w/msftedit/Msftedit.c user/w/msftedit/Msftedit.def
 
 $(BUILD)/dwmapi.dll: user/w/dwmapi/dwmapi.def $(USER32)
 $(BUILD)/dwmapi.dll: SERVICE_FLAGS := /def:user/w/dwmapi/dwmapi.def /base:0x380000000
+$(BUILD)/setupapi.dll: SERVICE_FLAGS := /base:0x385000000
+$(BUILD)/setupapi.dll: user/w/setupapi/setupapi.c user/w/include/SvDisplay.h kernel/include/abi/DisplayIdentity.h
 $(BUILD)/powrprof.dll: SERVICE_FLAGS := /base:0x381000000
 $(BUILD)/winsta.dll: SERVICE_FLAGS := /base:0x384000000
 $(BUILD)/winsta.dll: user/w/winsta/winsta.c $(USER32)
@@ -642,16 +681,17 @@ $(BUILD)/control_%.obj: user/w/user32/controls/%.c $(CONTROL_HEADERS) user/w/use
 # and LoadStringW are exported as forwarders to kernel32, which owns the loader
 # and resource metadata -- the same split Windows uses between user32 and
 # kernelbase, and the reason no module list is duplicated here.
-$(USER32): user/w/user32/User32.c user/w/user32/User32.h $(USER32_PARTS) $(CONTROL_SRC) $(CONTROL_HEADERS) $(CONTROL_OBJ) $(UXTHEME) $(GDI32) $(NTDLL) $(KERNEL32)
+$(USER32): user/w/user32/User32.c user/w/user32/User32.h $(USER32_PARTS) $(ADVAPI32) $(CONTROL_SRC) $(CONTROL_HEADERS) $(CONTROL_OBJ) $(UXTHEME) $(GDI32) $(NTDLL) $(KERNEL32)
 	@mkdir -p $(BUILD)
 	$(CLANGWIN) -DSV_USER32_BUILD $(NOTEPAD_INC) -c user/w/user32/User32.c -o $(BUILD)/user32.obj
 	$(LLDLINK) /dll /noentry /machine:x64 /nodefaultlib /base:0x220000000 \
 	           /out:$@ /implib:$(USER32LIB) \
+	           /export:DwmGetDxRgn,@1553,NONAME \
 	           /export:GetModuleHandleW=kernel32.GetModuleHandleW \
 	           /export:LoadStringW=kernel32.LoadStringW \
 	           /export:RegisterWindowMessageW=kernel32.RegisterWindowMessageW \
 	           /export:RegisterClipboardFormatW=kernel32.RegisterWindowMessageW \
-	           $(BUILD)/user32.obj $(CONTROL_OBJ) $(UXTHEMELIB) $(GDI32LIB) $(KERNEL32LIB) $(NTDLLLIB)
+	           $(BUILD)/user32.obj $(CONTROL_OBJ) $(ADVAPI32LIB) $(UXTHEMELIB) $(GDI32LIB) $(KERNEL32LIB) $(NTDLLLIB)
 	@echo "  DLL   $@"
 
 # Stateless console commands are separate programs. One implementation is
@@ -742,6 +782,7 @@ $(INITRD): Makefile tools/DesktopLinks.py $(DOS_IMAGE_CONFIG) $(DOS_BOOT_IMAGE) 
 	mcopy -i $(INITRD) $(IPHLPAPI) ::WINDOWS/SYSTEM32/IPHLPAPI.DLL
 	for dll in $(TASK_SERVICES); do mcopy -i $(INITRD) "$$dll" ::WINDOWS/SYSTEM32/; done
 	mcopy -i $(INITRD) $(COMMAND_BINS) ::WINDOWS/SYSTEM32/
+	mcopy -i $(INITRD) $(BUILD)/conhost.exe ::WINDOWS/SYSTEM32/CONHOST.EXE
 	mcopy -i $(INITRD) $(SVINDOWSBOX) ::WINDOWS/SYSTEM32/SVINDOWSBOX.EXE
 	# Keep each Windows release together; root batch files are launchers.
 	mmd -i $(INITRD) ::WINDOWS1 ::WINDOWS3 ::WINDOWS7
@@ -920,8 +961,20 @@ run-gui: all
 # test. The test result is printed to the serial console during boot.
 run-net: run-gui
 
+# Keep separately downloaded Windows runtime files across normal rebuilds.
 clean:
-	rm -rf $(BUILD)
+	find $(BUILD) -mindepth 1 -maxdepth 1 ! -name dwm-deps ! -name explorer-deps ! -name cmd7-deps -exec rm -rf -- {} + 2>/dev/null || test ! -d $(BUILD)
+
+.PHONY: dwm-image
+dwm-image:
+	python3 tools/FetchDwm.py
+	$(MAKE) all
+
+.PHONY: block-cache-check
+block-cache-check:
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -O1 -g -fsanitize=address,undefined -pthread -Ikernel/include tools/checks/BlockCacheChecks.c -o $(BUILD)/BlockCacheChecks
+	$(BUILD)/BlockCacheChecks
 
 # Host checks execute the actual USER menu model and native USER/GDI code.
 .PHONY: user-menu-check win32k-check crt-wide-conversion-check shell-path-check ip-helper-check elapsed-time-check shell-command-line-check pe-loader-check thread-exit-check process-terminate-check icon-dib-check
@@ -964,6 +1017,15 @@ ip-helper-check:
 explorer-launch-check: $(ISO)
 	python3 tools/ExplorerLaunch.py
 
+.PHONY: d3d-device-check
+d3d-device-check: $(ISO) $(BUILD)/DXTEST.EXE
+	python3 tools/ShellDesktopSmoke.py --d3d
+
+$(BUILD)/DXTEST.EXE: tools/checks/D3DDeviceGuest.c $(KERNEL32) $(NTDLL)
+	$(CLANGWIN) -c $< -o $(BUILD)/dx-test.obj
+	$(LLDLINK) /entry:start /subsystem:console /nodefaultlib /out:$@ \
+	           $(BUILD)/dx-test.obj $(KERNEL32LIB) $(NTDLLLIB)
+
 .PHONY: shell-desktop-check
 shell-desktop-check: $(ISO) shell-desktop-guest
 	python3 tools/ShellDesktopSmoke.py
@@ -993,8 +1055,9 @@ user-menu-check:
 # vector constants, which prevents dead-section removal in this host harness.
 win32k-check:
 	mkdir -p $(BUILD)
-	cc -O2 -g -fno-tree-slp-vectorize -ffunction-sections -fdata-sections -Wno-multichar -idirafter kernel/include -Ikernel/net/lwip -I$(LWIP_ROOT)/include tools/checks/Win32kChecks.c -Wl,--gc-sections -o $(BUILD)/Win32kChecks
-	$(BUILD)/Win32kChecks
+	cc -O2 -g -fno-tree-slp-vectorize -ffunction-sections -fdata-sections -Wno-multichar -idirafter kernel/include -Ikernel/net/lwip -I$(LWIP_ROOT)/include -pthread tools/checks/Win32kChecks.c -Wl,--gc-sections -o $(BUILD)/Win32kChecks
+	# The callback fixture uses one memfd per emulated physical page.
+	ulimit -Sn "$$(ulimit -Hn)" && $(BUILD)/Win32kChecks
 
 .PHONY: common-controls-check
 common-controls-check:

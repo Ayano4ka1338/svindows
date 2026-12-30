@@ -728,11 +728,6 @@ static UINT64 NtUserSystemParametersInfo(UINT64 *a)
     return 0;
 }
 
-static UINT64 NtUserFindWindowEx(UINT64 *a)
-{
-    /* Empty window tree: no matching HWND. */
-    return 0;
-}
 
 static UINT64 NtUserEnableMouseInPointer(UINT64 *a)
 {

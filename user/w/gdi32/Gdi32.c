@@ -202,7 +202,7 @@ typedef struct {
     UINT ColorCount, DibStride;
     WORD DibBitsPixel;
     BOOL DibTopDown;
-    BOOL DibSection;
+    BOOL DibSection, BorrowedBits;
     DWORD DibCompression, DibImageSize, DibColorsUsed, DibColorsImportant;
 } BITMAP_DIMENSIONS;
 /* Match the kernel's GDI_MAX_OBJECTS. Index by slot, but match the complete
@@ -1215,8 +1215,8 @@ GDI32_API BOOL DeleteObject(HGDIOBJ object)
         return FALSE;
     BITMAP_DIMENSIONS *entry = bitmap_dimensions((HBITMAP)object);
     if (entry) {
-        if (entry->Bits) {
-            void *base = entry->Bits;
+        if (entry->BorrowedBits ? entry->RgbBits != NULL : entry->Bits != NULL) {
+            void *base = entry->BorrowedBits ? entry->RgbBits : entry->Bits;
             ULONGLONG size = 0;
             (void)NtFreeVirtualMemory((HANDLE)(ULONGLONG)-1, &base, &size, 0x8000);
         }
@@ -1327,3 +1327,60 @@ GDI32_API UINT GetSystemPaletteEntries(HDC dc, UINT start, UINT count,
 __declspec(dllexport) int SvGdiDrawTextW(HDC dc, const WCHAR *text,
                                          int count, LPRECT rect, UINT format)
 { return DrawTextW(dc, text, count, rect, format); }
+
+__declspec(dllimport) UINT64 SvNtGdiRedirectedSurface(HANDLE, DWORD, UINT64, DWORD *);
+
+DWORD DwmQueryCompositionId(void)
+{ return (DWORD)SvNtGdiRedirectedSurface(NULL, 0, 0, NULL); }
+
+BOOL DwmHLsurfSetPresentFlags(HANDLE surface, DWORD flags)
+{ return SvNtGdiRedirectedSurface(surface, 1, flags, NULL) != 0; }
+
+BOOL DwmHLSurfOpenCompositorRef(HANDLE surface)
+{ return SvNtGdiRedirectedSurface(surface, 7, 0, NULL) != 0; }
+
+BOOL DwmHLSurfCloseCompositorRef(HANDLE surface)
+{ return SvNtGdiRedirectedSurface(surface, 8, 0, NULL) != 0; }
+
+BOOL DwmHLSurfGetDirtyRgn(HANDLE surface, UINT64 update, HRGN *dirty, HRGN *scroll, DWORD *flags)
+{
+    DWORD data[5];
+    HRGN region = dirty ? CreateRectRgn(0, 0, 0, 0) : NULL;
+    if (dirty && !region) return FALSE;
+    if (!SvNtGdiRedirectedSurface(surface, 4, update, data)) {
+        if (region) DeleteObject(region);
+        return FALSE;
+    }
+    if (region) {
+        if (data[2] && data[3]) SetRectRgn(region, data[0], data[1], data[2], data[3]);
+        else { DeleteObject(region); region = NULL; }
+        *dirty = region;
+    }
+    if (scroll) *scroll = NULL;
+    if (flags) *flags = data[4];
+    return TRUE;
+}
+
+GDI32_API BOOL RectInRegion(HRGN region, const RECT *rect)
+{
+    SV_REGION *r = sv_region(region);
+    if (!r || !rect || rect->right <= rect->left || rect->bottom <= rect->top) return FALSE;
+    DWORD count = r->SpanCount ? r->SpanCount : 1;
+    const RECT *spans = r->SpanCount ? r->Spans : &r->Bounds;
+    for (DWORD i = 0; i < count; ++i) {
+        const RECT *s = &spans[i];
+        if (s->right > s->left && s->bottom > s->top &&
+            rect->left < s->right && rect->right > s->left &&
+            rect->top < s->bottom && rect->bottom > s->top) return TRUE;
+    }
+    return FALSE;
+}
+
+GDI32_API BOOL PtInRegion(HRGN region, int x, int y)
+{
+    if (x == 0x7fffffff || y == 0x7fffffff) return FALSE;
+    RECT point = {x, y, x + 1, y + 1};
+    return RectInRegion(region, &point);
+}
+
+#include "GdiDisplay.inc"

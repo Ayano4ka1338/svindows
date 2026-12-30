@@ -72,6 +72,13 @@ USER32_API BOOL ImmDestroyContext(HANDLE handle)
     return TRUE;
 }
 
+__declspec(dllimport) BOOL SvNtUserImeDisabled(DWORD thread, BOOL disable);
+
+USER32_API BOOL ImmDisableIME(DWORD thread)
+{
+    return SvNtUserImeDisabled(thread, TRUE);
+}
+
 USER32_API HANDLE ImmGetContext(HWND window)
 {
     DWORD thread = GetCurrentThreadId();
@@ -79,6 +86,7 @@ USER32_API HANDLE ImmGetContext(HWND window)
     SV_USER_WINDOW_STATE *state = sv_user_state(window);
     if (!state) return NULL;
     if (!state->InputAssigned) {
+        if (SvNtUserImeDisabled(0, FALSE)) return NULL;
         SV_INPUT_CONTEXT *ctx = NULL;
         for (unsigned i = 0; i < SV_USER_WINDOWS; ++i)
             if (input_contexts[i].thread == thread && input_contexts[i].implicit) {

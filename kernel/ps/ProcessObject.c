@@ -6,6 +6,8 @@
  * loader contexts are still system-wide transitional facilities.
  */
 #include <svindows/Ps.h>
+#include <nt/Pe.h>
+#include <abi/ConsoleHost.h>
 #include <svindows/AddressSpace.h>
 #include <svindows/Mm.h>
 #include <svindows/Ldr.h>
@@ -104,6 +106,7 @@ static void delete_process(POBJECT raw)
     if (object->GlobalEntry.Flink != &object->GlobalEntry)
         RemoveEntryList(&object->GlobalEntry);
     KeReleaseSpinLock(&g_process_list_lock, old_irql);
+    PsReleaseSessionPort(&object->Process);
     PsJobProcessExited(&object->Process);
     W32kCleanupProcessUser(&object->Process);
     W32kCleanupProcessGdi(&object->Process);
@@ -403,6 +406,28 @@ static NTSTATUS build_pe_user_environment(PKPROCESS process, const char *name,
     *(UINT16 *)(params + 0x3a) = 260 * sizeof(UINT16);
     *(void **)(params + 0x40) = cwdw;
     peb->ProcessParameters = params;
+    /* Attach the console before the initial thread can run TLS callbacks. */
+    enum { DETACHED_PROCESS = 8, CREATE_NEW_CONSOLE = 16, CREATE_NO_WINDOW = 0x08000000 };
+    const IMAGE_DOS_HEADER *image = (const IMAGE_DOS_HEADER *)image_base;
+    const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)(image_base + image->e_lfanew);
+    UINT16 subsystem = nt->OptionalHeader.Subsystem;
+    process->GuiSubsystem = subsystem == 2;
+    PKTHREAD creator = KeGetCurrentThread();
+    PKPROCESS parent = creator ? creator->Process : NULL;
+    if (subsystem == 3 && parent && parent != process) {
+        UINT32 flags = process->CreationFlags;
+        BOOLEAN hidden = (flags & CREATE_NO_WINDOW) && !(flags & CREATE_NEW_CONSOLE);
+        BOOLEAN create = hidden || (flags & CREATE_NEW_CONSOLE) ||
+                         (parent->GuiSubsystem && !parent->ConsoleHandle);
+        if (flags & DETACHED_PROCESS) {
+            *(UINT32 *)(params + 0x18) = CON_DETACHED;
+        } else if (create || parent->ConsoleHandle) {
+            NTSTATUS status = IoAttachProcessConsole(process, parent, create, imagew, image_n);
+            if (!NT_SUCCESS(status)) return status;
+            *(HANDLE *)(params + 0x10) = process->ConsoleHandle;
+            if (create && !hidden) *(UINT32 *)(params + 0x18) = CON_START_HOST;
+        }
+    }
     *(HANDLE *)(params + 0x20) = process->StandardInput;
     *(HANDLE *)(params + 0x28) = process->StandardOutput;
     *(HANDLE *)(params + 0x30) = process->StandardError;
@@ -779,7 +804,7 @@ static NTSTATUS create_process_captured(const char *filename,
                                         HANDLE std_input, HANDLE std_output,
                                         HANDLE std_error,
                                         const char *const *environment,
-                                        UINT32 environment_count)
+                                        UINT32 environment_count, UINT32 creation_flags)
 {
     BOOLEAN user_request = KeGetCurrentThread() && KeGetCurrentThread()->UserMode;
     BOOLEAN trace = SVINDOWS_EXEC_TRACE && user_request;
@@ -797,6 +822,7 @@ static NTSTATUS create_process_captured(const char *filename,
     InitializeListHead(&object->Header.WaitListHead);
     object->Process.ProcessId = __sync_fetch_and_add(&g_next_process_id, 4);
     PKTHREAD creator = KeGetCurrentThread();
+    object->Process.CreationFlags = creation_flags;
     object->Process.ParentProcessId =
         creator && creator->Process ? creator->Process->ProcessId : 0;
     object->Process.SecurityUserRid =
@@ -969,6 +995,10 @@ static NTSTATUS create_process_captured(const char *filename,
         LdrResetProcessContext();
         UINT64 entry, base, argument;
         status = LdrLoadExecutable(filename, &entry, &base, &argument);
+        if (!NT_SUCCESS(status))
+            KeLog("[ps]   image load failed '%s' status=0x%08x CR3=%p expected=%p\n",
+                  filename,(unsigned)status,(void *)MmGetCurrentAddressSpace(),
+                  (void *)object->Process.DirectoryTableBase);
         if (NT_SUCCESS(status)) {
             if (trace) PsTraceProcessLaunch("5 environment and thread", NULL);
             status = build_environment(object, command, base, entry, argument,
@@ -1155,7 +1185,7 @@ NTSTATUS PsCreateInitialProcess(const char *application,
                                 const char *command_line)
 {
     return create_process_captured(application, command_line, NULL, NULL,
-                                   NULL, NULL, NULL, NULL, NULL, 0);
+                                   NULL, NULL, NULL, NULL, NULL, 0, 0);
 }
 
 NTSTATUS PsCreateLinuxSpawn(PKPROCESS creator, const char *image,
@@ -1174,7 +1204,7 @@ NTSTATUS PsCreateLinuxSpawn(PKPROCESS creator, const char *image,
                                    process_handle, process_id,
                                    standard_input, standard_output,
                                    standard_error, environment,
-                                   environment_count);
+                                   environment_count, 0);
 }
 
 UINT64 NtCreateUserProcessSimple(UINT64 *a)
@@ -1228,5 +1258,5 @@ UINT64 NtCreateUserProcessSimple(UINT64 *a)
                                            (HANDLE)a[4], (HANDLE)a[5],
                                            (HANDLE)a[6],
                                            a[8] ? environment : NULL,
-                                           environment_count);
+                                           environment_count, (UINT32)a[9]);
 }

@@ -214,6 +214,7 @@ BOOLEAN RtlValidateHeap(HANDLE heap, ULONG flags, void *ptr)
 /* Critical sections: recursive spin locks keyed by the thread id.     */
 /* ------------------------------------------------------------------ */
 
+#include "Console.inc"
 #include "CriticalSections.inc"
 
 /* ------------------------------------------------------------------ */

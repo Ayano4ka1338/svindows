@@ -38,6 +38,7 @@ typedef struct _OBJECT_TYPE {
     ULONG            TotalHandles;
     SIZE_T           DefaultBodySize; /* informational */
     OB_DELETE_METHOD DeleteProcedure; /* may be NULL */
+    OB_DELETE_METHOD LastHandleClosed; /* wake blocked users before final dereference */
     BOOLEAN          UnlinkNameOnLastHandle;
 } OBJECT_TYPE, *POBJECT_TYPE;
 

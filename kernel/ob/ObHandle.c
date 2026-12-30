@@ -91,6 +91,8 @@ static void release_handle_entry(POB_HANDLE_TABLE table, HANDLE_ENTRY *entry)
     LONG handles = InterlockedDecrement(&header->HandleCount);
     if (header->Type->TotalHandles)
         header->Type->TotalHandles--;
+    if (!handles && header->Type->LastHandleClosed)
+        header->Type->LastHandleClosed(object);
     if (handles == 0 && header->Type->UnlinkNameOnLastHandle)
         ObRemoveObjectName(object);
     ObDereferenceObject(object);

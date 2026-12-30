@@ -312,3 +312,20 @@ UINT64 NtGdiGetCurrentDpiInfo(UINT64 *a)
 {
     return 0;
 }
+
+UINT64 SvNtGdiRendering(UINT64 *a)
+{
+    UINT64 irq = KiIrqSave(), result = 0;
+    W32K_DC *dc = dc_from_handle(a[0]);
+    UINT64 tid = KeGetCurrentThread()->ThreadId;
+    if (dc && a[1] && !dc->RenderingThread) {
+        dc->RenderingThread = tid;
+        result = 1;
+    } else if (dc && !a[1] && dc->RenderingThread == tid) {
+        dc->RenderingThread = 0;
+        result = dc->Dirty ? 2 : 1;
+        dc_present(dc);
+    }
+    KiIrqRestore(irq);
+    return result;
+}

@@ -1,3 +1,4 @@
+#include <abi/ConsoleHost.h>
 /*
  * io/File.c - File objects and the handle-based file services.
  *
@@ -123,7 +124,7 @@ static NTSTATUS io_read_handle_kernel(HANDLE handle, void *buffer,
     FILE_OBJECT *file = (FILE_OBJECT *)object;
     SIZE_T n = 0;
     if (file->Kind == FileKindConsole)
-        n = wait ? ConRead(buffer, length) : ConTryRead(buffer, length);
+        n = ConScreenRead(file->CharContext, buffer, length, wait);
     else if (file->Kind == FileKindCharDevice && file->CharOps) {
         if (wait && file->CharOps->Read)
             n = file->CharOps->Read(file->CharContext, buffer, length);
@@ -177,7 +178,7 @@ NTSTATUS IoHandleInputAvailableKernel(HANDLE handle, BOOLEAN *available)
     if (!NT_SUCCESS(status)) return status;
     FILE_OBJECT *file = (FILE_OBJECT *)object;
     if (file->Kind == FileKindConsole)
-        *available = ConInputAvailable();
+        *available = ConScreenAvailable(file->CharContext);
     else if (file->Kind == FileKindCharDevice && file->CharOps &&
              file->CharOps->InputAvailable)
         *available = file->CharOps->InputAvailable(file->CharContext);
@@ -201,7 +202,7 @@ NTSTATUS IoFlushInputHandleKernel(HANDLE handle)
 
     FILE_OBJECT *file = (FILE_OBJECT *)object;
     if (file->Kind == FileKindConsole) {
-        ConFlushInput();
+        ConScreenFlush(file->CharContext);
     } else if (file->Kind == FileKindCharDevice && file->CharOps &&
                file->CharOps->TryRead) {
         UINT8 discard[64];
@@ -231,7 +232,7 @@ NTSTATUS IoWriteHandleKernel(HANDLE handle, const void *buffer, SIZE_T length,
     if (!NT_SUCCESS(status)) return status;
     FILE_OBJECT *file = (FILE_OBJECT *)object;
     SIZE_T n = 0;
-    if (file->Kind == FileKindConsole) n = ConWrite(buffer, length);
+    if (file->Kind == FileKindConsole) n = ConScreenWrite(file->CharContext, buffer, length);
     else if (file->Kind == FileKindCharDevice && file->CharOps &&
              file->CharOps->Write)
         n = file->CharOps->Write(file->CharContext, buffer, length);
@@ -672,6 +673,47 @@ void IoPrepareFileForWindows(HANDLE handle)
     ObDereferenceObject(object);
 }
 
+/* Console attachment is independent of STARTF_USESTDHANDLES. Each stream
+ * owns a separate handle so closing stdout never detaches the client. */
+NTSTATUS IoAttachProcessConsole(PKPROCESS process, PKPROCESS parent,
+                                BOOLEAN create, const UINT16 *title, UINT32 length)
+{
+    POBJECT object;
+    NTSTATUS status;
+    if (create) {
+        status = ObCreateObject(g_file_type, sizeof(FILE_OBJECT), &object);
+        if (!NT_SUCCESS(status)) return status;
+        FILE_OBJECT *file = (FILE_OBJECT *)object;
+        file->Kind = FileKindConsole;
+        file->Access = GENERIC_ALL;
+        file->CharContext = ConCreateScreen();
+        if (!file->CharContext) {
+            ObDereferenceObject(object);
+            return STATUS_NO_MEMORY;
+        }
+        ConScreenControl(file->CharContext, ConsoleControlSetTitle,
+                         (UINT64)title, length, 0, NULL);
+    } else {
+        if (!parent || !parent->ConsoleHandle) return STATUS_INVALID_HANDLE;
+        status = ObReferenceObjectByHandleInTable(parent->HandleTable,
+            parent->ConsoleHandle, 0, g_file_type, &object, NULL);
+        if (!NT_SUCCESS(status)) return status;
+        if (((FILE_OBJECT *)object)->Kind != FileKindConsole) {
+            ObDereferenceObject(object);
+            return STATUS_INVALID_HANDLE;
+        }
+    }
+    HANDLE *slots[] = {&process->ConsoleHandle, &process->StandardInput,
+                       &process->StandardOutput, &process->StandardError};
+    for (unsigned i = 0; i < 4; ++i) {
+        if (*slots[i]) continue;
+        status = ObCreateHandleInTable(process->HandleTable, object, GENERIC_ALL, slots[i]);
+        if (!NT_SUCCESS(status)) break;
+    }
+    ObDereferenceObject(object);
+    return status;
+}
+
 NTSTATUS IoOpenConsoleKernel(HANDLE *out)
 {
     if (!out) return STATUS_INVALID_PARAMETER;
@@ -718,6 +760,10 @@ static void IopFileDelete(POBJECT object)
     if (f->CompletionPort) {
         ObDereferenceObject(f->CompletionPort);
         f->CompletionPort = NULL;
+    }
+    if (f->Kind == FileKindConsole && f->CharContext) {
+        ConDeleteScreen(f->CharContext);
+        return;
     }
     BOOLEAN disk_backed = f->Kind == FileKindDisk ||
                           f->Kind == FileKindDirectory;
@@ -1022,7 +1068,22 @@ UINT64 NtReadFile(UINT64 *a)
     FILE_OBJECT *f = (FILE_OBJECT *)obj;
     UINT64 n = 0;
     if (f->Kind == FileKindConsole) {
-        n = ConRead(buffer, length);
+        PKTHREAD thread = KeGetCurrentThread();
+        UINT64 irq = KiAcquireRawSpinLock(&thread->SynchronousIoLock);
+        KeInitializeEvent(&thread->SynchronousCancel, TRUE, FALSE);
+        thread->SynchronousIoStatus = (UINT64)iosb;
+        KiReleaseRawSpinLock(&thread->SynchronousIoLock, irq);
+        n = ConScreenRead(f->CharContext, buffer, length, TRUE);
+        irq = KiAcquireRawSpinLock(&thread->SynchronousIoLock);
+        thread->SynchronousIoStatus = 0;
+        BOOLEAN cancelled = thread->SynchronousCancel.Header.SignalState != 0;
+        KiReleaseRawSpinLock(&thread->SynchronousIoLock, irq);
+        if (!n && cancelled) {
+            iosb->Status = (NTSTATUS)0xc0000120; /* STATUS_CANCELLED */
+            iosb->Information = 0;
+            ObDereferenceObject(obj);
+            return (UINT64)iosb->Status;
+        }
     } else if (f->Kind == FileKindProc && f->ProcData) {
         UINT64 position = explicit_offset ? offset : f->Position;
         if (position < f->ProcSize) {
@@ -1098,7 +1159,7 @@ UINT64 NtWriteFile(UINT64 *a)
         iosb->Information = 0;
         return (UINT64)STATUS_ACCESS_DENIED;
     } else if (f->Kind == FileKindConsole) {
-        n = ConWrite(buffer, length);
+        n = ConScreenWrite(f->CharContext, buffer, length);
     } else if (f->Kind == FileKindCharDevice && f->CharOps) {
         if (f->CharOps->Write)
             n = f->CharOps->Write(f->CharContext, buffer, length);
@@ -1821,6 +1882,18 @@ UINT64 NtConsoleControlSimple(UINT64 *a)
 
     if (result && !MmProbeForWrite((UINT64)result, sizeof(*result)))
         return (UINT64)STATUS_ACCESS_VIOLATION;
+    if (operation == CON_HOST_SNAPSHOT &&
+        !MmProbeForWrite(argument1, sizeof(CON_HOST_FRAME)))
+        return (UINT64)STATUS_ACCESS_VIOLATION;
+    if (operation == ConsoleControlScroll &&
+        !MmProbeForRead(argument1, sizeof(CONSOLE_SCROLL)))
+        return (UINT64)STATUS_ACCESS_VIOLATION;
+    if (operation == ConsoleControlSetTitle || operation == ConsoleControlGetTitle) {
+        if (a[3] > 32767) return (UINT64)STATUS_INVALID_PARAMETER;
+        if (a[3] && !(operation == ConsoleControlSetTitle ?
+            MmProbeForRead(argument1, a[3] * 2) : MmProbeForWrite(argument1, a[3] * 2)))
+            return (UINT64)STATUS_ACCESS_VIOLATION;
+    }
     if (operation == ConsoleControlGetScreenInfo &&
         !MmProbeForWrite(argument1, sizeof(CONSOLE_SCREEN_INFO)))
         return (UINT64)STATUS_ACCESS_VIOLATION;
@@ -1836,7 +1909,7 @@ UINT64 NtConsoleControlSimple(UINT64 *a)
     if (!NT_SUCCESS(status)) return (UINT64)status;
     FILE_OBJECT *file = (FILE_OBJECT *)object;
     if (file->Kind == FileKindConsole)
-        status = ConControl(operation, argument1, a[3], a[4], result);
+        status = ConScreenControl(file->CharContext, operation, argument1, a[3], a[4], result);
     else if (file->Kind == FileKindCharDevice && file->CharOps &&
              file->CharOps->ConsoleControl)
         status = file->CharOps->ConsoleControl(file->CharContext, operation,
@@ -1984,4 +2057,39 @@ UINT64 NtFileSystemControlSimple(UINT64 *a)
     default:
         return (UINT64)STATUS_INVALID_PARAMETER;
     }
+}
+
+/* Synchronous filesystem requests on the FAT boot volume. */
+UINT64 NtFsControlFile(UINT64 *a)
+{
+    PIO_STATUS_BLOCK iosb = (PIO_STATUS_BLOCK)a[4];
+    if (!MmProbeForWrite(a[4], sizeof(*iosb))) return (UINT64)STATUS_ACCESS_VIOLATION;
+    POBJECT object;
+    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)a[0], 0, g_file_type, &object);
+    if (!NT_SUCCESS(status)) return (UINT64)status;
+    FILE_OBJECT *file = (FILE_OBJECT *)object;
+    UINT64 bytes = 0;
+    if (a[1] || a[2]) status = STATUS_NOT_SUPPORTED;
+    else if (file->Kind != FileKindDisk && file->Kind != FileKindDirectory)
+        status = (NTSTATUS)0xc0000010; /* STATUS_INVALID_DEVICE_REQUEST */
+    else switch ((UINT32)a[5]) {
+    case 0x9003c: /* FSCTL_GET_COMPRESSION */
+        if ((UINT32)a[9] < sizeof(UINT16)) status = STATUS_BUFFER_TOO_SMALL;
+        else if (!MmProbeForWrite(a[8], sizeof(UINT16))) status = STATUS_ACCESS_VIOLATION;
+        else {
+            *(UINT16 *)a[8] = 0; /* COMPRESSION_FORMAT_NONE */
+            bytes = sizeof(UINT16);
+        }
+        break;
+    case 0x900a8: /* FSCTL_GET_REPARSE_POINT */
+        status = (NTSTATUS)0xc0000275; /* STATUS_NOT_A_REPARSE_POINT */
+        break;
+    default:
+        status = (NTSTATUS)0xc0000010;
+        break;
+    }
+    ObDereferenceObject(object);
+    iosb->Information = bytes;
+    iosb->Status = status;
+    return (UINT64)status;
 }

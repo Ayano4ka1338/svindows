@@ -95,6 +95,9 @@ void *memcpy(void *dst, const void *src, SIZE_T n);
 #include "Rtl/Compat.inc"
 #include "Rtl/Exception.inc"
 #include "Rtl/ElapsedTime.inc"
+#include "Rtl/Debug.inc"
+#include "Rtl/GenericTable.inc"
+#include "Rtl/Bitmap.inc"
 
 /* Windows telemetry hook used by the inbox shell libraries. */
 ULONG WinSqmSetIfMaxDWORD(ULONG metric, ULONG value, ULONG flags)

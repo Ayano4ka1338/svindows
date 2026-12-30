@@ -529,6 +529,7 @@ static HANDLE nt_open_w(const WCHAR *name, DWORD access, DWORD share,
 #include "ThreadpoolCleanup.inc"
 #include "ComUser.inc"
 #include "ResourcesSystem.inc"
+#include "Version.inc"
 #include "ActCtx.inc"
 #include "Profile.inc"
 #include "MappingMisc.inc"
@@ -537,3 +538,5 @@ static HANDLE nt_open_w(const WCHAR *name, DWORD access, DWORD share,
 #include "ConsoleCompat.inc"
 #include "FileInformation.inc"
 #include "CopyFileEx.inc"
+
+#include "ProcessAttributes.inc"

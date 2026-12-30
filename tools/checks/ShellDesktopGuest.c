@@ -37,6 +37,27 @@ typedef unsigned long long bytes64;
 IMPORT BOOL GetDiskFreeSpaceW(const WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *);
 IMPORT BOOL GetDiskFreeSpaceExW(const WCHAR *, bytes64 *, bytes64 *, bytes64 *);
 
+static BOOL check_display(void)
+{
+    SV_DISPLAY_DEVICEW adapter, monitor;
+    SV_DEVMODEW mode;
+    adapter.cb = sizeof(adapter);
+    monitor.cb = sizeof(monitor);
+    mode.dmSize = sizeof(mode);
+    if (!EnumDisplayDevicesW(NULL, 0, &adapter, 0) || !(adapter.StateFlags & 4) ||
+        !EnumDisplayDevicesW(adapter.DeviceName, 0, &monitor, 0) ||
+        !(monitor.StateFlags & 1) || EnumDisplayDevicesW(NULL, 1, &adapter, 0))
+        return FALSE;
+    if (!EnumDisplaySettingsW(adapter.DeviceName, (DWORD)-1, &mode) ||
+        mode.dmPelsWidth != (DWORD)GetSystemMetrics(SM_CXSCREEN) ||
+        mode.dmPelsHeight != (DWORD)GetSystemMetrics(SM_CYSCREEN) ||
+        mode.dmBitsPerPel != 32 || EnumDisplaySettingsW(NULL, 1, &mode))
+        return FALSE;
+    adapter.cb = __builtin_offsetof(SV_DISPLAY_DEVICEW, StateFlags);
+    adapter.StateFlags = 0xabcdef;
+    return EnumDisplayDevicesW(NULL, 0, &adapter, 0) && adapter.StateFlags == 0xabcdef;
+}
+
 static BOOL check_volume(void)
 {
     DWORD sectors, bytes, free_count, count;
@@ -58,8 +79,23 @@ static LONG record_window(tray *self, HWND window) { registered = window; return
 static const methods table = {0,0,0,0,0,record_window};
 static const WCHAR deleted[] = L"C:\\gone.txt";
 
+IMPORT BOOL IsWindowInDestroy(HWND);
+static HWND destroy_target;
+static BOOL seen_destroy;
+static unsigned power_events;
 static LRESULT receive(HWND window, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == 2 && window == destroy_target)
+        seen_destroy = IsWindowInDestroy(window);
+    if (msg == 0x218 && wp == 0x8013 && lp) {
+        const DWORD *change = (const DWORD *)lp;
+        if (change[0] == 0x5d3e9a59 && change[4] == 4 && change[5] == 0)
+            power_events |= 1;
+        if (change[0] == 0x245d8541 && change[4] == 16 &&
+            change[5] == 0x381b4222 && change[8] == 0x2edf60b2)
+            power_events |= 2;
+        return TRUE;
+    }
     if (msg == WM_COMMAND && LOWORD(wp)==74 && HIWORD(wp)==BN_CLICKED) ++button_clicks;
     if (msg == 0x4e && lp) {
         struct { HWND sender; UINT_PTR id; UINT code; } *header = (void *)lp;
@@ -1707,8 +1743,978 @@ static BOOL check_folder_binding(void)
     return ok;
 }
 
+IMPORT LONG NtCreateWaitablePort(HANDLE *, void *, DWORD, DWORD, DWORD);
+IMPORT HANDLE CreateThread(void *, UINT_PTR, DWORD (*)(void *), void *, DWORD, DWORD *);
+IMPORT LONG NtRequestPort(HANDLE, void *);
+IMPORT LONG NtRequestWaitReplyPort(HANDLE, void *, void *);
+IMPORT LONG NtReplyPort(HANDLE, void *);
+IMPORT LONG NtReplyWaitReceivePort(HANDLE, void **, void *, void *);
+typedef struct {
+    WORD bytes, total, type, offset;
+    UINT_PTR process, thread;
+    DWORD id, padding;
+    UINT_PTR view;
+    DWORD value;
+} test_message;
+_Static_assert(__builtin_offsetof(test_message, value) == 40, "PORT_MESSAGE header");
+
+static volatile LONG request_status;
+static DWORD request_worker(void *port)
+{
+    test_message msg = {4,44}, reply;
+    msg.value = 41;
+    LONG status = NtRequestWaitReplyPort(port, &msg, &reply);
+    if (!status && (reply.value != 42 || reply.type != 2)) status = -1;
+    request_status = status;
+    return 0;
+}
+
+static BOOL check_port_messages(void)
+{
+    HANDLE port = NULL;
+    if (NtCreateWaitablePort(&port, NULL, 0, sizeof(test_message), 0) < 0) return FALSE;
+    test_message msg = {4,44}, data;
+    msg.value = 12;
+    BOOL ok = !NtRequestPort(port, &msg) && !WaitForSingleObject(port, 0) &&
+              !NtReplyWaitReceivePort(port, NULL, NULL, &data) &&
+              data.value == 12 && data.type == 3 && data.thread == GetCurrentThreadId() &&
+              WaitForSingleObject(port, 0) == 258;
+    for (int cancel = 0; ok && cancel < 2; ++cancel) {
+        request_status = -1;
+        HANDLE thread = CreateThread(NULL, 0, request_worker, port, 0, NULL);
+        if (!thread) { ok = FALSE; break; }
+        ok = !WaitForSingleObject(port, 3000) &&
+             !NtReplyWaitReceivePort(port, NULL, NULL, &data) &&
+             data.value == 41 && data.type == 1 && data.id;
+        if (ok && !cancel) {
+            data.value++;
+            ok = !NtReplyPort(port, &data) && NtReplyPort(port, &data) < 0;
+        }
+        if (!ok || cancel) { CloseHandle(port); port = NULL; }
+        ok = !WaitForSingleObject(thread, 3000) && ok &&
+             request_status == (cancel ? (LONG)0xc0000037 : 0);
+        CloseHandle(thread);
+    }
+    if (port) CloseHandle(port);
+    return ok;
+}
+
+IMPORT LONG NtConnectPort(HANDLE *, void *, void *, void *, void *, DWORD *, void *, DWORD *);
+IMPORT LONG NtAcceptConnectPort(HANDLE *, void *, void *, BOOL, void *, void *);
+IMPORT LONG NtCompleteConnectPort(HANDLE);
+
+IMPORT DWORD GetThreadId(HANDLE);
+IMPORT DWORD SignalObjectAndWait(HANDLE, HANDLE, DWORD, BOOL);
+IMPORT LONG WerSetFlags(DWORD);
+IMPORT LONG WerGetFlags(HANDLE, DWORD *);
+IMPORT BOOL ImmDisableIME(DWORD);
+IMPORT LONG NtAlpcConnectPort(HANDLE *, void *, void *, void *, DWORD, void *,
+                              void *, UINT_PTR *, void *, void *, long long *);
+IMPORT LONG NtAlpcSendWaitReceivePort(HANDLE, DWORD, void *, void *, void *,
+                                      UINT_PTR *, void *, long long *);
+
+IMPORT HANDLE CreateSemaphoreW(void *, LONG, LONG, const WCHAR *);
+IMPORT HANDLE OpenSemaphoreW(DWORD, BOOL, const WCHAR *);
+IMPORT HANDLE OpenMutexW(DWORD, BOOL, const WCHAR *);
+IMPORT BOOL ReleaseSemaphore(HANDLE, LONG, LONG *);
+IMPORT BOOL PulseEvent(HANDLE);
+IMPORT BOOL GetWindowCompositionInfo(HWND, DWORD *);
+IMPORT int GetWindowRgn(HWND, HRGN);
+IMPORT int SetWindowRgn(HWND, HRGN, BOOL);
+IMPORT BOOL PtInRegion(HRGN, int, int);
+IMPORT BOOL RectInRegion(HRGN, const RECT *);
+
+static volatile DWORD pulse_result;
+static HANDLE pulse_ready;
+static DWORD pulse_worker(void *event)
+{
+    pulse_result = SignalObjectAndWait(pulse_ready, event, 3000, FALSE);
+    return 0;
+}
+
+/* Supply raw x64 argument slots so the test controls the padding around
+ * the DWORD event type and the BOOLEAN initial state. */
+IMPORT LONG NtCreateEvent(HANDLE *,DWORD,void *,UINT_PTR,UINT_PTR);
+static BOOL check_event_argument_width(void)
+{
+    HANDLE event = NULL;
+    if (NtCreateEvent(&event,0x1f0003,NULL,0xaaaaaaaa00000000ull,0xbbbbbbbbbbbbbb00ull))
+        return FALSE;
+    BOOL ok = WaitForSingleObject(event,0)==258;
+    CloseHandle(event);
+    if (NtCreateEvent(&event,0x1f0003,NULL,1,0xcccccccccccccc01ull)) return FALSE;
+    ok = ok && !WaitForSingleObject(event,0) && WaitForSingleObject(event,0)==258;
+    CloseHandle(event);
+    return ok;
+}
+
+static BOOL check_named_sync(void)
+{
+    const WCHAR *name = L"SvTestSemaphore";
+    HANDLE first = CreateSemaphoreW(NULL, 0, 1, name);
+    HANDLE second = OpenSemaphoreW(0x100002, FALSE, name);
+    BOOL ok = first && second && !OpenMutexW(1, FALSE, name) &&
+        ReleaseSemaphore(second, 1, NULL) && !WaitForSingleObject(first, 0) &&
+        WaitForSingleObject(second, 0) == 258;
+    if (first) CloseHandle(first);
+    if (second) CloseHandle(second);
+    if (!ok || OpenSemaphoreW(1, FALSE, name)) return FALSE;
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    pulse_ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    pulse_result = (DWORD)-1;
+    HANDLE thread = CreateThread(NULL, 0, pulse_worker, event, 0, NULL);
+    ok = thread && !WaitForSingleObject(pulse_ready, 3000) && PulseEvent(event) &&
+         !WaitForSingleObject(thread, 3000) && !pulse_result &&
+         WaitForSingleObject(event, 0) == 258;
+    if (thread) CloseHandle(thread);
+    CloseHandle(pulse_ready);
+    CloseHandle(event);
+    return ok;
+}
+
+#include "../../user/w/include/SvDisplay.h"
+IMPORT LONG DisplayConfigGetDeviceInfo(SV_DISPLAY_PACKET *);
+IMPORT LONG GetDisplayConfigBufferSizes(DWORD, DWORD *, DWORD *);
+IMPORT LONG QueryDisplayConfig(DWORD, DWORD *, SV_PATH *, DWORD *, SV_MODE *, DWORD *);
+IMPORT LONG D3DKMTOpenAdapterFromGdiDisplayName(SV_OPEN_DISPLAY *);
+IMPORT LONG D3DKMTOpenAdapterFromHdc(SV_OPEN_DC *);
+IMPORT LONG D3DKMTCloseAdapter(const DWORD *);
+IMPORT LONG D3DKMTGetPresentQueueEvent(DWORD, HANDLE *);
+IMPORT LONG ChangeDisplaySettingsExW(const WCHAR *, const SV_DEVMODEW *, HWND, DWORD, void *);
+
+IMPORT HANDLE RegisterEventSourceW(const WCHAR *, const WCHAR *);
+IMPORT BOOL ReportEventW(HANDLE, WORD, WORD, DWORD, const void *, WORD, DWORD,
+                         const WCHAR *const *, const BYTE *);
+IMPORT BOOL DeregisterEventSource(HANDLE);
+IMPORT BOOL VerQueryValueW(const void *, const WCHAR *, void **, unsigned *);
+
+IMPORT LONG WerRegisterMemoryBlock(void *,DWORD);
+IMPORT LONG WerUnregisterMemoryBlock(void *);
+IMPORT LONG D3DKMTCheckMonitorPowerState(const DWORD *);
+IMPORT LONG D3DKMTCheckVidPnExclusiveOwnership(const DWORD *);
+IMPORT LONG D3DKMTWaitForVerticalBlankEvent(const DWORD *);
+
+static BOOL check_reporting(void)
+{
+    DWORD block = 1;
+    if (!WerRegisterMemoryBlock(NULL,4) || WerRegisterMemoryBlock(&block,sizeof(block)) ||
+        WerUnregisterMemoryBlock(&block) || !WerUnregisterMemoryBlock(&block)) return FALSE;
+    HANDLE source = RegisterEventSourceW(NULL,L"ShellDesktopGuest");
+    const WCHAR *msg = L"startup";
+    if (!source || !ReportEventW(source,4,0,1,NULL,1,0,&msg,NULL) ||
+        !DeregisterEventSource(source) || DeregisterEventSource(source)) return FALSE;
+    /* Empty root, one binary child and one string child. */
+    WORD tree[] = {40,0,0,0, 16,4,0,'A',0,0,0x1234,0xabcd, 16,2,1,'B',0,0,'X',0};
+    void *result;
+    unsigned length;
+    if (!VerQueryValueW(tree,L"\\a",&result,&length) || length != 4 ||
+        result != tree+10 || !VerQueryValueW(tree,L"\\B",&result,&length) ||
+        length != 2 || result != tree+18) return FALSE;
+    tree[12] = 18;
+    return !VerQueryValueW(tree,L"\\B",&result,&length);
+}
+
+IMPORT LONG D3DKMTOpenAdapterFromDeviceName(SV_OPEN_DEVICE *);
+IMPORT LONG D3DKMTGetDisplayModeList(void *);
+IMPORT DWORD GetLastError(void);
+
+typedef struct {
+    void *memory;
+    DWORD format, width, height, pitch;
+    HDC device;
+    void *palette;
+    HDC dc;
+    HBITMAP bitmap;
+} TEST_MEMORY_DC;
+IMPORT LONG D3DKMTCreateDCFromMemory(TEST_MEMORY_DC *);
+IMPORT LONG D3DKMTDestroyDCFromMemory(const void *);
+
+static BOOL check_memory_dc(void)
+{
+    DWORD pixels[] = {0,0x112233,0xdeadbeef,0,0,0xfeedface};
+    TEST_MEMORY_DC desc = {pixels,22,2,2,4,NULL,NULL,NULL,NULL};
+    if (!D3DKMTCreateDCFromMemory(&desc)) return FALSE;
+    desc.pitch = 12;
+    if (D3DKMTCreateDCFromMemory(&desc)) return FALSE;
+    BOOL ok = GetPixel(desc.dc,1,0) == 0x332211 &&
+        SetPixel(desc.dc,0,1,0x332211) == 0x332211 &&
+        (pixels[3]&0xffffff) == 0x112233 && pixels[2]==0xdeadbeef &&
+        pixels[5]==0xfeedface;
+    struct { HDC dc; HBITMAP bitmap; } pair = {desc.dc,desc.bitmap};
+    return !D3DKMTDestroyDCFromMemory(&pair) && D3DKMTDestroyDCFromMemory(&pair) && ok;
+}
+
+IMPORT LONG D3DKMTOpenAdapterFromLuid(SV_OPEN_LUID *);
+IMPORT LONG D3DKMTCreateDevice(SV_CREATE_DEVICE *);
+IMPORT LONG D3DKMTDestroyDevice(const DWORD *);
+IMPORT LONG D3DKMTGetDeviceState(DWORD *);
+IMPORT LONG D3DKMTSetQueuedLimit(DWORD *);
+IMPORT LONG D3DKMTGetMultisampleMethodList(void *);
+IMPORT LONG D3DKMTSetVidPnSourceOwner(const SV_SOURCE_OWNER *);
+IMPORT LONG D3DKMTQueryAdapterInfo(SV_ADAPTER_QUERY *);
+
+IMPORT LONG D3DKMTCreateContext(SV_CREATE_CONTEXT *);
+IMPORT LONG D3DKMTDestroyContext(const DWORD *);
+IMPORT LONG D3DKMTSetContextSchedulingPriority(const SV_CONTEXT_PRIORITY *);
+IMPORT LONG D3DKMTGetContextSchedulingPriority(SV_CONTEXT_PRIORITY *);
+IMPORT LONG D3DKMTCreateSynchronizationObject(SV_CREATE_SYNC *);
+IMPORT LONG D3DKMTCreateSynchronizationObject2(SV_CREATE_SYNC2 *);
+IMPORT LONG D3DKMTDestroySynchronizationObject(const DWORD *);
+IMPORT LONG D3DKMTWaitForSynchronizationObject(const SV_WAIT_SYNC *);
+IMPORT LONG D3DKMTWaitForSynchronizationObject2(const SV_WAIT_SYNC2 *);
+IMPORT LONG D3DKMTSignalSynchronizationObject(const SV_SIGNAL_SYNC *);
+IMPORT LONG D3DKMTSignalSynchronizationObject2(const SV_SIGNAL_SYNC2 *);
+
+static BOOL check_context_streams(DWORD device, DWORD *remaining_context)
+{
+    SV_CREATE_CONTEXT first = {.device=device}, second = {.device=device,.flags=1};
+    if (D3DKMTCreateContext(&first) != (LONG)0xc00000bb) return FALSE;
+    first.flags = 1;
+    if (D3DKMTCreateContext(&first) || D3DKMTCreateContext(&second)) return FALSE;
+    *remaining_context = second.context;
+    SV_CONTEXT_PRIORITY priority = {first.context,3};
+    if (D3DKMTSetContextSchedulingPriority(&priority)) return FALSE;
+    priority.priority = 0;
+    if (D3DKMTGetContextSchedulingPriority(&priority) || priority.priority != 3) return FALSE;
+    SV_CREATE_SYNC sem = {device,2,{1,2}};
+    if (D3DKMTCreateSynchronizationObject(&sem) >= 0) return FALSE;
+    sem.data[1] = 0;
+    SV_CREATE_SYNC2 fence = {.device=device,.info.type=3};
+    SV_CREATE_SYNC2 notice = {.device=device,.info.type=4};
+    HANDLE event = CreateEventW(NULL,FALSE,FALSE,NULL);
+    notice.info.event = event;
+    BOOL ok = event && !D3DKMTCreateSynchronizationObject(&sem) &&
+              !D3DKMTCreateSynchronizationObject2(&fence) &&
+              !D3DKMTCreateSynchronizationObject2(&notice);
+    SV_WAIT_SYNC wait = {first.context,1,{sem.object}};
+    SV_WAIT_SYNC2 until = {{first.context,1,{fence.object}},{0x100000007ull}};
+    SV_SIGNAL_SYNC release = {{second.context,1,{sem.object}},0};
+    SV_SIGNAL_SYNC2 signal = {{{first.context,1,{notice.object}},0}};
+    ok = ok && !D3DKMTWaitForSynchronizationObject(&wait) &&
+         !D3DKMTWaitForSynchronizationObject2(&until) &&
+         !D3DKMTSignalSynchronizationObject2(&signal) &&
+         WaitForSingleObject(event,0)==258 &&
+         !D3DKMTSignalSynchronizationObject(&release) && WaitForSingleObject(event,0)==258;
+    signal.signal.list.context = second.context;
+    signal.signal.list.objects[0] = fence.object;
+    signal.fence[0] = 7;
+    ok = ok && !D3DKMTSignalSynchronizationObject2(&signal) && WaitForSingleObject(event,0)==258;
+    signal.fence[0] = until.fence[0];
+    ok = ok && !D3DKMTSignalSynchronizationObject2(&signal) && !WaitForSingleObject(event,0) &&
+         !D3DKMTDestroySynchronizationObject(&sem.object) &&
+         D3DKMTWaitForSynchronizationObject(&wait)<0 &&
+         !D3DKMTDestroySynchronizationObject(&notice.object) &&
+         !D3DKMTDestroySynchronizationObject(&fence.object) &&
+         !D3DKMTDestroyContext(&first.context) && D3DKMTGetContextSchedulingPriority(&priority)<0;
+    if (event) CloseHandle(event);
+    return ok;
+}
+
+IMPORT LONG D3DKMTCreateAllocation(SV_CREATE_ALLOCATION *);
+IMPORT LONG D3DKMTCreateAllocation2(SV_CREATE_ALLOCATION *);
+IMPORT LONG D3DKMTDestroyAllocation(const SV_ALLOCATION_LIST *);
+IMPORT LONG D3DKMTQueryAllocationResidency(SV_ALLOCATION_VALUES *);
+IMPORT LONG D3DKMTSetAllocationPriority(const SV_ALLOCATION_VALUES *);
+IMPORT LONG D3DKMTLock(SV_LOCK_ALLOCATION *);
+IMPORT LONG D3DKMTUnlock(const SV_UNLOCK_ALLOCATION *);
+IMPORT LONG D3DKMTRender(SV_RENDER *);
+IMPORT LONG D3DKMTPresent(const void *);
+
+static BOOL check_kmt_memory(DWORD device, DWORD context, DWORD *remaining, DWORD **storage)
+{
+    DWORD *pages = VirtualAllocEx((HANDLE)-1,NULL,8192,0x3000,4);
+    if (!pages) return FALSE;
+    *storage = pages;
+    SV_ALLOCATION_INFO2 info[2] = {0};
+    info[0].base.memory = pages;
+    info[1].base.memory = pages+1;
+    SV_CREATE_ALLOCATION create = {.device=device,.count=2,.info2=info,.flags=1};
+    BOOL ok = D3DKMTCreateAllocation2(&create)<0 && !create.resource && !info[0].base.allocation;
+    info[1].base.memory = pages+1024;
+    ok = ok && !D3DKMTCreateAllocation2(&create) && create.resource;
+    DWORD ids[2] = {info[0].base.allocation,info[1].base.allocation};
+    DWORD values[2] = {0,0};
+    SV_ALLOCATION_VALUES query = {{device,0,ids,2},values};
+    SV_ALLOCATION_LIST resource = {device,create.resource,NULL,0};
+    ok = ok && ids[0] && ids[1] && ids[0]!=ids[1] &&
+        !D3DKMTQueryAllocationResidency(&query) && values[0]==2 && values[1]==2;
+    query.list = resource;
+    values[0] = 0xa0000000;
+    ok = ok && !D3DKMTSetAllocationPriority(&query) &&
+        !D3DKMTQueryAllocationResidency(&query) && values[0]==2;
+    SV_LOCK_ALLOCATION lock = {.device=device,.allocation=ids[1],.flags=0x12};
+    SV_UNLOCK_ALLOCATION unlock = {device,2,ids};
+    if (ok && !D3DKMTLock(&lock) && lock.data == pages+1024) {
+        *(DWORD *)lock.data = 0x91827364;
+        ok = D3DKMTUnlock(&unlock)<0 && D3DKMTDestroyAllocation(&resource)<0;
+        unlock.count = 1;
+        unlock.handles = ids+1;
+        ok = ok && !D3DKMTUnlock(&unlock) && D3DKMTUnlock(&unlock)<0;
+    } else ok = FALSE;
+    SV_RENDER render = {.context=context,.flags=15,.command_bytes=8192,
+                         .allocation_capacity=16,.patch_capacity=32};
+    if (ok && !D3DKMTRender(&render) && render.commands && render.allocations && render.patches &&
+        render.command_bytes>=8192 && render.allocation_capacity>=16 && render.patch_capacity>=32) {
+        render.allocations[0] = (SV_RENDER_ALLOCATION){ids[0],0};
+        render.patches[0] = (SV_RENDER_PATCH){0};
+        render.flags = 8;
+        render.length = 16;
+        render.offset = 0xfffffff8u;
+        render.allocation_count = render.patch_count = 1;
+        ok = D3DKMTRender(&render)<0;
+        render.offset = 0;
+        ok = ok && !D3DKMTRender(&render) && !render.queued &&
+            !D3DKMTDestroyAllocation(&resource) && D3DKMTRender(&render)<0 &&
+            D3DKMTLock(&lock)<0 && D3DKMTQueryAllocationResidency(&query)<0 &&
+            pages[1024]==0x91827364;
+    } else ok = FALSE;
+    SV_ALLOCATION_INFO single = {.memory=pages};
+    create = (SV_CREATE_ALLOCATION){.device=device,.count=1,.info=&single};
+    ok = ok && !D3DKMTCreateAllocation(&create) && single.allocation != ids[0];
+    *remaining = single.allocation;
+    /* The caller owns pSystemMem. Keep it until device destruction. */
+    if (!ok) D3DKMTDestroyAllocation(&resource);
+    return ok;
+}
+
+static BOOL check_kmt_present(DWORD device)
+{
+    HWND window = CreateWindowExW(0,L"STATIC",L"",WS_POPUP,40,40,24,24,NULL,NULL,NULL,NULL);
+    if (!window) return FALSE;
+    HDC dc = GetDC(window);
+    struct {
+        DWORD device;
+        HWND hwnd;
+        DWORD source_id,source,destination,argb;
+        RECT dst,src;
+        DWORD count;
+        const RECT *rects;
+        DWORD present_count,interval,flags,broadcast_count,broadcast[64];
+        HANDLE limit;
+        unsigned long long history;
+    } p = {.device=device,.hwnd=window,.argb=0xff112233,.flags=2};
+    BOOL ok = dc && !D3DKMTPresent(&p) && GetPixel(dc,5,5)==RGB(17,34,51);
+    p.flags |= 0x40;
+    p.dst = (RECT){2,3,7,9};
+    p.argb = 0xffaa5511;
+    ok = ok && !D3DKMTPresent(&p) && GetPixel(dc,5,5)==RGB(170,85,17) &&
+        GetPixel(dc,7,5)==RGB(17,34,51);
+    p.flags = 4;
+    ok = ok && D3DKMTPresent(&p)<0;
+    ReleaseDC(window,dc);
+    DestroyWindow(window);
+    return ok;
+}
+
+static BOOL check_kmt_device(void)
+{
+    SV_OPEN_LUID adapter = {SV_DISPLAY_ADAPTER,0};
+    if (D3DKMTOpenAdapterFromLuid(&adapter)) return FALSE;
+    DWORD current[12];
+    current[0] = 0;
+    SV_ADAPTER_QUERY query = {adapter.handle,9,current,sizeof(current)-1};
+    BOOL ok = D3DKMTQueryAdapterInfo(&query) < 0;
+    query.size = sizeof(current);
+    ok = ok && !D3DKMTQueryAdapterInfo(&query) &&
+        current[1] == (DWORD)GetSystemMetrics(SM_CXSCREEN) &&
+        current[2] == (DWORD)GetSystemMetrics(SM_CYSCREEN);
+    SV_CREATE_DEVICE device;
+    device.adapter = adapter.handle;
+    device.flags = 0;
+    if (D3DKMTCreateDevice(&device)) {
+        D3DKMTCloseAdapter(&adapter.handle);
+        return FALSE;
+    }
+    DWORD child = 0;
+    BOOL streams = check_context_streams(device.device,&child);
+    NtDisplayString(streams ? "PASS KMT context synchronization\n" : "FAIL KMT context synchronization\n");
+    DWORD allocation = 0, *storage = NULL;
+    BOOL memory = streams && check_kmt_memory(device.device,child,&allocation,&storage);
+    NtDisplayString(memory ? "PASS KMT memory and null rendering\n" : "FAIL KMT memory and null rendering\n");
+    BOOL present = check_kmt_present(device.device);
+    NtDisplayString(present ? "PASS KMT color fill present\n" : "FAIL KMT color fill present\n");
+    ok = ok && streams && memory && present;
+    struct {
+        DWORD adapter, source, width, height, format;
+        void *methods;
+        DWORD count;
+    } samples = {adapter.handle,0,current[1],current[2],22,NULL,0};
+    DWORD method[2] = {123,456};
+    ok = ok && !D3DKMTGetMultisampleMethodList(&samples) && !samples.count;
+    samples.methods = method;
+    samples.count = 1;
+    samples.source = 1;
+    ok = ok && D3DKMTGetMultisampleMethodList(&samples) < 0 && samples.count == 1;
+    samples.source = 0;
+    ok = ok && !D3DKMTGetMultisampleMethodList(&samples) && !samples.count &&
+         method[0] == 123 && method[1] == 456;
+
+    DWORD get_limit[] = {device.device,2,0}, set_limit[] = {device.device,1,1};
+    ok = ok && !D3DKMTSetQueuedLimit(get_limit) && get_limit[2] == 3 &&
+         !D3DKMTSetQueuedLimit(set_limit) && !D3DKMTSetQueuedLimit(get_limit) && get_limit[2] == 1;
+    set_limit[2] = 0;
+    ok = ok && !D3DKMTSetQueuedLimit(set_limit) && !D3DKMTSetQueuedLimit(get_limit) && get_limit[2] == 3;
+    DWORD state[] = {device.device,1,0}, source = 0, type = 1;
+    SV_SOURCE_OWNER owner = {device.device,&type,&source,1};
+    DWORD wait[] = {adapter.handle,device.device,0};
+    ok = ok && device.device != adapter.handle && !D3DKMTGetDeviceState(state) &&
+        state[2] == 1 && !D3DKMTSetVidPnSourceOwner(&owner) &&
+        !D3DKMTWaitForVerticalBlankEvent(wait);
+    owner.count = 0;
+    if (D3DKMTSetVidPnSourceOwner(&owner) || D3DKMTDestroyDevice(&device.device)) ok = FALSE;
+    SV_LOCK_ALLOCATION stale = {.device=device.device,.allocation=allocation,.flags=0x10};
+    if (D3DKMTLock(&stale)>=0 || !VirtualFreeEx((HANDLE)-1,storage,0,0x8000)) ok = FALSE;
+    ok = ok && D3DKMTDestroyContext(&child) < 0 && D3DKMTSetQueuedLimit(get_limit) < 0 && D3DKMTGetDeviceState(state) < 0 && D3DKMTWaitForVerticalBlankEvent(wait) < 0 &&
+        D3DKMTDestroyDevice(&device.device) < 0;
+    return !D3DKMTCloseAdapter(&adapter.handle) && D3DKMTCreateDevice(&device) < 0 && ok;
+}
+
+static BOOL check_display_interface(void)
+{
+    static const BYTE guid[16] = {0x80,0x51,0xa0,0x1c,0x99,0xa6,0x0a,0x45,
+                                  0x9a,0x0c,0xde,0x4f,0xbe,0x3d,0xdd,0x89};
+    HANDLE api = LoadLibraryA("setupapi.dll");
+    if (!api) return FALSE;
+    HANDLE (*open)(const BYTE *,const WCHAR *,HWND,DWORD) = GetProcAddress(api,"SetupDiGetClassDevsW");
+    BOOL (*enumerate)(HANDLE,void *,const BYTE *,DWORD,void *) = GetProcAddress(api,"SetupDiEnumDeviceInterfaces");
+    BOOL (*detail)(HANDLE,void *,void *,DWORD,DWORD *,void *) = GetProcAddress(api,"SetupDiGetDeviceInterfaceDetailW");
+    BOOL (*close)(HANDLE) = GetProcAddress(api,"SetupDiDestroyDeviceInfoList");
+    if (!open || !enumerate || !detail || !close) return FALSE;
+    HANDLE set = open(guid,NULL,NULL,0x12);
+    struct { DWORD size; BYTE guid[16]; DWORD flags; UINT_PTR token; } iface;
+    struct { DWORD size; WCHAR path[128]; } info;
+    iface.size = sizeof(iface);
+    info.size = 8;
+    DWORD size = 0;
+    BOOL ok = set != (HANDLE)-1 && enumerate(set,NULL,guid,0,&iface) &&
+        !detail(set,&iface,NULL,0,&size,NULL) && GetLastError()==122 &&
+        size == 4 + sizeof(SV_DISPLAY_INTERFACE) &&
+        detail(set,&iface,&info,size,NULL,NULL) &&
+        !enumerate(set,NULL,guid,1,&iface) && GetLastError()==259;
+    if (!close(set) || close(set) || !ok) return FALSE;
+    SV_OPEN_DEVICE device = {info.path,0,{0,0}};
+    if (D3DKMTOpenAdapterFromDeviceName(&device)) return FALSE;
+    DWORD mode[12];
+    mode[11] = 0xfeedface;
+    struct { DWORD adapter,source; DWORD *buffer; DWORD count; } list = {device.handle,0,NULL,0};
+    ok = !D3DKMTGetDisplayModeList(&list) && list.count==1;
+    list.buffer = mode;
+    ok = ok && !D3DKMTGetDisplayModeList(&list) &&
+         mode[0] == (DWORD)GetSystemMetrics(SM_CXSCREEN) &&
+         mode[1] == (DWORD)GetSystemMetrics(SM_CYSCREEN) && mode[11]==0xfeedface;
+    DWORD request[] = {device.handle,0,0};
+    ok = ok && !D3DKMTCheckMonitorPowerState(request) &&
+         !D3DKMTCheckVidPnExclusiveOwnership(request) &&
+         !D3DKMTWaitForVerticalBlankEvent(request);
+    return !D3DKMTCloseAdapter(&device.handle) && D3DKMTCheckMonitorPowerState(request) && ok;
+}
+
+IMPORT DWORD GetEnvironmentVariableA(const char *, char *, DWORD);
+IMPORT DWORD GetEnvironmentVariableW(const WCHAR *, WCHAR *, DWORD);
+IMPORT BOOL SetDeviceGammaRamp(HDC, const void *);
+
+static BOOL check_ansi_environment(void)
+{
+    char buffer[260];
+    WCHAR wide[260];
+    DWORD length = GetEnvironmentVariableW(L"SystemRoot",wide,260);
+    if (!length || length >= 260 ||
+        GetEnvironmentVariableA("sYsTeMrOoT",NULL,0) != length+1 ||
+        GetEnvironmentVariableA("SYSTEMROOT",buffer,length) != length+1 ||
+        GetEnvironmentVariableA("SystemRoot",buffer,length+1) != length)
+        return FALSE;
+    for (DWORD i=0; i<=length; ++i)
+        if ((BYTE)buffer[i] != wide[i]) return FALSE;
+    return !GetEnvironmentVariableA("SV_MISSING_TEST_VARIABLE",buffer,sizeof(buffer)) &&
+           GetLastError() == 203;
+}
+
+static BOOL check_display_value(const WCHAR *key, const WCHAR *name, const WCHAR *expected)
+{
+    HANDLE handle;
+    WCHAR value[128];
+    DWORD size = sizeof(value), type = 0;
+    if (RegOpenKeyExW((HANDLE)(UINT_PTR)0x80000002u,key,0,1,&handle)) return FALSE;
+    LONG status = RegQueryValueExW(handle,name,NULL,&type,(BYTE *)value,&size);
+    RegCloseKey(handle);
+    if (status || type != 1 || size < 2 || size > sizeof(value) || (size & 1) ||
+        value[size/2-1]) return FALSE;
+    return CompareStringOrdinal(value,-1,expected,-1,TRUE) == 2;
+}
+
+static BOOL check_display_registry(const SV_DISPLAY_DEVICEW *adapter)
+{
+    static const WCHAR prefix[] = L"\\Registry\\Machine\\";
+    const int length = sizeof(prefix)/sizeof(*prefix)-1;
+    SV_DISPLAY_DEVICEW monitor;
+    monitor.cb = sizeof(monitor);
+    if (!EnumDisplayDevicesW(adapter->DeviceName,0,&monitor,0)) return FALSE;
+    return CompareStringOrdinal(adapter->DeviceKey,length,prefix,length,TRUE) == 2 &&
+           CompareStringOrdinal(monitor.DeviceKey,length,prefix,length,TRUE) == 2 &&
+           check_display_value(L"HARDWARE\\DEVICEMAP\\VIDEO",L"\\Device\\Video0",adapter->DeviceKey) &&
+           check_display_value(adapter->DeviceKey+length,L"DriverDesc",adapter->DeviceString) &&
+           check_display_value(monitor.DeviceKey+length,L"DriverDesc",monitor.DeviceString);
+}
+
+static BOOL check_adapter(void)
+{
+    DWORD paths, modes;
+    SV_PATH path;
+    SV_MODE mode[2];
+    if (GetDisplayConfigBufferSizes(2,&paths,&modes) || paths != 1 || modes != 2)
+        return FALSE;
+    modes = 1;
+    path.flags = 0xdeadbeef;
+    if (QueryDisplayConfig(2,&paths,&path,&modes,mode,NULL) != 122 ||
+        path.flags != 0xdeadbeef) return FALSE;
+    modes = 2;
+    if (QueryDisplayConfig(2,&paths,&path,&modes,mode,NULL) ||
+        path.source.mode != 0 || path.target.mode != 1 || mode[0].source.format != 4 ||
+        mode[0].source.width != (DWORD)GetSystemMetrics(SM_CXSCREEN) ||
+        mode[1].target.active.height != (DWORD)GetSystemMetrics(SM_CYSCREEN))
+        return FALSE;
+    SV_SOURCE_NAME source = {{1,sizeof(source),path.source.adapter,path.source.id}};
+    SV_TARGET_NAME target = {{2,sizeof(target),path.target.adapter,path.target.id}};
+    SV_PREFERRED_MODE preferred = {{3,sizeof(preferred),path.target.adapter,path.target.id}};
+    SV_ADAPTER_NAME adapter = {{4,sizeof(adapter),path.source.adapter,0}};
+    SV_DISPLAY_DEVICEW extended;
+    extended.cb = sizeof(extended);
+    if (!EnumDisplayDevicesW(NULL,0,&extended,2) ||
+        extended.StateFlags != 5u || !check_display_registry(&extended) ||
+        DisplayConfigGetDeviceInfo(&source.header) || DisplayConfigGetDeviceInfo(&target.header) ||
+        DisplayConfigGetDeviceInfo(&preferred.header) || DisplayConfigGetDeviceInfo(&adapter.header) ||
+        preferred.width != mode[0].source.width || preferred.height != mode[0].source.height ||
+        preferred.signal.pixel_rate != mode[1].target.pixel_rate || !target.path[0] ||
+        target.technology != path.target.technology) return FALSE;
+    for (unsigned i=0; i<32; ++i) {
+        if (extended.DeviceName[i] != source.name[i]) return FALSE;
+        if (!source.name[i]) break;
+    }
+    source.header.size--;
+    source.name[0] = '!';
+    if (DisplayConfigGetDeviceInfo(&source.header) != 87 || source.name[0] != '!') return FALSE;
+    target.header.adapter.high++;
+    if (DisplayConfigGetDeviceInfo(&target.header) != 87) return FALSE;
+    SV_OPEN_DEVICE named = {adapter.path,0,{0,0}};
+    if (D3DKMTOpenAdapterFromDeviceName(&named)) return FALSE;
+    DWORD value = 0;
+    SV_ADAPTER_QUERY driver = {named.handle,13,&value,sizeof(value)};
+    BOOL valid = named.adapter.low == path.source.adapter.low &&
+        named.adapter.high == path.source.adapter.high &&
+        D3DKMTQueryAdapterInfo(&driver) == (LONG)0xc00000bb && value == 0;
+    driver.type = 15;
+    valid = valid && !D3DKMTQueryAdapterInfo(&driver) && value == 6;
+    driver.type = 1;
+    valid = valid && D3DKMTQueryAdapterInfo(&driver) < 0 && value == 6;
+    if (D3DKMTCloseAdapter(&named.handle) || !valid) return FALSE;
+    SV_DEVMODEW settings;
+    settings.dmSize = sizeof(settings);
+    if (!EnumDisplaySettingsW(NULL,(DWORD)-1,&settings) ||
+        ChangeDisplaySettingsExW(NULL,&settings,NULL,2,NULL)) return FALSE;
+    settings.dmPelsWidth++;
+    if (ChangeDisplaySettingsExW(NULL,&settings,NULL,2,NULL) != -2) return FALSE;
+    SV_OPEN_DISPLAY display = {SV_DISPLAY_NAME,{0}};
+    if (D3DKMTOpenAdapterFromGdiDisplayName(&display)) return FALSE;
+    HANDLE event = NULL;
+    SV_OPEN_DC device;
+    device.dc = GetDC(NULL);
+    BOOL ok = !D3DKMTOpenAdapterFromHdc(&device);
+    if (ok) ok = !D3DKMTCloseAdapter(&device.result.handle) &&
+        device.result.adapter.low == display.result.adapter.low &&
+        display.result.adapter.low == path.source.adapter.low &&
+        display.result.adapter.high == path.source.adapter.high;
+    static WORD ramp[3][256];
+    for (int i=0; i<256; ++i) ramp[0][i] = ramp[1][i] = ramp[2][i] = i*257;
+    ok = ok && !SetDeviceGammaRamp(NULL,ramp) && GetLastError()==6 &&
+         !SetDeviceGammaRamp(device.dc,NULL) && GetLastError()==87 &&
+         !SetDeviceGammaRamp(device.dc,ramp) && GetLastError()==50;
+    ReleaseDC(NULL,device.dc);
+    ok = ok && !D3DKMTGetPresentQueueEvent(display.result.handle,&event);
+    if (D3DKMTCloseAdapter(&display.result.handle) ||
+        !D3DKMTCloseAdapter(&display.result.handle)) ok = FALSE;
+    if (event) {
+        ok = ok && WaitForSingleObject(event,0) == 258;
+        CloseHandle(event);
+    } else ok = FALSE;
+    return ok;
+}
+
+static BOOL check_window_policy(HWND hwnd)
+{
+    HANDLE api = LoadLibraryA("dwmapi.dll");
+    LONG (*set)(HWND,DWORD,const void *,DWORD) = GetProcAddress(api,"DwmSetWindowAttribute");
+    LONG (*get)(HWND,DWORD,void *,DWORD) = GetProcAddress(api,"DwmGetWindowAttribute");
+    DWORD info[4] = {0,0,0,0xdeadbeef}, policy = 2, flag = 1, value = 0;
+    if (!set || !get || set(hwnd,2,&policy,4) || set(hwnd,3,&flag,4) ||
+        set(hwnd,8,&policy,4) || get(hwnd,3,&value,4) || !value ||
+        !GetWindowCompositionInfo(hwnd,info) || !(info[0]&64) || info[1]!=2 ||
+        info[2]!=2 || info[3]!=0xdeadbeef || GetWindowCompositionInfo(NULL,info)) return FALSE;
+    RECT rect;
+    if (!GetWindowRect(hwnd,&rect)) return FALSE;
+    int width = rect.right-rect.left, height = rect.bottom-rect.top;
+    HRGN src = CreateRectRgn(0,0,width,height), dst = CreateRectRgn(0,0,0,0);
+    RECT edge = {width-1,height-1,width+1,height+1};
+    BOOL ok = src && dst && SetWindowRgn(hwnd,src,FALSE) && GetWindowRgn(hwnd,dst)==2 &&
+              PtInRegion(dst,0,0) && !PtInRegion(dst,width,0) && RectInRegion(dst,&edge) &&
+              SetWindowRgn(hwnd,NULL,FALSE) && !GetWindowRgn(hwnd,dst);
+    if (dst) DeleteObject(dst);
+    return ok;
+}
+
+static BOOL check_signal_wait(void)
+{
+    HANDLE a = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE b = CreateEventW(NULL, FALSE, TRUE, NULL);
+    DWORD flags = 0;
+    BOOL ok = a && b && !SignalObjectAndWait(a, b, 0, FALSE) &&
+              !WaitForSingleObject(a, 0) && SignalObjectAndWait(a, b, 0, FALSE) == 258 &&
+              !WaitForSingleObject(a, 0) && !WerSetFlags(1) &&
+              !WerGetFlags((HANDLE)-1, &flags) && flags == 1 && !WerSetFlags(0);
+    if (a) CloseHandle(a);
+    if (b) CloseHandle(b);
+    return ok;
+}
+
+static DWORD alpc_worker(void *name)
+{
+    HANDLE client = NULL;
+    test_message msg = {4,44}, reply;
+    msg.value = 17;
+    UINT_PTR size = 44;
+    LONG status = NtAlpcConnectPort(&client, name, NULL, NULL, 0x20000, NULL,
+                                    &msg, &size, NULL, NULL, NULL);
+    if (!status && size == 44 && msg.value == 23 && ImmDisableIME(0)) {
+        msg.value = 41;
+        status = NtAlpcSendWaitReceivePort(client, 0x20000, &msg, NULL, &reply,
+                                           &size, NULL, NULL);
+        if (!status && (size != 44 || reply.value != 42 || reply.type != 2)) status = -1;
+    } else status = -1;
+    request_status = status;
+    if (client) CloseHandle(client);
+    return 0;
+}
+
+static DWORD connect_worker(void *name)
+{
+    HANDLE client = NULL;
+    DWORD size = 4, limit = 0, value = 17;
+    struct { DWORD size, level; BYTE tracking, effective; } qos = {sizeof(qos), 2, 0, 0};
+    LONG status = NtConnectPort(&client, name, &qos, NULL, NULL, &limit, &value, &size);
+    if (!status && size == 4 && value == 23 && limit == 512)
+        request_worker(client);
+    else request_status = status ? status : -1;
+    if (client) CloseHandle(client);
+    return 0;
+}
+
+static BOOL check_handshake(HANDLE listener, void *name, BOOL alpc)
+{
+    HANDLE server = NULL;
+    request_status = -1;
+    DWORD tid = 0;
+    HANDLE thread = CreateThread(NULL, 0, alpc ? alpc_worker : connect_worker, name, 0, &tid);
+    if (!thread) return FALSE;
+    union { test_message msg; BYTE buffer[512]; } packet;
+    void *context = NULL;
+    BOOL ok = !WaitForSingleObject(listener, 3000) &&
+              !NtReplyWaitReceivePort(listener, NULL, NULL, &packet) &&
+              packet.msg.type == 10 && packet.msg.value == 17;
+    packet.msg.value = 23;
+    ok = ok && !NtAcceptConnectPort(&server, (void *)123, &packet, TRUE, NULL, NULL) &&
+         !NtCompleteConnectPort(server) && NtCompleteConnectPort(server) < 0 &&
+         !WaitForSingleObject(listener, 3000);
+    if (ok && alpc) {
+        long long now = 0;
+        UINT_PTR size = 40;
+        ok = NtAlpcSendWaitReceivePort(listener, 0, NULL, NULL, &packet, &size, NULL, &now)
+                == (LONG)0xc0000023 && size == 44 &&
+             !NtAlpcSendWaitReceivePort(listener, 0, NULL, NULL, &packet, &size, NULL, &now) &&
+             NtAlpcSendWaitReceivePort(listener, 0, NULL, NULL, &packet, &size, NULL, &now) == 258;
+    } else ok = ok && !NtReplyWaitReceivePort(listener, &context, NULL, &packet) &&
+                     context == (void *)123;
+    ok = ok && packet.msg.value == 41 && tid && packet.msg.thread == tid;
+    packet.msg.value = 42;
+    ok = ok && !(alpc ? NtAlpcSendWaitReceivePort(server, 1, &packet, NULL, NULL, NULL, NULL, NULL)
+                       : NtReplyPort(server, &packet)) &&
+         !WaitForSingleObject(thread, 3000) && GetThreadId(thread) == tid && !request_status;
+    if (server) CloseHandle(server);
+    CloseHandle(thread);
+    return ok;
+}
+
+IMPORT BOOL RegisterSessionPort(HANDLE, HANDLE);
+IMPORT BOOL UnregisterSessionPort(void);
+
+IMPORT BOOL DwmStartRedirection(DWORD);
+IMPORT BOOL DwmStopRedirection(void);
+
+static BOOL check_redirection(void)
+{
+    HANDLE api = LoadLibraryA("dwmapi.dll"), theme = LoadLibraryA("uxtheme.dll");
+    if (!api || !theme) return FALSE;
+    LONG (*enabled)(BOOL *) = GetProcAddress(api, "DwmIsCompositionEnabled");
+    LONG (*flush)(void) = GetProcAddress(api, "DwmFlush");
+    BOOL (*active)(void) = GetProcAddress(theme, "IsCompositionActive");
+    LONG (*extend)(HWND, const RECT *) = GetProcAddress(api, "DwmExtendFrameIntoClientArea");
+    LONG (*blur)(HWND, const void *) = GetProcAddress(api, "DwmEnableBlurBehindWindow");
+    RECT margins = {1,1,1,1};
+    struct { DWORD flags; BOOL enabled; HANDLE region; BOOL transition; } request = {1,TRUE,NULL,FALSE};
+    HWND window = GetShellWindow();
+    BOOL state = TRUE;
+    return enabled && flush && active && extend && blur && window &&
+           !enabled(&state) && !state && !active() &&
+           extend(window, &margins) == (LONG)0x80263001 &&
+           blur(window, &request) == (LONG)0x80263001 &&
+           flush() == (LONG)0x80263001 && DwmStartRedirection(1) && !DwmStartRedirection(1) &&
+           !enabled(&state) && state && active() && !flush() &&
+           extend(window, &margins) == (LONG)0x80004001 &&
+           blur(window, &request) == (LONG)0x80004001 &&
+           DwmStopRedirection() && !enabled(&state) && !state && !active() &&
+           flush() == (LONG)0x80263001 && DwmStartRedirection(1);
+}
+
+static BOOL check_session_port(void)
+{
+    HANDLE port = NULL, duplicate = NULL;
+    WCHAR name[] = L"\\BaseNamedObjects\\SessionPortTest";
+    struct { WORD length, maximum; WCHAR *buffer; } str = {sizeof(name)-2, sizeof(name), name};
+    struct { DWORD size; HANDLE root; void *name; DWORD flags; void *sd, *qos; }
+        attrs = {sizeof(attrs), NULL, &str, 0, NULL, NULL};
+    if (NtCreateWaitablePort(&port, &attrs, 64, 512, 0) < 0) return FALSE;
+    BOOL handshake = check_handshake(port, &str, FALSE);
+    BOOL alpc = handshake && check_handshake(port, &str, TRUE);
+    NtDisplayString(alpc ? "PASS ALPC inline messages\n" : "FAIL ALPC inline messages\n");
+    handshake = handshake && alpc;
+    NtDisplayString(handshake ? "PASS LPC connection\n" : "FAIL LPC connection\n");
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    BOOL ok = handshake && event && !DwmStartRedirection(1) && WaitForSingleObject(port, 0) == 258 &&
+        NtCreateWaitablePort(&duplicate, &attrs, 64, 512, 0) == (LONG)0xc0000035 &&
+        !RegisterSessionPort(event, event) && !RegisterSessionPort(port, port) &&
+        RegisterSessionPort(port, event) && !RegisterSessionPort(port, event);
+    BOOL redirected = ok && check_redirection();
+    NtDisplayString(redirected ? "PASS composition transitions\n" : "FAIL composition transitions\n");
+    CloseHandle(port);
+    if (event) CloseHandle(event);
+    if (duplicate) CloseHandle(duplicate);
+    BOOL released = UnregisterSessionPort();
+    if (!redirected || !released || UnregisterSessionPort() || DwmStopRedirection()) return FALSE;
+    if (NtCreateWaitablePort(&port, &attrs, 64, 512, 0) < 0) return FALSE;
+    HANDLE server = NULL;
+    request_status = -1;
+    HANDLE thread = CreateThread(NULL, 0, connect_worker, &str, 0, NULL);
+    union { test_message msg; BYTE buffer[512]; } packet;
+    BOOL pending = thread && !WaitForSingleObject(port, 3000) &&
+                   !NtReplyWaitReceivePort(port, NULL, NULL, &packet) &&
+                   !NtAcceptConnectPort(&server, NULL, &packet, TRUE, NULL, NULL);
+    CloseHandle(port);
+    BOOL cancelled = pending && !WaitForSingleObject(thread, 3000) &&
+                     request_status == (LONG)0xc0000037 && NtCompleteConnectPort(server) < 0;
+    if (server) CloseHandle(server);
+    if (thread) CloseHandle(thread);
+    NtDisplayString(cancelled ? "PASS interrupted handshake\n" : "FAIL interrupted handshake\n");
+    return cancelled;
+}
+
+IMPORT HANDLE RegisterPowerSettingNotification(HWND, const DWORD *, DWORD);
+IMPORT BOOL UnregisterPowerSettingNotification(HANDLE);
+static BOOL check_power(HWND client)
+{
+    static const DWORD ac[] = {0x5d3e9a59,0x4b00e9d5,0x34ffbda6,0x486551ff};
+    static const DWORD plan[] = {0x245d8541,0x44223943,0xa71325b0,0xb779f684};
+    HANDLE a = RegisterPowerSettingNotification(client, ac, 0);
+    HANDLE b = RegisterPowerSettingNotification(client, plan, 0);
+    return a && b && a != b && power_events == 3 &&
+        UnregisterPowerSettingNotification(a) && !UnregisterPowerSettingNotification(a) &&
+        UnregisterPowerSettingNotification(b);
+}
+
+IMPORT BOOL RegisterGhostWindow(HWND, HWND);
+IMPORT BOOL RegisterFrostWindow(HWND, HWND);
+IMPORT BOOL RegisterErrorReportingDialog(HWND, DWORD);
+IMPORT HWND GhostWindowFromHungWindow(HWND);
+IMPORT HWND HungWindowFromGhostWindow(HWND);
+IMPORT HANDLE OpenThreadDesktop(DWORD, DWORD, BOOL, DWORD);
+IMPORT BOOL CloseDesktop(HANDLE);
+
+static BOOL check_window_relations(HWND client)
+{
+    HANDLE desktop = OpenThreadDesktop(GetCurrentThreadId(), 0, FALSE, 3);
+    if (!desktop || !CloseDesktop(desktop) || OpenThreadDesktop(0, 0, FALSE, 3))
+        return FALSE;
+    HWND ghost = CreateWindowExW(0, L"Ghost", NULL, WS_POPUP,
+                                  0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    if (!ghost) return FALSE;
+    BOOL ok = RegisterGhostWindow(client, ghost) &&
+              GhostWindowFromHungWindow(client) == ghost &&
+              HungWindowFromGhostWindow(ghost) == client &&
+              RegisterFrostWindow(client, ghost) &&
+              RegisterErrorReportingDialog(ghost, 1);
+    DestroyWindow(ghost);
+    if (!ok || GhostWindowFromHungWindow(client) ||
+        RegisterGhostWindow(client, ghost) || RegisterErrorReportingDialog(ghost, 0))
+        return FALSE;
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region) return FALSE;
+    ok = InvalidateRect(client, NULL, FALSE) && GetUpdateRgn(client, region, FALSE) == 2 &&
+         ValidateRect(client, NULL) && GetUpdateRgn(client, region, FALSE) == 1;
+    DeleteObject(region);
+    return ok;
+}
+
+typedef struct { DWORD share, local; } TEST_MUTEX_OPEN;
+typedef struct { UINT_PTR key; TEST_MUTEX_OPEN handles; } TEST_MUTEX_CREATE;
+typedef struct { DWORD local; UINT_PTR key; const long long *timeout; UINT_PTR fence; } TEST_MUTEX_WAIT;
+typedef struct { DWORD local; UINT_PTR key, fence; } TEST_MUTEX_RELEASE;
+IMPORT LONG D3DKMTCreateKeyedMutex(TEST_MUTEX_CREATE *);
+IMPORT LONG D3DKMTOpenKeyedMutex(TEST_MUTEX_OPEN *);
+IMPORT LONG D3DKMTDestroyKeyedMutex(const DWORD *);
+IMPORT LONG D3DKMTAcquireKeyedMutex(TEST_MUTEX_WAIT *);
+IMPORT LONG D3DKMTReleaseKeyedMutex(const TEST_MUTEX_RELEASE *);
+typedef struct { HANDLE process, thread; DWORD pid, tid; } TEST_PROCESS_INFO;
+IMPORT BOOL CreateProcessW(const WCHAR *,WCHAR *,void *,void *,BOOL,DWORD,void *,
+                           const WCHAR *,void *,TEST_PROCESS_INFO *);
+IMPORT WCHAR *GetCommandLineW(void);
+
+IMPORT LONG NtCreateSection(HANDLE *,DWORD,void *,long long *,DWORD,DWORD,HANDLE);
+IMPORT LONG NtMapViewOfSection(HANDLE,HANDLE,void **,UINT_PTR,UINT_PTR,long long *,UINT_PTR *,DWORD,DWORD,DWORD);
+IMPORT LONG NtUnmapViewOfSection(HANDLE,void *);
+IMPORT LONG D3DKMTQueryResourceInfo(void *);
+IMPORT LONG D3DKMTGetRuntimeData(const void *);
+IMPORT LONG D3DKMTOpenResource(void *);
+IMPORT LONG D3DKMTOpenResource2(void *);
+
+static BOOL open_shared_pixels(DWORD share)
+{
+    SV_OPEN_LUID adapter = {SV_DISPLAY_ADAPTER,0};
+    if (D3DKMTOpenAdapterFromLuid(&adapter)) return FALSE;
+    SV_CREATE_DEVICE d = {.adapter=adapter.handle};
+    if (D3DKMTCreateDevice(&d)) return FALSE;
+    struct { DWORD device, share; void *data; DWORD bytes,total,driver,count; }
+        query = {d.device,share};
+    DWORD tag = 0;
+    struct { DWORD adapter, share; void *data; DWORD bytes; }
+        runtime = {adapter.handle,share,&tag,sizeof(tag)};
+    BOOL ok = !D3DKMTQueryResourceInfo(&query) && query.count==1 && query.bytes==4 &&
+        !query.total && !query.driver && !D3DKMTGetRuntimeData(&runtime) && tag==0x13572468;
+    for (int i=0; ok && i<2; ++i) {
+        struct { DWORD allocation; void *driver; DWORD size; UINT_PTR gpu,reserved[6]; } info = {0};
+        struct {
+            DWORD device,share,count;
+            void *info,*runtime;
+            DWORD bytes;
+            void *driver;
+            DWORD driver_bytes;
+            void *total;
+            DWORD total_bytes,resource;
+        } open = {d.device,share,1,&info,&tag,4};
+        tag = 0;
+        ok = !(i ? D3DKMTOpenResource2(&open) : D3DKMTOpenResource(&open)) && tag==0x13572468;
+        SV_LOCK_ALLOCATION lock = {.device=d.device,.allocation=info.allocation,.flags=16};
+        if (ok && !D3DKMTLock(&lock)) {
+            volatile DWORD *pixels = lock.data;
+            ok = pixels[0] == 0x11223344u + i;
+            pixels[0]++;
+            SV_UNLOCK_ALLOCATION unlock = {d.device,1,&info.allocation};
+            SV_ALLOCATION_LIST list = {d.device,open.resource,NULL,0};
+            ok = ok && !D3DKMTUnlock(&unlock) && !D3DKMTDestroyAllocation(&list);
+        } else ok = FALSE;
+    }
+    return !D3DKMTDestroyDevice(&d.device) && !D3DKMTCloseAdapter(&adapter.handle) && ok;
+}
+
+static void keyed_mutex_child(void)
+{
+    const WCHAR *s = GetCommandLineW();
+    if (!s) return;
+    while (*s && *s != '#') ++s;
+    if (!*s) return;
+    TEST_MUTEX_OPEN opened = {0};
+    for (++s; *s; ++s) {
+        if (*s < '0' || *s > '9') ExitProcess(10);
+        opened.share = opened.share*10 + (*s-'0');
+    }
+    if (D3DKMTOpenKeyedMutex(&opened)) ExitProcess(11);
+    long long due = -50000000;
+    TEST_MUTEX_WAIT wait = {opened.local,0x100000002ull,&due,0};
+    if (D3DKMTAcquireKeyedMutex(&wait) || (wait.fence >> 32) != 2) ExitProcess(12);
+    HWND other = FindWindowW(L"static",L"KmtShareOwner");
+    if (!other || FindWindowExW(NULL,NULL,L"STATIC",L"kmtshareowner") != other ||
+        FindWindowExW(NULL,other,L"STATIC",L"KmtShareOwner")) ExitProcess(14);
+    NtDisplayString("PASS cross-process window lookup\n");
+    if (!open_shared_pixels((DWORD)wait.fence)) ExitProcess(15);
+    NtDisplayString("PASS KMT shared resource mapping\n");
+    TEST_MUTEX_RELEASE release = {opened.local,0x300000004ull,0x400000005ull};
+    if (D3DKMTReleaseKeyedMutex(&release) || D3DKMTDestroyKeyedMutex(&opened.local))
+        ExitProcess(13);
+    ExitProcess(0);
+}
+
+static BOOL check_keyed_mutex(void)
+{
+    TEST_MUTEX_CREATE create = {0x100000001ull};
+    if (D3DKMTCreateKeyedMutex(&create)) return FALSE;
+    TEST_MUTEX_OPEN alias = {create.handles.share,0};
+    if (D3DKMTOpenKeyedMutex(&alias)) return FALSE;
+    long long zero = 0, due = -50000000;
+    TEST_MUTEX_WAIT wait = {create.handles.local,1,&zero,0};
+    BOOL ok = D3DKMTAcquireKeyedMutex(&wait)==258;
+    wait.key = create.key;
+    ok = ok && !D3DKMTAcquireKeyedMutex(&wait) && !wait.fence;
+    TEST_MUTEX_RELEASE release = {alias.local,0x100000002ull,0x200000003ull};
+    ok = ok && D3DKMTReleaseKeyedMutex(&release)<0;
+    release.local = create.handles.local;
+    HWND owner = CreateWindowExW(0,L"STATIC",L"KmtShareOwner",WS_POPUP,0,0,8,8,NULL,NULL,NULL,NULL);
+    SV_OPEN_LUID adapter = {SV_DISPLAY_ADAPTER,0};
+    HANDLE section = NULL;
+    long long length = 4096;
+    UINT_PTR size = 0;
+    void *view = NULL;
+    if (!owner || D3DKMTOpenAdapterFromLuid(&adapter) ||
+        NtCreateSection(&section,6,NULL,&length,4,0x8000000,NULL) ||
+        NtMapViewOfSection(section,(HANDLE)-1,&view,0,0,NULL,&size,2,0,4)) return FALSE;
+    CloseHandle(section);
+    SV_CREATE_DEVICE d = {.adapter=adapter.handle};
+    if (D3DKMTCreateDevice(&d)) return FALSE;
+    DWORD tag = 0x13572468;
+    *(volatile DWORD *)view = 0x11223344;
+    SV_ALLOCATION_INFO info = {.memory=view};
+    SV_CREATE_ALLOCATION allocation = {.device=d.device,.count=1,.info=&info,.flags=7,
+                                        .runtime=&tag,.runtime_bytes=4};
+    ok = ok && !D3DKMTCreateAllocation(&allocation) && allocation.share;
+    release.fence = 0x200000000ull | allocation.share;
+    WCHAR command[] = L"DESKTEST.EXE #0000000000";
+    DWORD share = create.handles.share;
+    for (int i=sizeof(command)/sizeof(*command)-2; command[i]!='#'; --i) {
+        command[i] = '0'+share%10;
+        share /= 10;
+    }
+    DWORD startup[26] = {104};
+    TEST_PROCESS_INFO child = {0};
+    if (ok && CreateProcessW(L"C:\\DESKTEST.EXE",command,NULL,NULL,FALSE,0,NULL,NULL,startup,&child)) {
+        CloseHandle(child.thread);
+        wait.timeout = &due;
+        wait.key = 0x300000004ull;
+        ok = !D3DKMTReleaseKeyedMutex(&release) && !D3DKMTAcquireKeyedMutex(&wait) &&
+             wait.fence == 0x400000005ull && !WaitForSingleObject(child.process,5000);
+        CloseHandle(child.process);
+    } else ok = FALSE;
+    if (*(volatile DWORD *)view != 0x11223346 || D3DKMTDestroyDevice(&d.device)) ok = FALSE;
+    struct { DWORD adapter, share; void *data; DWORD bytes; }
+        stale = {adapter.handle,allocation.share,&tag,4};
+    if (D3DKMTGetRuntimeData(&stale)>=0 || D3DKMTCloseAdapter(&adapter.handle)) ok = FALSE;
+    NtUnmapViewOfSection((HANDLE)-1,view);
+    DestroyWindow(owner);
+    if (D3DKMTDestroyKeyedMutex(&create.handles.local)) ok = FALSE;
+    wait.local = alias.local;
+    wait.timeout = &zero;
+    ok = ok && D3DKMTAcquireKeyedMutex(&wait)==0x80;
+    if (D3DKMTDestroyKeyedMutex(&alias.local)) ok = FALSE;
+    return ok && D3DKMTDestroyKeyedMutex(&alias.local)<0 && D3DKMTOpenKeyedMutex(&alias)<0;
+}
+
 void start(void)
 {
+    keyed_mutex_child();
     BOOL buffers = check_variant_buffers();
     NtDisplayString(buffers ? "PASS VARIANT and PROPVARIANT byte buffers\n" : "FAIL VARIANT and PROPVARIANT byte buffers\n");
     BOOL pump = check_pump();
@@ -1755,8 +2761,37 @@ void start(void)
     NtDisplayString(strip_ok ? "PASS image strip transparency\n" : "FAIL image strip transparency\n");
     BOOL images = strip_ok && check_images() && check_image_interfaces() && check_stock_icons();
     NtDisplayString(images ? "PASS system image lists\n" : "FAIL system image lists\n");
+    BOOL reporting = check_reporting();
+    NtDisplayString(reporting ? "PASS event and version APIs\n" : "FAIL event and version APIs\n");
+    BOOL keyed = check_keyed_mutex();
+    NtDisplayString(keyed ? "PASS KMT cross-process keyed mutex\n" : "FAIL KMT cross-process keyed mutex\n");
+    BOOL widths = check_event_argument_width();
+    NtDisplayString(widths ? "PASS event argument widths\n" : "FAIL event argument widths\n");
+    BOOL kmt_ok = check_kmt_device();
+    NtDisplayString(kmt_ok ? "PASS KMT device lifetime\n" : "FAIL KMT device lifetime\n");
+    BOOL memory_ok = check_memory_dc();
+    NtDisplayString(memory_ok ? "PASS borrowed memory DC\n" : "FAIL borrowed memory DC\n");
+    BOOL interface_ok = check_display_interface();
+    NtDisplayString(interface_ok ? "PASS display interface\n" : "FAIL display interface\n");
+    BOOL env_ok = check_ansi_environment();
+    NtDisplayString(env_ok ? "PASS ANSI environment lookup\n" : "FAIL ANSI environment lookup\n");
+    BOOL adapter_ok = check_adapter();
+    NtDisplayString(adapter_ok ? "PASS display adapter\n" : "FAIL display adapter\n");
+    BOOL display = check_display();
+    NtDisplayString(display ? "PASS display enumeration\n" : "FAIL display enumeration\n");
     BOOL volume = check_volume();
     NtDisplayString(volume ? "PASS FAT volume geometry\n" : "FAIL FAT volume geometry\n");
+    /* This guest exercises both sides of RegisterSessionPort itself.
+     * Reserve the session for the test compositor before creating the shell. */
+    HANDLE service_key = NULL;
+    DWORD disabled = 4;
+    if (RegOpenKeyExW((HANDLE)(UINT_PTR)0x80000002u,
+                      L"SYSTEM\\CurrentControlSet\\Services\\UxSms", 0, 2, &service_key) ||
+        RegSetValueExW(service_key, L"Start", 0, 4, (const BYTE *)&disabled, sizeof(disabled))) {
+        NtDisplayString("FAIL isolate compositor session\n");
+        ExitProcess(1);
+    }
+    RegCloseKey(service_key);
     tray taskbar = {&table};
     HWND desktop = SHCreateDesktop(&taskbar);
     BOOL drag = desktop && check_drag(desktop);
@@ -1795,6 +2830,25 @@ void start(void)
     HWND client = CreateWindowExW(0, cls.lpszClassName, NULL, WS_POPUP | WS_VSCROLL,
                                     0, 0, 100, 100, NULL, NULL, NULL, NULL);
     ok = ok && !SetShellWindow(client) && GetShellWindow() == desktop;
+    BOOL policy = check_window_policy(client), sync = check_named_sync();
+    NtDisplayString(policy ? "PASS composition policy and regions\n" : "FAIL composition policy and regions\n");
+    NtDisplayString(sync ? "PASS named sync and pulse\n" : "FAIL named sync and pulse\n");
+    ok = ok && policy && sync;
+    BOOL signal = check_signal_wait();
+    NtDisplayString(signal ? "PASS signal wait and WER\n" : "FAIL signal wait and WER\n");
+    ok = ok && signal;
+    BOOL messages = check_port_messages();
+    NtDisplayString(messages ? "PASS LPC request reply\n" : "FAIL LPC request reply\n");
+    ok = ok && messages;
+    BOOL port = check_session_port();
+    NtDisplayString(port ? "PASS session port\n" : "FAIL session port\n");
+    ok = ok && port;
+    BOOL power = check_power(client);
+    NtDisplayString(power ? "PASS power setting notifications\n" : "FAIL power setting notifications\n");
+    ok = ok && power;
+    BOOL relations = check_window_relations(client);
+    NtDisplayString(relations ? "PASS window relations\n" : "FAIL window relations\n");
+    ok = ok && relations;
     BOOL queue = check_queue(), input = check_input(client);
     BOOL transform = check_transform(), dispatch = check_dispatch();
     NtDisplayString(queue ? "PASS thread queue\n" : "FAIL thread queue\n");
@@ -1872,7 +2926,12 @@ void start(void)
     GlobalDeleteAtom(name);
     ShellDDEInit(FALSE);
     NtDisplayString(connected ? "PASS shell DDE initiation\n" : "FAIL shell DDE initiation\n");
+    destroy_target = client;
+    BOOL destroy = !IsWindowInDestroy(client);
     DestroyWindow(client);
+    destroy = destroy && seen_destroy && !IsWindowInDestroy(client);
+    NtDisplayString(destroy ? "PASS destruction state\n" : "FAIL destruction state\n");
+    ok = ok && destroy;
     DWORD initial = 0, value = 0, readback = 0x42;
     SHGetSetSettings(&initial, 0x4000, FALSE);
     value = initial ^ 0x1000;
@@ -1901,5 +2960,5 @@ void start(void)
     ok = ok && again && again != desktop && GetShellWindow() == again &&
          DestroyWindow(again) && !GetShellWindow();
     NtDisplayString(ok ? "PASS shell desktop lifecycle\n" : "FAIL shell desktop lifecycle\n");
-    ExitProcess(!(buffers && pump && apartments && binding && clsid_keys && default_show && subscription && scheduler_ok && resolver_ok && site_ok && context_ok && registration_ok && split_ok && font_ok && list_ok && view_ok && vm_ok && cursor_ok && combo_ok && toolbar_ok && rebar_ok && pager_ok && tooltip_ok && link_ok && records && worker && pointers && queue && input && transform && dispatch && bags && helpers && measurement && ansiRegistry && categoriesOk && descriptions && conditionOk && stack && bars && scroll && search && selection && resources && images && properties && formats && volume && ok && notify && signaled && connected && settings));
+    ExitProcess(!(buffers && pump && apartments && binding && clsid_keys && default_show && subscription && scheduler_ok && resolver_ok && site_ok && context_ok && registration_ok && split_ok && font_ok && list_ok && view_ok && vm_ok && cursor_ok && combo_ok && toolbar_ok && rebar_ok && pager_ok && tooltip_ok && link_ok && records && worker && pointers && queue && input && transform && dispatch && bags && helpers && measurement && ansiRegistry && categoriesOk && descriptions && conditionOk && stack && bars && scroll && search && selection && resources && images && properties && formats && reporting && keyed && widths && kmt_ok && memory_ok && interface_ok && env_ok && adapter_ok && display && volume && ok && notify && signaled && connected && settings));
 }

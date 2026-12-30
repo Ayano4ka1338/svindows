@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 /* Actual USER/GDI implementations, two fake processes, no guest test EXE. */
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,24 @@ GFX_FRAMEBUFFER GfxFramebuffer;
 UINT64 NtUserGetSystemMetrics(UINT64 *args) { (void)args; return 0; }
 UINT64 NtUserGetSysColor(UINT64 *args) { (void)args; return 0; }
 PKTHREAD KeGetCurrentThread(void) { return current; }
+static pthread_mutex_t raster_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local BOOL raster_owned;
+
+UINT64 KiAcquireRawSpinLock(PKSPIN_LOCK lock)
+{
+    assert(lock == &g_w32k_raster_lock && !raster_owned);
+    assert(!pthread_mutex_lock(&raster_mutex));
+    raster_owned = TRUE;
+    return 0;
+}
+
+void KiReleaseRawSpinLock(PKSPIN_LOCK lock, UINT64 state)
+{
+    assert(lock == &g_w32k_raster_lock && raster_owned && !state);
+    raster_owned = FALSE;
+    assert(!pthread_mutex_unlock(&raster_mutex));
+}
+
 static UINT64 test_tick;
 UINT64 KeGetTickCount(void) { return test_tick; }
 void KeYield(void) { abort(); }
@@ -551,6 +570,53 @@ static void check_shell_window_hooks(void)
     puts("PASS shell hook registration and cross-process window notifications");
 }
 
+/* A capture temporarily changes the raster target. Race it against desktop
+ * redraws with enough siblings to exercise insertion into the paint list. */
+static pthread_barrier_t paint_start;
+
+static void *capture_worker(void *arg)
+{
+    UINT16 slot = *(UINT16 *)arg;
+    UINT32 stride = GfxFramebuffer.Width + 3;
+    UINT32 *pixels = calloc(stride * GfxFramebuffer.Height, sizeof(*pixels));
+    assert(pixels);
+    pthread_barrier_wait(&paint_start);
+    for (unsigned i = 0; i < 250; ++i) {
+        assert(W32kComposeWindow(slot, pixels, stride));
+        assert(pixels[75 * stride + 60] == 0xffffff);
+    }
+    free(pixels);
+    return NULL;
+}
+
+static void check_concurrent_composition(UINT16 parent)
+{
+    UINT32 *desktop = g_w32k_composite;
+    for (UINT16 i = 100; i < 132; ++i) {
+        assert(!W32kWindowExists(i));
+        g_w32k[i] = (W32K_WINDOW_STATE){.Kind=W32K_KIND_CHILD, .Parent=parent,
+            .Visible=TRUE, .W=8, .H=8};
+        g_w32k_presented[i] = 132 - i;
+        W32kRaise(i);
+    }
+    pthread_t worker;
+    assert(!pthread_barrier_init(&paint_start, NULL, 2));
+    assert(!pthread_create(&worker, NULL, capture_worker, &parent));
+    pthread_barrier_wait(&paint_start);
+    for (unsigned i = 0; i < 250; ++i) {
+        W32kScreenCompose();
+        assert(GfxFramebuffer.Base[75 * (GfxFramebuffer.Pitch / 4) + 60] == 0);
+    }
+    assert(!pthread_join(worker, NULL));
+    pthread_barrier_destroy(&paint_start);
+    assert(g_w32k_composite == desktop);
+    for (UINT16 i = 100; i < 132; ++i) {
+        W32kScreenWindowDestroyed(i);
+        g_w32k_presented[i] = 0;
+    }
+    puts("PASS concurrent desktop composition and off-screen capture");
+}
+
 static void check_retained_window_painting(void)
 {
     enum { WIDTH = 240, HEIGHT = 180, STRIDE = WIDTH + 3 };
@@ -687,6 +753,7 @@ static void check_retained_window_painting(void)
     assert(screen[75 * STRIDE + 60] == 0 && g_w32k_composite == desktop_target);
     assert(W32kComposeWindow((UINT16)popup, before, STRIDE));
     assert(before[75 * STRIDE + 60] == 0);
+    check_concurrent_composition(slot);
     puts("PASS independent Xorg window rasters exclude unrelated overlapping windows");
     W32K_XORG *export = calloc(1,sizeof(*export)); assert(export);
     export->Socket=(LINUX_SOCKET *)1; export->Mask=0xffff; export->Depth=24;

@@ -20,6 +20,8 @@ int main(void)
     int signed_value = 0;
     assert(swscanf_s(L" -27%", L"%d%%", &signed_value) == 1 && signed_value == -27);
     WCHAR text[5] = {0};
+    assert(swscanf(L"word 7", L"%4s %u", text, &first) == 2);
+    assert(text[3] == 'd' && !text[4] && first == 7);
     assert(swscanf_s(L"test", L"%s", text, 5u) == 1 && text[3] == 't' && !text[4]);
     assert(swscanf_s(L"longer", L"%s", text, 5u) == 0 && !text[0] && g_errno == 34);
     assert(swscanf_s(L"abc", L"%2c", text, 5u) == 1 && text[0] == 'a' && text[1] == 'b');

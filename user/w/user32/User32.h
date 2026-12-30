@@ -476,6 +476,8 @@ USER32_API void      PostQuitMessage(int exit_code);
 /* Painting and geometry. */
 USER32_API HDC       BeginPaint(HWND hwnd, PAINTSTRUCT *paint);
 USER32_API BOOL      EndPaint(HWND hwnd, const PAINTSTRUCT *paint);
+USER32_API DWORD     GetWindowThreadProcessId(HWND, DWORD *);
+USER32_API int       GetUpdateRgn(HWND, HRGN, BOOL);
 USER32_API BOOL      InvalidateRect(HWND hwnd, const RECT *rect, BOOL erase);
 USER32_API BOOL      ValidateRect(HWND hwnd, const RECT *rect);
 USER32_API HDC       GetDC(HWND hwnd);
@@ -486,6 +488,30 @@ USER32_API BOOL      SetWindowPos(HWND hwnd, HWND insert_after, int x, int y,
                                   int width, int height, UINT flags);
 USER32_API BOOL      MoveWindow(HWND hwnd, int x, int y, int width, int height,
                                 BOOL repaint);
+typedef struct {
+    DWORD cb;
+    WCHAR DeviceName[32], DeviceString[128];
+    DWORD StateFlags;
+    WCHAR DeviceID[128], DeviceKey[128];
+} SV_DISPLAY_DEVICEW;
+
+typedef struct {
+    WCHAR dmDeviceName[32];
+    WORD dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    DWORD dmFields;
+    POINT dmPosition;
+    DWORD dmDisplayOrientation, dmDisplayFixedOutput;
+    WORD printerFields[5];
+    WCHAR dmFormName[32];
+    WORD dmLogPixels;
+    DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    DWORD trailing[8];
+} SV_DEVMODEW;
+_Static_assert(sizeof(SV_DISPLAY_DEVICEW) == 840, "DISPLAY_DEVICEW layout");
+_Static_assert(sizeof(SV_DEVMODEW) == 220, "DEVMODEW layout");
+USER32_API BOOL EnumDisplayDevicesW(const WCHAR *, DWORD, SV_DISPLAY_DEVICEW *, DWORD);
+USER32_API BOOL EnumDisplaySettingsExW(const WCHAR *, DWORD, SV_DEVMODEW *, DWORD);
+USER32_API BOOL EnumDisplaySettingsW(const WCHAR *, DWORD, SV_DEVMODEW *);
 USER32_API int       GetSystemMetrics(int index);
 USER32_API DWORD     GetSysColor(int index);
 

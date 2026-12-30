@@ -1171,3 +1171,57 @@ __declspec(dllexport) float log10f(float value)
     if (value < 0) { g_errno = 33; return __builtin_nanf(""); }
     return (float)log10((double)value);
 }
+
+__declspec(dllexport) double _wtof(const WCHAR *text) { return wcstod(text, 0); }
+__declspec(dllexport) float atanf(float x) { return (float)atan(x); }
+__declspec(dllexport) float asinf(float x) { return (float)asin(x); }
+__declspec(dllexport) float acosf(float x) { return (float)acos(x); }
+
+__declspec(dllexport) float powf(float x, float y)
+{
+    if (x == 1 || y == 0) return 1;
+    if (x != x || y != y) return x + y;
+    int odd = y > -16777216.0f && y < 16777216.0f && (int)y == y && ((int)y & 1);
+    float magnitude = x < 0 ? -x : x;
+    if (magnitude == 0 || magnitude == __builtin_inff()) {
+        float v = y > 0 ? magnitude : 1.0f / magnitude;
+        return odd ? v : __builtin_fabsf(v);
+    }
+    if (x == -1 && __builtin_isinf(y)) return 1;
+    if (x < 0 && y > -16777216.0f && y < 16777216.0f && (int)y != y)
+        return __builtin_nanf("");
+    float result = expf((float)(y * log(magnitude)));
+    return odd ? -result : result;
+}
+
+typedef struct { long quot, rem; } SV_LDIV;
+__declspec(dllexport) SV_LDIV ldiv(long numerator, long denominator)
+{
+    return (SV_LDIV){numerator / denominator, numerator % denominator};
+}
+
+__declspec(dllexport) char *_ultoa(unsigned long value, char *out, int radix)
+{
+    if (!out || radix < 2 || radix > 36) { g_errno = 22; return 0; }
+    char digits[32];
+    unsigned n = 0;
+    do {
+        digits[n++] = "0123456789abcdefghijklmnopqrstuvwxyz"[value % radix];
+        value /= radix;
+    } while (value);
+    for (unsigned i = 0; i < n; ++i) out[i] = digits[n-1-i];
+    out[n] = 0;
+    return out;
+}
+
+__declspec(dllexport) int iswxdigit(WCHAR c)
+{
+    return ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+            (c >= 'A' && c <= 'F')) ? 0x80 : 0;
+}
+
+__declspec(dllimport) void RtlUnwind(void *frame, void *ip, void *record, void *value);
+__declspec(dllexport) void _local_unwind(void *frame, void *ip)
+{
+    RtlUnwind(frame, ip, 0, 0);
+}

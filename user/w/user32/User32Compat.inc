@@ -1,3 +1,4 @@
+#include "SvDisplay.h"
 __declspec(dllimport) UINT64 NtUserClassLong(HWND hwnd, int index, LONG_PTR value, UINT write);
 /* Compatibility APIs used by the Windows 7 calculator. The kernel owns
  * actual windows; this client-side table keeps the small pieces of USER state
@@ -40,8 +41,6 @@ typedef struct {
     void (*ReleaseStore)(void *);
     BOOL Used;
     RECT NormalRect;
-    RECT RegionBounds;
-    BOOL HasRegion;
     int ShowCmd;
     SV_SCROLL_STATE Scroll[2];
     struct { const WCHAR *Name; HANDLE Value; } Props[SV_USER_PROPS];
@@ -319,6 +318,7 @@ USER32_API HANDLE GetClipboardData(UINT format)
 USER32_API HANDLE SetClipboardData(UINT format, HANDLE data)
 { if (!g_sv_clipboard_open || format >= 32 || !data) return 0; g_sv_clipboard[format]=data; clipboard_changed = TRUE; return data; }
 
+static BOOL power_remove(HWND window, HANDLE cookie);
 #include "User32Menus.inc"
 #include "User32Scroll.inc"
 
@@ -344,6 +344,7 @@ USER32_API HWND GetAncestor(HWND hwnd, UINT flags)
     return hwnd == desktop ? NULL : desktop;
 }
 #include "User32WindowBatch.inc"
+#include "User32Power.inc"
 
 USER32_API DWORD GetMessageExtraInfo(void) { return 0; }
 #include "User32Accelerators.inc"
@@ -362,38 +363,31 @@ USER32_API int GetClassNameW(HWND hwnd, WCHAR *buffer, int capacity)
     int n=0; while(s->ClassName[n] && n+1<capacity){buffer[n]=s->ClassName[n];n++;}
     buffer[n]=0; return n;
 }
+typedef struct { USHORT length, maximum; const WCHAR *buffer; } SV_FIND_NAME;
+__declspec(dllimport) UINT64 NtUserFindWindowEx(HWND,HWND,const SV_FIND_NAME *,
+                                                const SV_FIND_NAME *,DWORD);
 USER32_API HWND FindWindowExW(HWND parent, HWND after, const WCHAR *class_name,
                                const WCHAR *title)
 {
-    if (parent == GetDesktopWindow()) parent = NULL;
-    WCHAR name[256];
-    for (HWND child = GetWindow(parent,5); child; child = GetWindow(child,2)) {
-        if (after) {
-            if (child == after) after = NULL;
-            continue;
-        }
-        if (class_name) {
-            if (IS_INTRESOURCE(class_name)) {
-                if ((ATOM)NtUserClassLong(child,-32,0,0) != (ATOM)(UINT_PTR)class_name) continue;
-            } else if (!GetClassNameW(child,name,256) ||
-                       !sv_user_wide_equal(name,class_name)) continue;
-        }
-        if (title) {
-            name[0] = 0;
-            GetWindowTextW(child,name,256);
-            if (!sv_user_wide_equal(name,title)) continue;
-        }
-        return child;
+    SV_FIND_NAME cls = {0,0,class_name}, text = {0,0,title};
+    if (class_name && !IS_INTRESOURCE(class_name)) {
+        int n = sv_wcslen(class_name);
+        if (n > 32766) return NULL;
+        cls.length = n*2;
+        cls.maximum = cls.length+2;
     }
-    return NULL;
+    if (title) {
+        int n = sv_wcslen(title);
+        if (n > 32766) return NULL;
+        text.length = n*2;
+        text.maximum = text.length+2;
+    }
+    return (HWND)(UINT_PTR)NtUserFindWindowEx(parent,after,class_name ? &cls : NULL,
+                                              title ? &text : NULL,0);
 }
 USER32_API HWND FindWindowW(const WCHAR *class_name, const WCHAR *title)
-{
-    for(UINT i=0;i<SV_USER_WINDOWS;i++) { SV_USER_WINDOW_STATE *s=&g_sv_windows[i];
-        if(s->Used && (!class_name || sv_user_wide_equal(class_name,s->ClassName)) &&
-           (!title || sv_user_wide_equal(title,s->Title))) return s->Window; }
-    return 0;
-}
+{ return FindWindowExW(NULL,NULL,class_name,title); }
+
 USER32_API HWND GetTopWindow(HWND parent)
 {
     return GetWindow(parent,5); /* GW_CHILD */
@@ -773,10 +767,83 @@ USER32_API HANDLE MonitorFromWindow(HWND hwnd, DWORD flags)
 { (void)flags;return sv_user_state(hwnd)?(HANDLE)1:0; }
 USER32_API HANDLE MonitorFromRect(const RECT *rect, DWORD flags)
 { (void)rect;(void)flags;return (HANDLE)1; }
+static const WCHAR display_name[] = L"\\\\.\\DISPLAY1";
+
+static BOOL primary_display(const WCHAR *name)
+{
+    for (UINT i = 0; i < sizeof(display_name)/sizeof(WCHAR); i++) {
+        WCHAR c = name[i];
+        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        if (c != display_name[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+static void display_copy(WCHAR *dst, const WCHAR *src)
+{
+    while ((*dst++ = *src++)) {}
+}
+
+/* The framebuffer exposes one adapter and one attached monitor. Respect
+ * older DISPLAY_DEVICEW sizes by returning only complete fields. */
+USER32_API BOOL EnumDisplayDevicesW(const WCHAR *name, DWORD index,
+                                   SV_DISPLAY_DEVICEW *out, DWORD flags)
+{
+    if (!out || out->cb < sizeof(DWORD) || index || (name && !primary_display(name)))
+        return FALSE;
+#define HAS_FIELD(field) (out->cb >= __builtin_offsetof(SV_DISPLAY_DEVICEW, field) + sizeof(out->field))
+    if (HAS_FIELD(DeviceName))
+        display_copy(out->DeviceName, name ? L"\\\\.\\DISPLAY1\\Monitor0" : display_name);
+    if (HAS_FIELD(DeviceString))
+        display_copy(out->DeviceString, name ? L"" SV_MONITOR_DESCRIPTION : L"" SV_FRAMEBUFFER_DESCRIPTION);
+    if (HAS_FIELD(StateFlags))
+        out->StateFlags = name ? 3u : 5u;
+    if (HAS_FIELD(DeviceID)) {
+        const WCHAR *id = name ? L"MONITOR\\Default_Monitor\\" SV_MONITOR_CLASS_ID "\\0000" : L"ROOT\\DISPLAY";
+        display_copy(out->DeviceID, (flags & 1) ? (name ? SV_MONITOR_INTERFACE : SV_DISPLAY_INTERFACE) : id);
+    }
+    if (HAS_FIELD(DeviceKey))
+        display_copy(out->DeviceKey, name ? L"" SV_MONITOR_KEY : L"" SV_VIDEO_KEY);
+#undef HAS_FIELD
+    return TRUE;
+}
+
+USER32_API BOOL EnumDisplaySettingsExW(const WCHAR *name, DWORD index,
+                                      SV_DEVMODEW *mode, DWORD flags)
+{
+    (void)flags;
+    if (!mode || mode->dmSize < __builtin_offsetof(SV_DEVMODEW, trailing) ||
+        (name && *name && !primary_display(name)) ||
+        (index && index != (DWORD)-1 && index != (DWORD)-2))
+        return FALSE;
+    int width = GetSystemMetrics(SM_CXSCREEN), height = GetSystemMetrics(SM_CYSCREEN);
+    if (width <= 0 || height <= 0) return FALSE;
+    WORD size = mode->dmSize < sizeof(*mode) ? mode->dmSize : sizeof(*mode);
+    for (UINT i = 0; i < size; i++) ((volatile BYTE *)mode)[i] = 0;
+    mode->dmSize = size;
+    mode->dmSpecVersion = 0x401;
+    display_copy(mode->dmDeviceName, display_name);
+    /* DM_POSITION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT */
+    mode->dmFields = 0x001c0020;
+    mode->dmBitsPerPel = 32;
+    mode->dmPelsWidth = width;
+    mode->dmPelsHeight = height;
+    mode->dmDisplayFrequency = 60;
+    mode->dmFields |= 0x00400000u;
+    return TRUE;
+}
+
+USER32_API BOOL EnumDisplaySettingsW(const WCHAR *name, DWORD index, SV_DEVMODEW *mode)
+{
+    return EnumDisplaySettingsExW(name, index, mode, 0);
+}
+
 USER32_API BOOL GetMonitorInfoW(HANDLE monitor, SV_MONITORINFO *info)
 {
     if(!monitor||!info||info->Size<sizeof(*info))return FALSE;
     info->Monitor = (RECT){0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (info->Size >= sizeof(*info) + 32 * sizeof(WCHAR))
+        display_copy((WCHAR *)(info + 1), display_name);
     info->Flags = 1;
     return SvNtUserAppBar((DWORD)-1, &info->Work) != 0;
 }
@@ -1334,6 +1401,9 @@ USER32_API BOOL IsProcessDPIAware(void)
 { return g_process_dpi_aware; }
 
 __declspec(dllimport) UINT64 SvNtUserQueryWindowState(HWND window);
+USER32_API BOOL IsWindowInDestroy(HWND window)
+{ return (SvNtUserQueryWindowState(window)&16)!=0; }
+
 USER32_API BOOL IsWindow(HWND window)
 { return (SvNtUserQueryWindowState(window)&1)!=0; }
 USER32_API BOOL IsHungAppWindow(HWND window)

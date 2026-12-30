@@ -98,6 +98,7 @@ UINT64 NtOpenThreadToken(UINT64 *args);
 UINT64 NtOpenThread(UINT64 *args);
 UINT64 NtSuspendThread(UINT64 *args);
 UINT64 NtResumeThread(UINT64 *args);
+UINT64 NtCancelSynchronousIoFile(UINT64 *args);
 UINT64 NtQueryThreadPriority(UINT64 *args);
 UINT64 NtSetThreadPriority(UINT64 *args);
 NTSTATUS PsTerminateThreadByHandle(HANDLE handle, NTSTATUS exit_status);
@@ -129,6 +130,25 @@ UINT64 NtQueryTimer(UINT64 *args);
  *   NtWaitForSingleObject(handle)              -> NTSTATUS
  *   NtCreateThread(entry, arg)                 -> thread HANDLE
  */
+UINT64 NtRequestPort(UINT64 *args);
+UINT64 NtRequestWaitReplyPort(UINT64 *args);
+UINT64 NtReplyPort(UINT64 *args);
+UINT64 NtReplyWaitReceivePort(UINT64 *args);
+UINT64 NtConnectPort(UINT64 *args);
+UINT64 NtAcceptConnectPort(UINT64 *args);
+UINT64 NtCompleteConnectPort(UINT64 *args);
+UINT64 NtAlpcConnectPort(UINT64 *args);
+UINT64 NtAlpcSendWaitReceivePort(UINT64 *args);
+UINT64 SvNtGetThreadId(UINT64 *args);
+UINT64 NtSignalAndWaitForSingleObject(UINT64 *args);
+UINT64 NtOpenSemaphore(UINT64 *args);
+UINT64 NtOpenMutant(UINT64 *args);
+UINT64 NtPulseEvent(UINT64 *args);
+UINT64 NtAllocateLocallyUniqueId(UINT64 *args);
+UINT64 NtCreateWaitablePort(UINT64 *args);
+UINT64 SvNtUserSessionPort(UINT64 *args);
+BOOLEAN PsOwnsSessionPort(PKPROCESS process);
+BOOLEAN PsReleaseSessionPort(PKPROCESS process);
 UINT64 NtCreateEvent(UINT64 *args);
 UINT64 NtSetEvent(UINT64 *args);
 UINT64 NtWaitForSingleObject(UINT64 *args);

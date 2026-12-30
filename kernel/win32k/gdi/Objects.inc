@@ -85,6 +85,7 @@ typedef struct _W32K_DC {
     BOOLEAN WindowPresented;
     BOOLEAN HasTransparentPixels;
     BOOLEAN Painting;
+    UINT64 RenderingThread;
     BOOLEAN Dirty;
     BOOLEAN StandaloneDisplay;
     INT32 DirtyLeft, DirtyTop, DirtyRight, DirtyBottom;

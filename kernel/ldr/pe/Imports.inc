@@ -605,7 +605,8 @@ static UINT64 LdrpLoadModuleWorker(const char *name)
         return LdrpLoadModule("advapi32.dll");
     if (ci_starts_with(name, "api-ms-win-core-localregistry-"))
         return LdrpLoadModule("advapi32.dll");
-    if (ci_starts_with(name, "api-ms-win-security-"))
+    if (ci_starts_with(name, "api-ms-win-service-management-") ||
+        ci_starts_with(name, "api-ms-win-security-"))
         return LdrpLoadModule("advapi32.dll");
 
     /* Resolve this API-set family only if its actual host DLL is available. */

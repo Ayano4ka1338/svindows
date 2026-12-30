@@ -462,6 +462,7 @@ __declspec(dllimport) UINT64 NtUserGetSysColor(int index);
 #define SV_SM_COUNT       0x61       /* GetSystemMetrics rejects >= 0x60 */
 #define SV_SYSCOLOR_COUNT 31
 
+__declspec(dllimport) UINT64 SvNtUserRedirection(UINT);
 USER32_API int GetSystemMetrics(int index)
 {
     if (index < 0 || index >= SV_SM_COUNT)
@@ -921,60 +922,96 @@ USER32_API BOOL GetClassInfoA(HINSTANCE instance, const char *name, SV_WNDCLASSA
     return TRUE;
 }
 
+__declspec(dllimport) UINT64 SvNtUserComposition(HWND, UINT, UINT_PTR, DWORD);
+
 USER32_API int SetWindowRgn(HWND hwnd, HRGN region, BOOL redraw)
 {
-    RECT window;
-    if (!GetWindowRect(hwnd, &window)) return 0;
-    SV_USER_WINDOW_STATE *state = sv_user_state(hwnd);
-    if (!state) {
-        SetLastError(8); /* ERROR_NOT_ENOUGH_MEMORY */
+    RECT bounds = {0};
+    if (region && (GetRgnBox(region, &bounds) != 2 || bounds.left || bounds.top)) {
+        SetLastError(50);
         return 0;
     }
-    if (region) {
-        RECT bounds;
-        if (GetRgnBox(region, &bounds) != 2 || bounds.left || bounds.top ||
-            bounds.right != window.right - window.left ||
-            bounds.bottom != window.bottom - window.top) {
-            SetLastError(50);
-            return 0;
-        }
-        state->RegionBounds = bounds;
-        DeleteObject(region);
+    if (!SvNtUserComposition(hwnd, 4, bounds.right, bounds.bottom)) {
+        SetLastError(IsWindow(hwnd) ? 50 : 1400);
+        return 0;
     }
-    state->HasRegion = region != NULL;
+    if (region) DeleteObject(region);
     if (redraw) InvalidateRect(hwnd, NULL, TRUE);
     return 1;
 }
 
 USER32_API int GetWindowRgnBox(HWND hwnd, RECT *bounds)
 {
-    if (!bounds || !IsWindow(hwnd)) return 0;
-    SV_USER_WINDOW_STATE *state = sv_user_state(hwnd);
-    if (!state || !state->HasRegion) return 0;
+    if (!bounds) return 0;
+    UINT64 size = SvNtUserComposition(hwnd, 3, 0, 0);
+    if (!size) return 0;
+    *bounds = (RECT){0, 0, (LONG)size, (LONG)(size >> 32)};
+    return 2;
+}
 
-    *bounds = state->RegionBounds;
-    return 2; /* SIMPLEREGION */
+USER32_API int GetWindowRgnEx(HWND hwnd, HRGN region, DWORD flags)
+{
+    RECT bounds;
+    if (flags & ~1u) { SetLastError(87); return 0; }
+    int type = GetWindowRgnBox(hwnd, &bounds);
+    if (!type || !SetRectRgn(region, bounds.left, bounds.top, bounds.right, bounds.bottom))
+        return 0;
+    return type;
+}
+
+USER32_API int GetWindowRgn(HWND hwnd, HRGN region)
+{
+    return GetWindowRgnEx(hwnd, region, 0);
 }
 
 typedef struct {
     DWORD Attribute;
     void *Data;
-    UINT_PTR Size;
+    DWORD Size;
 } SV_WINDOW_COMPOSITION_DATA;
 
-USER32_API BOOL SetWindowCompositionAttribute(HWND hwnd,
-    const SV_WINDOW_COMPOSITION_DATA *data)
+USER32_API BOOL GetWindowCompositionInfo(HWND hwnd, DWORD *info)
 {
-    if (!IsWindow(hwnd)) {
-        SetLastError(1400); /* ERROR_INVALID_WINDOW_HANDLE */
+    if (!SvNtUserComposition(hwnd, 0, (UINT_PTR)info, 0)) {
+        SetLastError(IsWindow(hwnd) ? 87 : 1400);
         return FALSE;
     }
-    if (!data || !data->Data || !data->Size) {
-        SetLastError(87); /* ERROR_INVALID_PARAMETER */
+    return TRUE;
+}
+
+static BOOL window_composition_attribute(HWND hwnd, const SV_WINDOW_COMPOSITION_DATA *data,
+                                         BOOL write)
+{
+    if (!IsWindow(hwnd)) { SetLastError(1400); return FALSE; }
+    if (!data || !data->Data || data->Size < sizeof(DWORD)) {
+        SetLastError(87);
         return FALSE;
     }
-    SetLastError(50); /* Window composition policy is unavailable. */
-    return FALSE;
+    if (!write && data->Attribute == 9) {
+        if (data->Size < sizeof(RECT)) { SetLastError(87); return FALSE; }
+        return GetWindowRect(hwnd, data->Data);
+    }
+    UINT64 result = SvNtUserComposition(hwnd, write ? 2 : 1, data->Attribute,
+                                         write ? *(DWORD *)data->Data : 0);
+    if (!result) { SetLastError(87); return FALSE; }
+    if (!write) *(DWORD *)data->Data = (DWORD)result;
+    return TRUE;
+}
+
+USER32_API BOOL SetWindowCompositionAttribute(HWND hwnd, const SV_WINDOW_COMPOSITION_DATA *data)
+{ return window_composition_attribute(hwnd, data, TRUE); }
+
+USER32_API BOOL GetWindowCompositionAttribute(HWND hwnd, SV_WINDOW_COMPOSITION_DATA *data)
+{ return window_composition_attribute(hwnd, data, FALSE); }
+
+/* GDI surfaces have no separate DX clip. The caller retains its GDI
+ * clip unless an explicit region is returned. */
+BOOL DwmGetDxRgn(HWND hwnd, DWORD flags, HRGN *out)
+{
+    if (!out || (flags & ~0x20u)) { SetLastError(87); return FALSE; }
+    if (!IsWindow(hwnd)) { SetLastError(1400); return FALSE; }
+    *out = NULL;
+    return TRUE;
 }
 
 __declspec(dllimport) UINT64 SvNtUserLayeredAttributes(HWND, BOOL, UINT64);
@@ -1147,4 +1184,70 @@ USER32_API BOOL DrawFrameControl(HDC dc, RECT *rect, UINT type, UINT state)
         ++rect->left; ++rect->top; --rect->right; --rect->bottom;
     }
     return painted;
+}
+
+#include "User32Display.inc"
+
+static WCHAR *ansi_resource(const char *text)
+{
+    if ((UINT_PTR)text <= 0xffff) return (WCHAR *)text;
+    ULONG count = 1;
+    while (text[count-1]) {
+        if (count == 65535) { SetLastError(87); return NULL; }
+        ++count;
+    }
+    WCHAR *wide = HeapAlloc(GetProcessHeap(),0,count * sizeof(WCHAR));
+    if (!wide) { SetLastError(8); return NULL; }
+    if (RtlMultiByteToUnicodeN(wide,count * sizeof(WCHAR),NULL,text,count) < 0) {
+        HeapFree(GetProcessHeap(),0,wide);
+        SetLastError(1113);
+        return NULL;
+    }
+    return wide;
+}
+
+static void free_ansi_resource(WCHAR *text)
+{
+    if ((UINT_PTR)text > 0xffff) HeapFree(GetProcessHeap(),0,text);
+}
+
+USER32_API HICON LoadIconA(HINSTANCE instance, const char *name)
+{
+    WCHAR *wide = ansi_resource(name);
+    HICON icon = wide ? LoadIconW(instance,wide) : NULL;
+    free_ansi_resource(wide);
+    return icon;
+}
+
+USER32_API ATOM RegisterClassA(const WNDCLASSW *cls)
+{
+    if (!cls) return 0;
+    WNDCLASSW wide = *cls;
+    WCHAR *name = ansi_resource((const char *)cls->lpszClassName);
+    WCHAR *menu = ansi_resource((const char *)cls->lpszMenuName);
+    wide.lpszClassName = name;
+    wide.lpszMenuName = menu;
+    ATOM atom = name && (menu || !cls->lpszMenuName) ? RegisterClassW(&wide) : 0;
+    free_ansi_resource(menu);
+    free_ansi_resource(name);
+    return atom;
+}
+
+USER32_API HWND CreateWindowExA(DWORD ex, const char *cls, const char *caption,
+    DWORD style, int x, int y, int width, int height, HWND parent, HMENU menu,
+    HINSTANCE instance, void *param)
+{
+    WCHAR *name = ansi_resource(cls);
+    WCHAR *title = ansi_resource(caption);
+    HWND hwnd = NULL;
+    if (name && (title || !caption))
+        hwnd = CreateWindowExW(ex,name,title,style,x,y,width,height,parent,menu,instance,param);
+    free_ansi_resource(title);
+    free_ansi_resource(name);
+    return hwnd;
+}
+
+USER32_API LONG SetWindowLongA(HWND hwnd, int index, LONG value)
+{
+    return SetWindowLongW(hwnd,index,value);
 }

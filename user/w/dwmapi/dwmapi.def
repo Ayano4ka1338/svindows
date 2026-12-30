@@ -3,6 +3,7 @@ EXPORTS
     DwmDefWindowProc
     DwmEnableBlurBehindWindow
     DwmExtendFrameIntoClientArea
+    DwmFlush
     DwmGetColorizationColor
     DwmGetWindowAttribute
     DwmIsCompositionEnabled
@@ -16,3 +17,5 @@ EXPORTS
     DwmpQueryThumbnailType @114 NONAME
     DwmpRegisterThumbnail @124 NONAME
     DwmpGetColorizationParameters @127 NONAME
+    DwmpDxGetWindowSharedSurface @100 NONAME
+    DwmpDxUpdateWindowSharedSurface @101 NONAME

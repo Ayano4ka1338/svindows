@@ -181,6 +181,9 @@ void IoPrepareFileForWindows(HANDLE handle);
 /* Open a handle to the shared console device in the current process's
  * handle table; used when a Linux VT stream is handed to a PE child. */
 NTSTATUS IoOpenConsoleKernel(HANDLE *out);
+struct _KPROCESS;
+NTSTATUS IoAttachProcessConsole(struct _KPROCESS *process, struct _KPROCESS *parent,
+                                BOOLEAN create, const UINT16 *title, UINT32 length);
 NTSTATUS IoIsConsoleFile(HANDLE handle);
 NTSTATUS IoIsConsoleFileInTable(POB_HANDLE_TABLE table, HANDLE handle);
 NTSTATUS IoReadHandleKernel(HANDLE handle, void *buffer, SIZE_T length,
@@ -213,6 +216,7 @@ void IoConsoleInputCharacter(char c);
 UINT64 NtCreateFile(UINT64 *args);
 UINT64 NtOpenFile(UINT64 *args);
 UINT64 NtReadFile(UINT64 *args);
+UINT64 NtFsControlFile(UINT64 *args);
 UINT64 NtQueryInformationFile(UINT64 *args);
 UINT64 NtWriteFile(UINT64 *args);
 UINT64 NtQueryDirectoryFile(UINT64 *args);

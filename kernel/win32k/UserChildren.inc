@@ -43,7 +43,7 @@ void W32kScreenSetParent(UINT16 slot, UINT16 parent)
     }
     for (UINT16 ancestor = parent; ancestor; ancestor = W32kWindowParent(ancestor))
         if (ancestor == slot) return;
-    UINT64 flags = KiIrqSave();
+    UINT64 flags = KiAcquireRawSpinLock(&g_w32k_raster_lock);
     g_w32k[slot].Parent = parent;
     /* CreateWindow places a new child below existing siblings. Raising every
      * new child hides overlapping controls that the application created first. */
@@ -51,13 +51,13 @@ void W32kScreenSetParent(UINT16 slot, UINT16 parent)
     for(UINT16 w=g_w32k_top;w;w=g_w32k[w].ZPrev)
         if(w!=slot&&g_w32k[w].Parent==parent)lowest=w;
     if(lowest){
-        W32kUnlink(slot);
+        W32kUnlinkLocked(slot);
         UINT16 below=g_w32k[lowest].ZPrev;
         g_w32k[slot].ZPrev=below;g_w32k[slot].ZNext=lowest;
         g_w32k[lowest].ZPrev=slot;
         if(below)g_w32k[below].ZNext=slot;
     }
-    KiIrqRestore(flags);
+    KiReleaseRawSpinLock(&g_w32k_raster_lock, flags);
 }
 
 static UINT16 W32kChildAt(UINT16 parent, INT32 x, INT32 y, unsigned depth)
@@ -86,7 +86,7 @@ static void W32kPaintChildren(UINT16 parent, INT32 x, INT32 y, INT32 w, INT32 h,
                               unsigned unused)
 {
     (void)unused;
-    /* Paint runs under the same IRQ exclusion as g_w32k_composite.
+    /* Paint runs under the raster lock shared with g_w32k_composite.
      * Keep the traversal stack off the syscall stack as the table grows. */
     static struct FRAME {
         UINT16 parent, next;

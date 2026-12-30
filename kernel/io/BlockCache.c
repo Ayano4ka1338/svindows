@@ -1,11 +1,13 @@
 /*
  * io/BlockCache.c - small write-back cache for the boot disk.
  *
- * The current system is uniprocessor and all filesystem I/O is synchronous.
+ * Disk requests complete synchronously. A cache entry is only valid while
+ * holding the cache lock, including the copy to or from the caller.
  * Dirty entries remain memory-resident until an explicit flush, close-time
  * filesystem flush, or dirty eviction. Reads always observe cached writes.
  */
 #include <svindows/Io.h>
+#include <svindows/Ke.h>
 #include <svindows/Rtl.h>
 
 #define IO_BLOCK_CACHE_ENTRIES 64
@@ -30,6 +32,8 @@ typedef struct _IO_BLOCK_BACKUP {
     UINT8 Data[ATA_SECTOR_SIZE];
 } IO_BLOCK_BACKUP;
 
+static KSPIN_LOCK g_block_lock;
+static PKTHREAD g_transaction_owner;
 static IO_BLOCK_CACHE_ENTRY g_block_cache[IO_BLOCK_CACHE_ENTRIES];
 static UINT32 g_block_stamp;
 static INT64 g_write_fault_after = IO_FAULT_AFTER_WRITES;
@@ -55,12 +59,17 @@ static BOOLEAN IopWriteSector(UINT32 lba, const void *data)
 
 void IoBlockSetWriteFault(INT64 count)
 {
+    UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
     g_write_fault_after = count;
+    KiReleaseRawSpinLock(&g_block_lock,state);
 }
 
 INT64 IoBlockGetWriteCount(void)
 {
-    return g_physical_write_count;
+    UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
+    INT64 count = g_physical_write_count;
+    KiReleaseRawSpinLock(&g_block_lock,state);
+    return count;
 }
 
 static IO_BLOCK_CACHE_ENTRY *IopFindBlock(UINT32 lba)
@@ -112,18 +121,20 @@ BOOLEAN IoBlockReadSectors(UINT32 lba, UINT8 count, void *buffer)
         return FALSE;
     UINT8 *out = (UINT8 *)buffer;
     for (UINT32 i = 0; i < count; i++) {
+        UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
         IO_BLOCK_CACHE_ENTRY *entry = IopAcquireBlock(lba + i, TRUE);
-        if (!entry)
-            return FALSE;
-        memcpy(out + i * ATA_SECTOR_SIZE, entry->Data, ATA_SECTOR_SIZE);
+        if (entry) memcpy(out + i * ATA_SECTOR_SIZE, entry->Data, ATA_SECTOR_SIZE);
+        KiReleaseRawSpinLock(&g_block_lock,state);
+        if (!entry) return FALSE;
     }
     return TRUE;
 }
 
-BOOLEAN IoBlockWriteSectors(UINT32 lba, UINT8 count, const void *buffer)
+static BOOLEAN IopWriteSectorsLocked(UINT32 lba, UINT8 count, const void *buffer)
 {
     if (!count || !buffer)
         return FALSE;
+    if (g_transaction_active && g_transaction_owner != KeGetCurrentThread()) return FALSE;
     const UINT8 *in = (const UINT8 *)buffer;
     for (UINT32 i = 0; i < count; i++) {
         UINT32 sector = lba + i;
@@ -154,7 +165,7 @@ BOOLEAN IoBlockWriteSectors(UINT32 lba, UINT8 count, const void *buffer)
     return TRUE;
 }
 
-BOOLEAN IoBlockFlush(void)
+static BOOLEAN IopFlushLocked(void)
 {
     BOOLEAN dirty = FALSE;
     for (UINT32 i = 0; i < IO_BLOCK_CACHE_ENTRIES; i++) {
@@ -172,29 +183,31 @@ BOOLEAN IoBlockFlush(void)
     return TRUE;
 }
 
-BOOLEAN IoBlockBeginTransaction(void)
+static BOOLEAN IopBeginTransactionLocked(void)
 {
     if (g_transaction_active)
         return FALSE;
     g_transaction_count = 0;
+    g_transaction_owner = KeGetCurrentThread();
     g_transaction_active = TRUE;
     return TRUE;
 }
 
-BOOLEAN IoBlockCommitTransaction(void)
+static BOOLEAN IopCommitTransactionLocked(void)
 {
-    if (!g_transaction_active)
+    if (!g_transaction_active || g_transaction_owner != KeGetCurrentThread())
         return FALSE;
-    if (!IoBlockFlush())
+    if (!IopFlushLocked())
         return FALSE;
+    g_transaction_owner = NULL;
     g_transaction_active = FALSE;
     g_transaction_count = 0;
     return TRUE;
 }
 
-BOOLEAN IoBlockRollbackTransaction(void)
+static BOOLEAN IopRollbackTransactionLocked(void)
 {
-    if (!g_transaction_active)
+    if (!g_transaction_active || g_transaction_owner != KeGetCurrentThread())
         return FALSE;
     for (UINT32 i = 0; i < g_transaction_count; i++) {
         IO_BLOCK_BACKUP *backup = &g_transaction_backup[i];
@@ -204,9 +217,50 @@ BOOLEAN IoBlockRollbackTransaction(void)
         memcpy(entry->Data, backup->Data, ATA_SECTOR_SIZE);
         entry->Dirty = TRUE;
     }
-    if (!IoBlockFlush())
+    if (!IopFlushLocked())
         return FALSE;
+    g_transaction_owner = NULL;
     g_transaction_active = FALSE;
     g_transaction_count = 0;
     return TRUE;
+}
+
+BOOLEAN IoBlockWriteSectors(UINT32 lba, UINT8 count, const void *buffer)
+{
+    UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
+    BOOLEAN ok = IopWriteSectorsLocked(lba,count,buffer);
+    KiReleaseRawSpinLock(&g_block_lock,state);
+    return ok;
+}
+
+BOOLEAN IoBlockFlush(void)
+{
+    UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
+    BOOLEAN ok = IopFlushLocked();
+    KiReleaseRawSpinLock(&g_block_lock,state);
+    return ok;
+}
+
+BOOLEAN IoBlockBeginTransaction(void)
+{
+    UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
+    BOOLEAN ok = IopBeginTransactionLocked();
+    KiReleaseRawSpinLock(&g_block_lock,state);
+    return ok;
+}
+
+BOOLEAN IoBlockCommitTransaction(void)
+{
+    UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
+    BOOLEAN ok = IopCommitTransactionLocked();
+    KiReleaseRawSpinLock(&g_block_lock,state);
+    return ok;
+}
+
+BOOLEAN IoBlockRollbackTransaction(void)
+{
+    UINT64 state = KiAcquireRawSpinLock(&g_block_lock);
+    BOOLEAN ok = IopRollbackTransactionLocked();
+    KiReleaseRawSpinLock(&g_block_lock,state);
+    return ok;
 }

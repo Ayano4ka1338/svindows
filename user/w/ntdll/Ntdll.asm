@@ -48,6 +48,7 @@ extern RtlDispatchException
 %define LDR_BLOCK_TLS_COUNT   1040
 %define LDR_BLOCK_TLS_ARRAYS  1048
 
+extern LdrpBeginProcessAttach, LdrpEndProcessAttach, LdrpInitializeConsole
 global LdrInitializeProcess
 LdrInitializeProcess:
     push    rbx
@@ -56,6 +57,11 @@ LdrInitializeProcess:
     push    rbp
     push    r12
     mov     rbx, rcx
+
+    sub     rsp, 0x20
+    call    LdrpInitializeConsole
+    call    LdrpBeginProcessAttach
+    add     rsp, 0x20
 
     ; --- TLS callbacks: for each {base, array}, walk the null-terminated
     ; array and call callback(base, DLL_PROCESS_ATTACH, NULL). Loop state uses
@@ -115,6 +121,9 @@ LdrInitializeProcess:
     dec     rsi
     jmp     .dll_loop
 .start_exe:
+    sub     rsp, 0x20
+    call    LdrpEndProcessAttach
+    add     rsp, 0x20
     ; With no win32k, nobody performs user32's WOW-handler registration
     ; handshake; do it here so RegisterClassW passes its validation.
     call    LdrpRegisterWowHandlers
@@ -346,6 +355,8 @@ NtContinue:
 ALERTABLE_SYSCALL_STUB NtWaitForSingleObject, 0x01
 SYSCALL_STUB NtSetEvent,              0x02
 SYSCALL_STUB NtReadFile,              0x03
+SYSCALL_STUB NtCancelSynchronousIoFile, 0x124
+SYSCALL_STUB NtFsControlFile,        0x123
 SYSCALL_STUB NtQueryInformationFile,  0x06
 SYSCALL_STUB NtWriteFile,             0x05
 SYSCALL_STUB NtClose,                 0x0C
@@ -413,9 +424,34 @@ SYSCALL_STUB NtQueryKey,             0x10D
 SYSCALL_STUB NtRenameKey,            0x1F09
 SYSCALL_STUB NtAdjustPrivilegesToken,0x1F0A
 SYSCALL_STUB SvNtGdiCreateDisplayDC,0x1F0B
+SYSCALL_STUB SvNtGdiRendering,0x1F62
+SYSCALL_STUB SvNtGdiKeyedMutex,0x1F63
+SYSCALL_STUB SvNtGdiShareSection,0x1F64
 SYSCALL_STUB SvNtUserGetCursorInfo, 0x1F40
 SYSCALL_STUB SvNtUserShowCursor,    0x1F41
 SYSCALL_STUB SvNtUserWindowIcon,    0x1F42
+SYSCALL_STUB SvNtUserWindowRelation, 0x1F43
+SYSCALL_STUB NtRequestPort, 0x1f50
+SYSCALL_STUB NtRequestWaitReplyPort, 0x1f51
+SYSCALL_STUB NtReplyPort, 0x1f52
+SYSCALL_STUB NtReplyWaitReceivePort, 0x1f53
+SYSCALL_STUB NtConnectPort, 0x1f54
+SYSCALL_STUB NtAcceptConnectPort, 0x1f55
+SYSCALL_STUB NtCompleteConnectPort, 0x1f56
+SYSCALL_STUB NtAlpcConnectPort, 0x1f57
+SYSCALL_STUB NtAlpcSendWaitReceivePort, 0x1f58
+SYSCALL_STUB SvNtGetThreadId, 0x1f59
+ALERTABLE_SYSCALL_STUB NtSignalAndWaitForSingleObject, 0x1f5a
+SYSCALL_STUB NtOpenSemaphore, 0x1f5e
+SYSCALL_STUB NtOpenMutant, 0x1f5f
+SYSCALL_STUB NtPulseEvent, 0x1f60
+SYSCALL_STUB NtAllocateLocallyUniqueId, 0x1f61
+SYSCALL_STUB NtCreateWaitablePort, 0x1F45
+SYSCALL_STUB SvNtUserComposition, 0x1F5C
+SYSCALL_STUB SvNtGdiRedirectedSurface, 0x1F5D
+SYSCALL_STUB SvNtUserRedirection, 0x1F47
+SYSCALL_STUB SvNtUserSessionPort, 0x1F46
+SYSCALL_STUB SvNtUserCheckThreadDesktop, 0x1F44
 SYSCALL_STUB SvNtUserGetCursorPos,   0x1F0C
 SYSCALL_STUB SvNtUserChildWindowFromPoint, 0x1F0D
 SYSCALL_STUB SvNtGdiViewportOrigin, 0x1F0E
@@ -426,6 +462,7 @@ SYSCALL_STUB SvNtUserIconPixels, 0x1F3D
 SYSCALL_STUB SvNtUserSetMinRect, 0x1F3E
 SYSCALL_STUB SvNtUserSetNonClientTheme, 0x1F3F
 SYSCALL_STUB SvNtUserDestroyIcon,   0x1F12
+SYSCALL_STUB NtUserFindWindowEx, 0x1070
 SYSCALL_STUB SvNtUserGetShellWindow, 0x1F35
 SYSCALL_STUB SvNtUserSetShellWindow, 0x1F37
 SYSCALL_STUB SvNtLoadResourceImage, 0x1F38
@@ -555,6 +592,7 @@ SYSCALL_STUB NtGdiCreatePatternBrush,         0x1F07
 SYSCALL_STUB NtGdiClearWindowBackground,     0x1F08
 
 SYSCALL_STUB NtUserGetClassInfoEx, 0x10BB
+SYSCALL_STUB SvNtUserImeDisabled, 0x1f5b
 SYSCALL_STUB NtUserGetThreadDesktop, 0x1085
 SYSCALL_STUB NtUserSetThreadDesktop, 0x1093
 SYSCALL_STUB NtUserCallOneParam, 0x1005

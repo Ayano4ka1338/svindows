@@ -328,16 +328,28 @@ BOOLEAN EtwEventEnabled(ULONGLONG handle, const ETW_EVENT_DESCRIPTOR *desc)
     return enabled;
 }
 
-static ULONG etw_write(ULONGLONG handle, const ETW_EVENT_DESCRIPTOR *desc,
+static ULONG etw_write_internal(ULONGLONG handle, const ETW_EVENT_DESCRIPTOR *desc,
                        const void *activity, const void *related,
                        ULONG count, const ETW_DATA_DESCRIPTOR *data,
-                       BOOLEAN classic)
+                       BOOLEAN classic, const void *guid)
 {
-    if (!handle) return 0;
+    if (!handle && !guid) return 0;
     if (!desc || count > 128 || (count && !data))
         return ETW_ERROR_INVALID_PARAMETER;
     etw_lock();
     ETW_PROVIDER *p = etw_provider(handle);
+    if (guid) {
+        p = NULL;
+        for (ULONG i = 0; i < ETW_MAX_PROVIDERS; ++i) {
+            ETW_PROVIDER *candidate = &g_etw_providers[i];
+            if (candidate->Active && !candidate->Classic &&
+                !memcmp(candidate->Guid, guid, 16) && etw_enabled(candidate, desc)) {
+                p = candidate;
+                break;
+            }
+        }
+        if (!p) { etw_unlock(); return 0; }
+    }
     if (!p || p->Classic != classic) {
         etw_unlock();
         return ETW_ERROR_INVALID_HANDLE;
@@ -375,6 +387,21 @@ static ULONG etw_write(ULONGLONG handle, const ETW_EVENT_DESCRIPTOR *desc,
     }
     etw_unlock();
     return 0;
+}
+
+static ULONG etw_write(ULONGLONG handle, const ETW_EVENT_DESCRIPTOR *desc,
+                       const void *activity, const void *related,
+                       ULONG count, const ETW_DATA_DESCRIPTOR *data,
+                       BOOLEAN classic)
+{
+    return etw_write_internal(handle, desc, activity, related, count, data, classic, NULL);
+}
+
+ULONG EtwEventWriteNoRegistration(const void *guid, const ETW_EVENT_DESCRIPTOR *desc,
+                                  ULONG count, const ETW_DATA_DESCRIPTOR *data)
+{
+    if (!guid) return ETW_ERROR_INVALID_PARAMETER;
+    return etw_write_internal(0, desc, NULL, NULL, count, data, FALSE, guid);
 }
 
 ULONG EtwEventWrite(ULONGLONG handle, const ETW_EVENT_DESCRIPTOR *desc,

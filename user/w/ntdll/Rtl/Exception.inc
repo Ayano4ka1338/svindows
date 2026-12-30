@@ -138,8 +138,20 @@ __declspec(dllexport) RUNTIME_FUNCTION64 *RtlLookupFunctionEntry(
             hi = mid;
         else if (rva >= table[mid].EndAddress)
             lo = mid + 1;
-        else
-            return &table[mid];
+        else {
+            /* The dispatcher and the language handler both need the primary
+             * entry. In particular, GS handlers read its frame offset directly. */
+            RUNTIME_FUNCTION64 *entry = &table[mid];
+            for (DWORD links = 0; entry->UnwindData & 1u; ++links) {
+                DWORD target = entry->UnwindData & ~1u;
+                DWORD start = (DWORD)((BYTE *)table - base);
+                if (links >= count || target < start ||
+                    (target - start) % sizeof(*entry) ||
+                    (target - start) / sizeof(*entry) >= count) return 0;
+                entry = (RUNTIME_FUNCTION64 *)(base + target);
+            }
+            return entry;
+        }
     }
     return 0;
 }
@@ -338,10 +350,54 @@ __declspec(dllexport) LONG __C_specific_handler(
     return 1; /* ExceptionContinueSearch */
 }
 
-static void rtl_unwind_termination(NT_EXCEPTION_RECORD64 *record,
+/* A catch funclet runs on the dispatcher's stack, but its logical caller
+ * is the parent of the frame that caught the exception. Keep that context
+ * alive for both passes of a nested exception and for MSVC's bare throw. */
+typedef struct _RTL_ACTIVE_FRAME {
+    DWORD flags;
+    struct _RTL_ACTIVE_FRAME *previous;
+    const void *context;
+} RTL_ACTIVE_FRAME;
+
+typedef struct {
+    RTL_ACTIVE_FRAME frame;
+    NT_EXCEPTION_RECORD64 *record;
+    const NT_CONTEXT64 *caller;
+} CXX_ACTIVE_CATCH;
+
+static const struct { DWORD flags; const char *name; } catch_tag = {0, "C++ catch"};
+
+static RTL_ACTIVE_FRAME **rtl_active_frame_slot(void)
+{
+    BYTE *teb;
+    __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+    return (RTL_ACTIVE_FRAME **)(teb + 0x17c0); /* x64 TEB.ActiveFrame */
+}
+
+static CXX_ACTIVE_CATCH *cxx_current_catch(void)
+{
+    for (RTL_ACTIVE_FRAME *f = *rtl_active_frame_slot(); f; f = f->previous)
+        if (f->context == &catch_tag) return (CXX_ACTIVE_CATCH *)f;
+    return 0;
+}
+
+/* Once the physical unwind crosses a dispatch frame, skip the original
+ * raise and the already-unwound try block. Pop only on the second pass. */
+static int cxx_leave_dispatch(U64 sp, NT_CONTEXT64 *caller, int unwind)
+{
+    for (RTL_ACTIVE_FRAME *f = *rtl_active_frame_slot(); f; f = f->previous) {
+        if (f->context != &catch_tag || (U64)f < sp || (U64)f >= caller->Rsp) continue;
+        *caller = *((CXX_ACTIVE_CATCH *)f)->caller;
+        if (unwind) *rtl_active_frame_slot() = f->previous;
+        return 1;
+    }
+    return 0;
+}
+
+static int rtl_unwind_termination(NT_EXCEPTION_RECORD64 *record,
                                    const NT_CONTEXT64 *start,
                                    U64 target_frame, U64 target_ip,
-                                   INT32 catch_state)
+                                   INT32 catch_state, NT_CONTEXT64 *target)
 {
     NT_EXCEPTION_RECORD64 unwind_record = *record;
     unwind_record.ExceptionFlags |= 2; /* EXCEPTION_UNWINDING */
@@ -363,6 +419,10 @@ static void rtl_unwind_termination(NT_EXCEPTION_RECORD64 *record,
         void *language = RtlVirtualUnwind(2, image_base, lookup_pc, function,
                                           &caller, &handler_data, &establisher,
                                           0);
+        if (cxx_leave_dispatch(walk.Rsp, &caller, 1)) {
+            walk = caller;
+            continue;
+        }
         if (language) {
             DISPATCHER_CONTEXT64 dispatch;
             memset(&dispatch, 0, sizeof(dispatch));
@@ -385,13 +445,67 @@ static void rtl_unwind_termination(NT_EXCEPTION_RECORD64 *record,
         }
         /* The frame that owns the target runs its own inner termination
          * handlers (up to the catch state) but is not unwound past. */
-        if (establisher == target_frame)
-            return;
+        if (establisher == target_frame) {
+            if (target) *target = walk;
+            return 1;
+        }
         walk = caller;
     }
+    return 0;
 }
 
 /* Called only by the assembly KiUserExceptionDispatcher. */
+/* Diagnostic ranges are process-local. Do not follow potentially stale
+ * pointers or wait on a lock held by a faulting thread during reporting. */
+typedef struct { void *base; DWORD size; } REPORT_RANGE;
+static REPORT_RANGE report_ranges[64];
+static unsigned report_lock;
+
+LONG SvRtlReportMemoryBlock(void *base, DWORD size, BOOL remove)
+{
+    if (!base || (!remove && (!size || size > 65536)) ||
+        (ULONGLONG)base >= 0x800000000000ULL - size)
+        return (LONG)0x80070057;
+    while (__atomic_exchange_n(&report_lock,1,__ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    REPORT_RANGE *slot = 0;
+    LONG result = remove ? (LONG)0x80070490 : (LONG)0x80070008;
+    for (unsigned i=0;i<64;i++) {
+        if (report_ranges[i].base == base) {
+            slot = &report_ranges[i];
+            break;
+        }
+        if (!remove && !slot && !report_ranges[i].base) slot = &report_ranges[i];
+    }
+    if (slot) {
+        slot->base = remove ? 0 : base;
+        slot->size = remove ? 0 : size;
+        result = 0;
+    }
+    __atomic_store_n(&report_lock,0,__ATOMIC_RELEASE);
+    return result;
+}
+
+static void report_memory_ranges(void)
+{
+    if (__atomic_exchange_n(&report_lock,1,__ATOMIC_ACQUIRE)) return;
+    for (unsigned i=0;i<64;i++) {
+        if (!report_ranges[i].base) continue;
+        char line[] = "[wer] registered range 0x0000000000000000 size=0x00000000";
+        ULONGLONG address = (ULONGLONG)report_ranges[i].base;
+        DWORD bytes = report_ranges[i].size;
+        for (unsigned j=0;j<16;j++) {
+            line[40-j] = "0123456789abcdef"[address & 15];
+            address >>= 4;
+        }
+        for (unsigned j=0;j<8;j++) {
+            line[sizeof(line)-2-j] = "0123456789abcdef"[bytes & 15];
+            bytes >>= 4;
+        }
+        NtDisplayString(line);
+    }
+    __atomic_store_n(&report_lock,0,__ATOMIC_RELEASE);
+}
+
 static LONG (*g_top_level_filter)(NT_EXCEPTION_POINTERS64 *);
 
 __declspec(dllexport) void *RtlSetUnhandledExceptionFilter(void *filter)
@@ -436,6 +550,10 @@ BOOL RtlDispatchException(NT_EXCEPTION_POINTERS64 *pointers)
         void *language = RtlVirtualUnwind(1, image_base, lookup_pc, function,
                                           &caller, &handler_data, &establisher,
                                           0);
+        if (cxx_leave_dispatch(walk.Rsp, &caller, 0)) {
+            walk = caller;
+            continue;
+        }
         if (language) {
             DISPATCHER_CONTEXT64 dispatch;
             memset(&dispatch, 0, sizeof(dispatch));
@@ -459,9 +577,14 @@ BOOL RtlDispatchException(NT_EXCEPTION_POINTERS64 *pointers)
                 if (cxx_take_pending_catch(establisher, &funclet, &object,
                                            &try_low)) {
                     rtl_unwind_termination(pointers->ExceptionRecord, &original,
-                                           establisher, funclet, try_low);
+                                           establisher, funclet, try_low, 0);
+                    RTL_ACTIVE_FRAME **top = rtl_active_frame_slot();
+                    CXX_ACTIVE_CATCH active = {{0, *top, &catch_tag},
+                                               pointers->ExceptionRecord, &caller};
+                    *top = &active.frame;
                     walk.Rip = ((U64 (*)(void *, U64))funclet)((void *)object,
                                                                establisher);
+                    *top = active.frame.previous;
                     walk.Rsp = establisher;
                     *pointers->ContextRecord = walk;
                     return TRUE;
@@ -470,14 +593,16 @@ BOOL RtlDispatchException(NT_EXCEPTION_POINTERS64 *pointers)
             if (disposition == 0) {
                 if (walk.Rip != control_before_handler)
                     rtl_unwind_termination(pointers->ExceptionRecord, &original,
-                                           establisher, walk.Rip, -1);
+                                           establisher, walk.Rip, -1, 0);
                 *pointers->ContextRecord = walk;
                 return TRUE;
             }
         }
         walk = caller;
     }
-    return RtlCallUnhandledExceptionFilter(pointers) == -1;
+    if (RtlCallUnhandledExceptionFilter(pointers) == -1) return TRUE;
+    report_memory_ranges();
+    return FALSE;
 }
 
 /* ==================================================================== */
@@ -502,16 +627,19 @@ typedef struct _CXX_TYPE_DESCRIPTOR {
     char    Name[1];
 } CXX_TYPE_DESCRIPTOR;
 
-/* x64 _CatchableType (28 bytes). The offset of the catchable subobject inside
- * the thrown object sits at +8, ahead of the destructor RVA. */
+/* MSVC x64 CatchableType contains a three-component PMD and a
+ * copy constructor RVA relative to the image that threw the exception. */
+#define CXX_CATCH_REFERENCE 8u
+#define CXX_SIMPLE_TYPE 1u
+#define CXX_HAS_VIRTUAL_BASES 4u
 typedef struct _CXX_CATCHABLE_TYPE {
     UINT32 Properties;
-    UINT32 Type;        /* +4  RVA -> CXX_TYPE_DESCRIPTOR */
-    UINT32 Offset;      /* +8  subobject offset within the thrown object */
-    UINT32 Dtor;        /* +12 RVA */
-    UINT32 SizeOrOffset;/* +16 */
-    UINT32 Size;        /* +20 */
-    UINT32 VBaseDtor;   /* +24 RVA */
+    UINT32 Type;
+    INT32  Offset;
+    INT32  VbTableOffset;
+    INT32  VbEntryOffset;
+    UINT32 Size;
+    UINT32 CopyCtor;
 } CXX_CATCHABLE_TYPE;
 
 typedef struct _CXX_CATCHABLE_TYPE_ARRAY {
@@ -542,7 +670,7 @@ typedef struct _CXX_TRY_BLOCK_MAP_ENTRY {
 typedef struct _CXX_HANDLER_TYPE {
     UINT32 Adjectives;
     UINT32 Type;                /* RVA -> CXX_TYPE_DESCRIPTOR */
-    UINT32 DispCatchObj;
+    INT32  DispCatchObj;
     UINT32 AddressOfHandler;    /* RVA -> catch funclet */
     UINT32 Reserved;
 } CXX_HANDLER_TYPE;
@@ -608,12 +736,19 @@ static U64 cxx_thrown_object(NT_EXCEPTION_RECORD64 *record)
     return record->ExceptionInformation[1];
 }
 
-/* Match a catch type against every RTTI descriptor the thrown object is
- * convertible to. MSVC lists the thrown type and its bases in the throw
- * module's CatchableTypeArray, so `catch (Base&)` matches a derived throw.
- * `adjusted` receives the thrown object offset to the matched subobject. */
+static U64 cxx_subobject(U64 object, const CXX_CATCHABLE_TYPE *type)
+{
+    if (!object) return 0;
+    if (type->VbTableOffset >= 0) {
+        object += type->VbTableOffset;
+        U64 table = *(U64 *)object;
+        object += *(INT32 *)(table + type->VbEntryOffset);
+    }
+    return object + type->Offset;
+}
+
 static int cxx_match_thrown(NT_EXCEPTION_RECORD64 *record, const char *catch_name,
-                            U64 *adjusted)
+                            U64 *adjusted, void *dest, UINT32 adjectives)
 {
     if (!catch_name ||
         record->ExceptionCode != (NTSTATUS)CXX_EXCEPTION_CODE ||
@@ -634,7 +769,25 @@ static int cxx_match_thrown(NT_EXCEPTION_RECORD64 *record, const char *catch_nam
         CXX_CATCHABLE_TYPE *type =
             (CXX_CATCHABLE_TYPE *)(base + array->Types[i]);
         if (cxx_name_eq(cxx_type_name((U64)base, type->Type), catch_name)) {
-            *adjusted = record->ExceptionInformation[1] + type->Offset;
+            U64 source = record->ExceptionInformation[1];
+            if (!source) return 0;
+            *adjusted = cxx_subobject(source, type);
+            if (!dest) return 1;
+            if (adjectives & CXX_CATCH_REFERENCE) {
+                *(U64 *)dest = *adjusted;
+            } else if (type->Properties & CXX_SIMPLE_TYPE) {
+                memcpy(dest, (void *)source, type->Size);
+                if (type->Size == sizeof(U64))
+                    *(U64 *)dest = cxx_subobject(*(U64 *)dest, type);
+            } else if (type->CopyCtor) {
+                void *ctor = base + type->CopyCtor;
+                if (type->Properties & CXX_HAS_VIRTUAL_BASES)
+                    ((void (*)(void *, void *, int))ctor)(dest, (void *)*adjusted, 1);
+                else
+                    ((void (*)(void *, void *))ctor)(dest, (void *)*adjusted);
+            } else {
+                memcpy(dest, (void *)*adjusted, type->Size);
+            }
             return 1;
         }
     }
@@ -786,10 +939,11 @@ __declspec(dllexport) LONG __CxxFrameHandler3(
             if (!catch_all &&
                 !cxx_match_thrown(record,
                                   cxx_type_name(image_base, handler->Type),
-                                  &adjusted))
+                                  &adjusted, handler->DispCatchObj ?
+                                      (void *)(frame + handler->DispCatchObj) : 0,
+                                  handler->Adjectives))
                 continue;
-            if (handler->DispCatchObj)
-                *(U64 *)(frame + handler->DispCatchObj) = adjusted;
+
 
             /* Record the catch and return to RtlDispatchException, which runs
              * the unwind (destroying try-block locals) and then calls the
@@ -843,7 +997,16 @@ __declspec(dllexport) void _CxxThrowException(void *object, void *throw_info)
     memset(&record, 0, sizeof(record));
     record.ExceptionCode = (NTSTATUS)CXX_EXCEPTION_CODE;
     record.ExceptionFlags = 1; /* EXCEPTION_NONCONTINUABLE */
-    record.NumberParameters = 3;
+    if (!object && !throw_info) {
+        CXX_ACTIVE_CATCH *active = cxx_current_catch();
+        if (active && active->record->ExceptionCode == (NTSTATUS)CXX_EXCEPTION_CODE) {
+            record = *active->record;
+            RtlRaiseException(&record);
+            return;
+        }
+    }
+    record.NumberParameters = 4;
+    record.ExceptionInformation[3] = (U64)rtl_image_for_address((U64)throw_info, 0);
     record.ExceptionInformation[0] = 0x19930520; /* MSVC EH magic */
     record.ExceptionInformation[1] = (U64)object;
     record.ExceptionInformation[2] = (U64)throw_info;
@@ -884,4 +1047,34 @@ __declspec(dllexport) unsigned short RtlCaptureStackBackTrace(DWORD skip, DWORD 
     }
     if (hash) *hash = sum;
     return (unsigned short)count;
+}
+
+
+/* Unwind to the target frame, retaining its nonvolatile registers. The
+ * target IP resumes within that frame, never at the caller's return site. */
+__declspec(dllexport) void RtlUnwind(void *frame, void *ip,
+    NT_EXCEPTION_RECORD64 *record, void *value)
+{
+    NT_CONTEXT64 start = {0}, target;
+    RtlCaptureContext(&start);
+    NT_EXCEPTION_RECORD64 local = {0};
+    if (!record) {
+        local.ExceptionCode = (NTSTATUS)0xc0000027;
+        local.ExceptionAddress = start.Rip;
+        record = &local;
+    }
+    if (rtl_unwind_termination(record, &start, (U64)frame, (U64)ip, -1, &target)) {
+        target.Rip = (U64)ip;
+        target.Rax = (U64)value;
+        NtContinue(&target, 0);
+    }
+    NT_EXCEPTION_RECORD64 failure = {0};
+    failure.ExceptionCode = (NTSTATUS)0xc0000029;
+    failure.ExceptionFlags = 1;
+    RtlRaiseException(&failure);
+}
+
+__declspec(dllexport) signed char RtlFindLeastSignificantBit(U64 bits)
+{
+    return bits ? (signed char)__builtin_ctzll(bits) : -1;
 }

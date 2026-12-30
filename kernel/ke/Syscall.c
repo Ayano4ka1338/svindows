@@ -903,6 +903,7 @@ static UINT64 NtQueryVirtualMemory(UINT64 *a)
 }
 
 #include "../mm/Sections.inc"
+#include "../mm/GraphicsShare.inc"
 
 /* NtLoadLibrary(name) - load a DLL by name at runtime; returns its base or 0.
  * (Not a real NT service name; our loader hook for kernel32's LoadLibraryA.) */
@@ -1273,6 +1274,8 @@ void KiInitializeServiceTable(void)
     KiServiceTable[SN_NtOpenFile] = NtOpenFile;
     KiServiceTable[SN_NtTraceCall] = NtTraceCall;
     KiServiceTable[SN_NtCreateUserProcessSimple] = NtCreateUserProcessSimple;
+    KiServiceTable[0x124] = NtCancelSynchronousIoFile;
+    KiServiceTable[0x123] = NtFsControlFile;
     KiServiceTable[SN_NtFileSystemControlSimple] = NtFileSystemControlSimple;
     KiServiceTable[SN_NtSetFileSizeSimple] = NtSetFileSizeSimple;
     KiServiceTable[SN_NtCreatePipeSimple] = NtCreatePipeSimple;
@@ -1353,6 +1356,7 @@ void KiInitializeServiceTable(void)
     KiServiceTable[SN_NtUserReleaseCapture] = NtUserReleaseCapture;
     KiServiceTable[SN_NtUserGetProcessWindowStation] =
         NtUserGetProcessWindowStation;
+    KiServiceTable[0x1f5b] = SvNtUserImeDisabled;
     KiServiceTable[SN_NtUserGetThreadDesktop] = NtUserGetThreadDesktop;
     KiServiceTable[SN_NtUserSetThreadDesktop] = NtUserSetThreadDesktop;
     KiServiceTable[SN_NtUserOpenInputDesktop] = NtUserOpenInputDesktop;
@@ -1379,10 +1383,35 @@ void KiInitializeServiceTable(void)
     KiServiceTable[0x1F09] = NtRenameKey;
     KiServiceTable[0x1F0A] = NtAdjustPrivilegesToken;
     KiServiceTable[0x1F0B] = SvNtGdiCreateDisplayDC;
+    KiServiceTable[0x1F62] = SvNtGdiRendering;
+    KiServiceTable[0x1F63] = SvNtGdiKeyedMutex;
+    KiServiceTable[0x1F64] = SvNtGdiShareSection;
     KiServiceTable[0x1F0C] = SvNtUserGetCursorPos;
     KiServiceTable[0x1F40] = SvNtUserGetCursorInfo;
     KiServiceTable[0x1F41] = SvNtUserShowCursor;
     KiServiceTable[0x1F42] = SvNtUserWindowIcon;
+    KiServiceTable[0x1F43] = SvNtUserWindowRelation;
+    KiServiceTable[0x1f50] = NtRequestPort;
+    KiServiceTable[0x1f51] = NtRequestWaitReplyPort;
+    KiServiceTable[0x1f52] = NtReplyPort;
+    KiServiceTable[0x1f53] = NtReplyWaitReceivePort;
+    KiServiceTable[0x1f54] = NtConnectPort;
+    KiServiceTable[0x1f55] = NtAcceptConnectPort;
+    KiServiceTable[0x1f56] = NtCompleteConnectPort;
+    KiServiceTable[0x1f57] = NtAlpcConnectPort;
+    KiServiceTable[0x1f58] = NtAlpcSendWaitReceivePort;
+    KiServiceTable[0x1f59] = SvNtGetThreadId;
+    KiServiceTable[0x1f5a] = NtSignalAndWaitForSingleObject;
+    KiServiceTable[0x1f5e] = NtOpenSemaphore;
+    KiServiceTable[0x1f5f] = NtOpenMutant;
+    KiServiceTable[0x1f60] = NtPulseEvent;
+    KiServiceTable[0x1f61] = NtAllocateLocallyUniqueId;
+    KiServiceTable[0x1F45] = NtCreateWaitablePort;
+    KiServiceTable[0x1F5C] = SvNtUserComposition;
+    KiServiceTable[0x1F5D] = SvNtGdiRedirectedSurface;
+    KiServiceTable[0x1F47] = SvNtUserRedirection;
+    KiServiceTable[0x1F46] = SvNtUserSessionPort;
+    KiServiceTable[0x1F44] = SvNtUserCheckThreadDesktop;
     KiServiceTable[0x1F0D] = SvNtUserChildWindowFromPoint;
     KiServiceTable[0x1F0E] = SvNtGdiViewportOrigin;
     KiServiceTable[0x1F0F] = SvNtGdiClipRect;

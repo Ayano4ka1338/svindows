@@ -1514,6 +1514,12 @@ NTSTATUS FatLoadFile(const char *name, void **out_buffer, SIZE_T *out_size,
     }
 
     ExFreePool(chunk);
+    /* A short cluster chain must not expose uninitialized pool bytes as
+     * the remainder of an executable or DLL. */
+    if (remaining) {
+        ExFreePool(buffer);
+        return STATUS_END_OF_FILE;
+    }
     *out_buffer = buffer;
     *out_size = size;
     if (out_info) {

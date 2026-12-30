@@ -94,6 +94,19 @@ static UINT64 KiUserDesktopHandle(PKPROCESS process)
 
 /* The GUI session has one interactive desktop. Threads in a process inherit
  * that desktop, so expose a real USER handle owned by the querying process. */
+static UINT64 SvNtUserImeDisabled(UINT64 *a)
+{
+    PKTHREAD caller = KeGetCurrentThread();
+    if (!a[1]) return caller->ImeDisabled || caller->Process->ImeDisabled;
+    if ((ULONG)a[0] == (ULONG)-1) caller->Process->ImeDisabled = TRUE;
+    else {
+        PKTHREAD target = a[0] ? KeLookupThreadById((ULONG)a[0]) : caller;
+        if (!target || target->Process != caller->Process) return FALSE;
+        target->ImeDisabled = TRUE;
+    }
+    return TRUE;
+}
+
 static UINT64 NtUserGetThreadDesktop(UINT64 *a)
 {
     PKTHREAD caller = KeGetCurrentThread();
@@ -168,6 +181,17 @@ static UINT64 NtUserOpenDesktop(UINT64 *a)
     if (handle) g_user_objects[(UINT16)handle].Closeable = TRUE;
     else KiUserDesktopError(8);
     return handle;
+}
+
+/* All live GUI threads share WinSta0\Default. Never return another
+ * process's desktop handle to the caller. */
+static UINT64 SvNtUserCheckThreadDesktop(UINT64 *a)
+{
+    if (!KeLookupThreadById((ULONG)a[0])) {
+        KiUserDesktopError(1444);
+        return 0;
+    }
+    return 1;
 }
 
 static UINT64 NtUserCloseDesktop(UINT64 *a)

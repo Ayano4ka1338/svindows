@@ -790,3 +790,13 @@ __declspec(dllexport) BOOL_K DecryptFileW(const WCHAR *path, DWORD reserved)
     }
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
+
+extern NTSTATUS NtAllocateLocallyUniqueId(void *);
+__declspec(dllexport) BOOL_K AllocateLocallyUniqueId(void *luid)
+{
+    NTSTATUS status = NtAllocateLocallyUniqueId(luid);
+    if (NT_SUCCESS(status)) return TRUE_K;
+    SetLastError(RtlNtStatusToDosError(status));
+    return FALSE_K;
+}
+#include "AdvapiEventLog.inc"

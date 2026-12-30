@@ -3,7 +3,7 @@
 #include "../User32.h"
 #include <Uxtheme.h>
 #include "EditModel.h"
-enum { SV_BUTTON = 1, SV_EDIT, SV_STATIC, SV_COMBO, SV_SCROLLBAR };
+enum { SV_BUTTON = 1, SV_EDIT, SV_STATIC, SV_COMBO, SV_SCROLLBAR, SV_GHOST };
 typedef struct {
     UINT Size, Mask;
     int Min, Max;

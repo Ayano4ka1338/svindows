@@ -1,5 +1,5 @@
-/* Svindows has a classic, non-composited desktop. Keep DWM's private
- * ordinal space separate from USER32, even when effects are unavailable. */
+/* Query the interactive session, including changes made by another process. */
+__declspec(dllimport) unsigned long long SvNtUserRedirection(unsigned);
 typedef unsigned long DWORD;
 typedef struct { long left, top, right, bottom; } RECT;
 __declspec(dllimport) int IsWindow(void *);
@@ -12,8 +12,12 @@ __declspec(dllimport) DWORD GetSysColor(int);
 long DwmIsCompositionEnabled(int *out)
 {
     if (!out) return INVALID;
-    *out = 0;
+    *out = SvNtUserRedirection(0) != 0;
     return 0;
+}
+long DwmFlush(void)
+{
+    return SvNtUserRedirection(3) ? 0 : DISABLED;
 }
 int DwmDefWindowProc(void *window, unsigned msg, unsigned long long wp, long long lp, long long *out)
 {
@@ -43,28 +47,39 @@ long DwmpGetColorizationParameters(DWORD *params)
     return 0;
 }
 
-long DwmGetWindowAttribute(void *window, DWORD id, void *value, DWORD size)
+typedef struct { DWORD attribute; void *data; DWORD size; } COMPOSITION_DATA;
+__declspec(dllimport) int GetWindowCompositionAttribute(void *, COMPOSITION_DATA *);
+__declspec(dllimport) int SetWindowCompositionAttribute(void *, const COMPOSITION_DATA *);
+
+static long window_attribute(void *window, DWORD id, void *value, DWORD size, int write)
 {
+    /* DWMWA_DISALLOW_PEEK and EXCLUDED_FROM_PEEK use different WCA ids. */
+    static const unsigned char attributes[] = {0,1,2,3,4,5,6,7,8,9,10,14,17};
     if (!IsWindow(window)) return BAD_WINDOW;
-    if (!value) return INVALID;
-    if (id == 1 && size == sizeof(int)) return DwmIsCompositionEnabled(value);
-    if (id == 9 && size == sizeof(RECT)) return GetWindowRect(window, value) ? 0 : BAD_WINDOW;
-    return DISABLED;
+    if (!value || !id || id >= sizeof(attributes)) return INVALID;
+    COMPOSITION_DATA data = {attributes[id], value, size};
+    if (write ? SetWindowCompositionAttribute(window, &data) :
+                GetWindowCompositionAttribute(window, &data)) return 0;
+    return INVALID;
 }
+
+long DwmGetWindowAttribute(void *window, DWORD id, void *value, DWORD size)
+{ return window_attribute(window, id, value, size, 0); }
+
 long DwmSetWindowAttribute(void *window, DWORD id, const void *value, DWORD size)
-{
-    if (!id || !value || !size) return INVALID;
-    return IsWindow(window) ? DISABLED : BAD_WINDOW;
-}
+{ return window_attribute(window, id, (void *)value, size, 1); }
+
 long DwmExtendFrameIntoClientArea(void *window, const RECT *margins)
 {
     if (!margins) return INVALID;
-    return IsWindow(window) ? DISABLED : BAD_WINDOW;
+    if (!IsWindow(window)) return BAD_WINDOW;
+    return SvNtUserRedirection(0) ? (long)0x80004001u /* E_NOTIMPL */ : DISABLED;
 }
 long DwmEnableBlurBehindWindow(void *window, const void *blur)
 {
     if (!blur) return INVALID;
-    return IsWindow(window) ? DISABLED : BAD_WINDOW;
+    if (!IsWindow(window)) return BAD_WINDOW;
+    return SvNtUserRedirection(0) ? (long)0x80004001u /* E_NOTIMPL */ : DISABLED;
 }
 long DwmRegisterThumbnail(void *dest, void *src, void **out)
 {
@@ -90,4 +105,28 @@ long DwmpActivateLivePreview(int enable, void *src, void *dest, DWORD flags)
 {
     (void)src; (void)dest; (void)flags;
     return enable ? DISABLED : 0;
+}
+
+/* The framebuffer backend has no shareable DXGI resources. */
+static long shared_surface_status(void *hwnd)
+{
+    if (!IsWindow(hwnd)) return BAD_WINDOW;
+    return SvNtUserRedirection(0) ? (long)0x887a0004u : DISABLED;
+}
+
+long DwmpDxGetWindowSharedSurface(void *hwnd, unsigned long long luid, DWORD reserved,
+                                  DWORD flags, void **out, unsigned long long *update)
+{
+    (void)luid; (void)flags;
+    if (reserved || !out || !update) return INVALID;
+    *out = 0;
+    *update = 0;
+    return shared_surface_status(hwnd);
+}
+
+long DwmpDxUpdateWindowSharedSurface(void *hwnd, unsigned long long update,
+                                     DWORD flags, DWORD reserved, const RECT *dirty)
+{
+    (void)update; (void)flags; (void)dirty;
+    return reserved ? INVALID : shared_surface_status(hwnd);
 }

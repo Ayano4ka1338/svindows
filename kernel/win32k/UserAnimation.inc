@@ -32,9 +32,8 @@ static void W32kPaintTransition(INT32 x, INT32 y, INT32 width, INT32 height)
     }
 }
 
-static void W32kTransitionDamage(void)
+static void W32kTransitionDamage(const W32K_TRANSITION *t)
 {
-    const W32K_TRANSITION *t=&transition;
     INT32 x=t->x<t->target_x ? t->x : t->target_x;
     INT32 y=t->y<t->target_y ? t->y : t->target_y;
     INT32 right=t->x+t->width, bottom=t->y+t->height;
@@ -44,32 +43,53 @@ static void W32kTransitionDamage(void)
                     right-x+2*W32K_SHADOW_MARGIN,bottom-y+2*W32K_SHADOW_MARGIN);
 }
 
-static void W32kEndTransition(void)
+/* Detach only while no painter can still be sampling the bitmap.
+ * Recomposition takes the same lock, so perform it after releasing it. */
+static UINT32 *W32kDetachTransitionLocked(void)
 {
-    if (!transition.slot) return;
-    transition.slot=0;
-    ExFreePool(transition.pixels);
-    transition.pixels=NULL;
-    /* Reconcile direct display-DC writes with the retained desktop once,
-     * including areas outside the path of the animated window. */
-    W32kScreenCompose();
+    UINT32 *pixels = transition.pixels;
+    transition = (W32K_TRANSITION){0};
+    return pixels;
+}
+
+static void W32kEndTransition(UINT16 slot)
+{
+    UINT64 flags = KiAcquireRawSpinLock(&g_w32k_raster_lock);
+    UINT32 *pixels = transition.slot == slot ? W32kDetachTransitionLocked() : NULL;
+    KiReleaseRawSpinLock(&g_w32k_raster_lock, flags);
+    if (pixels) {
+        ExFreePool(pixels);
+        W32kScreenCompose();
+    }
 }
 
 void W32kAdvanceAnimations(void)
 {
-    UINT64 irq=KiIrqSave();
+    UINT64 irq = KiIrqSave();
+    W32kFlushRedirection();
+    W32K_TRANSITION damage = {0};
+    UINT32 *retired = NULL;
+    UINT64 flags = KiAcquireRawSpinLock(&g_w32k_raster_lock);
     if (transition.slot) {
-        UINT64 elapsed=KeGetTickCount()-transition.started;
-        if (elapsed>=W32K_ANIMATION_TICKS) W32kEndTransition();
-        else {
-            UINT32 time=(UINT32)elapsed*1024/W32K_ANIMATION_TICKS;
-            UINT32 p=time*time*(3072-2*time)/(1024*1024);
-            if (transition.restoring) p=1024-p;
-            if (transition.progress!=p) {
-                transition.progress=p;
-                W32kTransitionDamage();
+        UINT64 elapsed = KeGetTickCount() - transition.started;
+        if (elapsed >= W32K_ANIMATION_TICKS) {
+            retired = W32kDetachTransitionLocked();
+        } else {
+            UINT32 time = (UINT32)elapsed * 1024 / W32K_ANIMATION_TICKS;
+            UINT32 p = time * time * (3072 - 2*time) / (1024*1024);
+            if (transition.restoring) p = 1024 - p;
+            if (transition.progress != p) {
+                transition.progress = p;
+                damage = transition;
             }
         }
+    }
+    KiReleaseRawSpinLock(&g_w32k_raster_lock, flags);
+    if (retired) {
+        ExFreePool(retired);
+        W32kScreenCompose();
+    } else if (damage.slot) {
+        W32kTransitionDamage(&damage);
     }
     KiIrqRestore(irq);
 }

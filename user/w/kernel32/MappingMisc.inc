@@ -1059,3 +1059,39 @@ __declspec(dllexport) SIZE_T VirtualQueryEx(HANDLE process, const void *address,
     }
     return VirtualQuery(address, buffer, length);
 }
+
+/* Committed memory is always resident in Svindows. Check every mapping,
+ * including the last partial page, before promising residency. */
+__declspec(dllexport) BOOL VirtualLock(void *address, SIZE_T length)
+{
+    SIZE_T p = (SIZE_T)address;
+    if (!length || p + length < p) { SetLastError(87); return 0; }
+    SIZE_T end = p + length;
+    while (p < end) {
+        MBI_K info;
+        if (!VirtualQuery((void *)p, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+            (info.Protect & 0x101) || (SIZE_T)info.BaseAddress > p ||
+            info.RegionSize <= p - (SIZE_T)info.BaseAddress) {
+            SetLastError(998);
+            return 0;
+        }
+        SIZE_T remaining = info.RegionSize - (p - (SIZE_T)info.BaseAddress);
+        if (remaining >= end - p) break;
+        p += remaining;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetProcessWorkingSetSize(HANDLE process, SIZE_T *minimum, SIZE_T *maximum)
+{
+    BYTE basic[48];
+    if (!minimum || !maximum) { SetLastError(87); return 0; }
+    NTSTATUS status = NtQueryInformationProcess(process, 0, basic, sizeof(basic), 0);
+    if (!NT_SUCCESS(status)) { SetLastError(ntstatus_to_win32(status)); return 0; }
+    MEMORY_STATUS_EX_K memory = {sizeof(memory)};
+    if (!GlobalMemoryStatusEx(&memory)) return 0;
+    /* No per-process reservation or trimming. Physical RAM bounds residency. */
+    *minimum = 0;
+    *maximum = memory.TotalPhysical;
+    return 1;
+}

@@ -290,6 +290,32 @@ __declspec(dllexport) int MultiByteToWideChar(unsigned code_page, DWORD flags,
     return n;
 }
 
+/* Use the same process environment as the Unicode entry point. The ANSI
+ * buffer size counts bytes and includes the terminator only on a short read. */
+__declspec(dllexport) DWORD GetEnvironmentVariableA(const char *name, char *out, DWORD size)
+{
+    if (!name || (size && !out)) { SetLastError(87); return 0; }
+    int length = MultiByteToWideChar(0, 0, name, -1, 0, 0);
+    if (!length) return 0;
+    HANDLE heap = GetProcessHeap();
+    WCHAR *key = HeapAlloc(heap, 0, (SIZE_T)length * sizeof(WCHAR));
+    if (!key) { SetLastError(8); return 0; }
+    const WCHAR *value = 0;
+    env_lock();
+    if (MultiByteToWideChar(0, 0, name, -1, key, length))
+        value = lookup_environment_value(key);
+    DWORD error = GetLastError();
+    HeapFree(heap, 0, key);
+    if (!value) { env_unlock(); SetLastError(error); return 0; }
+    int bytes = WideCharToMultiByte(0, 0, value, -1, 0, 0, 0, 0);
+    if (!bytes || size < (DWORD)bytes) { env_unlock(); return bytes; }
+    int written = WideCharToMultiByte(0, 0, value, -1, out, bytes, 0, 0);
+    env_unlock();
+    if (!written) return 0;
+    if (bytes == 1) SetLastError(0);
+    return bytes - 1;
+}
+
 __declspec(dllexport) DWORD ExpandEnvironmentStringsA(const char *source,
                                                        char *out, DWORD size)
 {

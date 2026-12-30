@@ -747,3 +747,38 @@ BOOLEAN RtlCreateUnicodeString(UNICODE_STRING_NT *out, const WCHAR *source)
         (WORD)((count + 1) * sizeof(*copy)), copy};
     return 1;
 }
+
+WCHAR RtlUpcaseUnicodeChar(WCHAR ch)
+{
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 0xe0 && ch <= 0xf6) ||
+        (ch >= 0xf8 && ch <= 0xfe) || (ch >= 0x430 && ch <= 0x44f) ||
+        (ch >= 0x3b1 && ch <= 0x3c1) || (ch >= 0x3c3 && ch <= 0x3cb))
+        return ch - 32;
+    if (ch >= 0x450 && ch <= 0x45f) return ch - 80;
+    if (ch == 0x3c2) return 0x3a3;
+    if (ch == 0xff) return 0x178;
+    return ch;
+}
+
+NTSTATUS RtlAllocateAndInitializeSid(const BYTE *authority, BYTE count,
+    ULONG a0, ULONG a1, ULONG a2, ULONG a3, ULONG a4, ULONG a5,
+    ULONG a6, ULONG a7, void **out)
+{
+    if (!out || !authority) return STATUS_INVALID_PARAMETER;
+    *out = 0;
+    if (count > 8) return (NTSTATUS)0xc0000078; /* STATUS_INVALID_SID */
+    BYTE *sid = RtlAllocateHeap(0, 0, RtlLengthRequiredSid(count));
+    if (!sid) return STATUS_NO_MEMORY;
+    const ULONG values[] = {a0,a1,a2,a3,a4,a5,a6,a7};
+    sid[0] = 1;
+    sid[1] = count;
+    memcpy(sid + 2, authority, 6);
+    memcpy(sid + 8, values, count * sizeof(ULONG));
+    *out = sid;
+    return STATUS_SUCCESS;
+}
+
+void *RtlFreeSid(void *sid)
+{
+    return sid && !RtlFreeHeap(0, 0, sid) ? sid : 0;
+}

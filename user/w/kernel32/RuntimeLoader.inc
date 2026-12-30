@@ -192,35 +192,50 @@ __declspec(dllexport) BOOL GetModuleHandleExW(DWORD flags,
     return 1;
 }
 
-__declspec(dllexport) HANDLE LoadLibraryA(const char *name)
+static HANDLE load_library_locked(const char *name)
 {
     /* Already loaded? Return the existing module (Windows semantics). */
     HANDLE existing = GetModuleHandleA(name);
     if (existing)
         return existing;
-    /* Otherwise ask the kernel loader to map it and link it into PEB->Ldr. */
+    PEB_LDR_DATA *ldr = NtCurrentPeb()->Ldr;
+    if (!ldr) { SetLastError(1114); return 0; }
+    LIST_ENTRY *head = &ldr->InInitializationOrderModuleList;
+    LIST_ENTRY *previous = head->Blink;
     HANDLE module = NtLoadLibrary(name);
-    if (!module)
-        return 0;
+    if (!module) return 0;
 
-    /* Runtime loads do not pass through the initial ntdll bootstrap block, so
-     * perform DLL_PROCESS_ATTACH here after relocation/import binding. This is
-     * required by control-panel and shell extension DLLs before any exported
-     * entry point is called. */
-    BYTE *image = (BYTE *)module;
-    DWORD pe_offset = *(DWORD *)(image + 0x3c);
-    if (*(DWORD *)(image + pe_offset) == 0x00004550) {
-        BYTE *optional = image + pe_offset + 24;
-        DWORD entry_rva = *(DWORD *)(optional + 16);
-        if (entry_rva) {
-            BOOL (*entry)(HANDLE, DWORD, void *) =
-                (BOOL (*)(HANDLE, DWORD, void *))(image + entry_rva);
-            if (!entry(module, 1 /* DLL_PROCESS_ATTACH */, 0)) {
-                SetLastError(1114); /* ERROR_DLL_INIT_FAILED */
-                return 0;
-            }
+    /* The kernel appends a dependency-ordered batch. Snapshot its tail
+     * before calling user code: a nested LoadLibrary owns its own batch. */
+    LIST_ENTRY *last = head->Blink;
+    for (LIST_ENTRY *node = previous; node != last; ) {
+        node = node->Flink;
+        LDR_ENTRY *e = (LDR_ENTRY *)((BYTE *)node -
+            __builtin_offsetof(LDR_ENTRY, InInitializationOrderLinks));
+        if (!e->EntryPoint) continue;
+        BYTE *image = e->DllBase;
+        DWORD pe_offset = *(DWORD *)(image + 0x3c);
+        if (!(*(WORD *)(image + pe_offset + 22) & 0x2000 /* IMAGE_FILE_DLL */))
+            continue;
+        BOOL (*entry)(HANDLE, DWORD, void *) = e->EntryPoint;
+        if (!entry(e->DllBase, 1 /* DLL_PROCESS_ATTACH */, 0)) {
+            SetLastError(1114); /* ERROR_DLL_INIT_FAILED */
+            return 0;
         }
     }
+    return module;
+}
+
+extern NTSTATUS RtlEnterCriticalSection(void *);
+extern NTSTATUS RtlLeaveCriticalSection(void *);
+
+__declspec(dllexport) HANDLE LoadLibraryA(const char *name)
+{
+    if (!name || !*name) { SetLastError(87); return 0; }
+    void *lock = *(void **)((BYTE *)NtCurrentPeb() + 0x110);
+    if (lock) RtlEnterCriticalSection(lock);
+    HANDLE module = load_library_locked(name);
+    if (lock) RtlLeaveCriticalSection(lock);
     return module;
 }
 
@@ -390,6 +405,17 @@ __declspec(dllexport) unsigned SetHandleCount(unsigned count)
     return count;
 }
 
+#include "../../../kernel/include/abi/ConsoleHost.h"
+extern long NtDuplicateObject(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, DWORD, DWORD);
+
+static HANDLE console_duplicate(HANDLE h)
+{
+    HANDLE copy;
+    if (NtDuplicateObject((HANDLE)-1, h, (HANDLE)-1, &copy, 0, 0, 2) < 0)
+        return NT_INVALID_HANDLE;
+    return copy;
+}
+
 __declspec(dllexport) HANDLE GetStdHandle(DWORD which)
 {
     PEB *peb = NtCurrentPeb();
@@ -400,7 +426,8 @@ __declspec(dllexport) HANDLE GetStdHandle(DWORD which)
             if (which == (DWORD)-10) inherited = *(HANDLE *)(params + 0x20);
             else if (which == (DWORD)-11) inherited = *(HANDLE *)(params + 0x28);
             else if (which == (DWORD)-12) inherited = *(HANDLE *)(params + 0x30);
-            if (inherited) return inherited;
+            if (inherited || *(DWORD *)(params + 0x18) == CON_DETACHED ||
+                *(HANDLE *)(params + 0x10)) return inherited;
         }
     }
     static HANDLE g_std_console;
@@ -421,6 +448,13 @@ __declspec(dllexport) HANDLE OpenConsoleW(const WCHAR *name, DWORD access,
         SetLastError(87); /* ERROR_INVALID_PARAMETER */
         return NT_INVALID_HANDLE;
     }
+    BYTE *params = NtCurrentPeb()->ProcessParameters;
+    if (params && *(DWORD *)(params + 0x18) == CON_DETACHED) {
+        SetLastError(6);
+        return NT_INVALID_HANDLE;
+    }
+    HANDLE attached = params ? *(HANDLE *)(params + 0x10) : 0;
+    if (attached) return console_duplicate(attached);
     return nt_open_w(L"\\Device\\Console", access, 3, disposition, 0);
 }
 
@@ -926,7 +960,7 @@ __declspec(dllexport) HANDLE CreateThread(LPVOID sa, ULONGLONG stack_size,
                                           LPTHREAD_START_ROUTINE start,
                                           LPVOID param, DWORD flags, DWORD *tid)
 {
-    (void)sa; (void)stack_size; (void)tid;
+    (void)sa; (void)stack_size;
     if (flags & ~4u) {
         SetLastError(87);
         return 0;
@@ -947,6 +981,10 @@ __declspec(dllexport) HANDLE CreateThread(LPVOID sa, ULONGLONG stack_size,
         NtFreeVirtualMemory(NT_INVALID_HANDLE, &base, &size, 0x8000);
         SetLastError(ntstatus_to_win32(status));
         return 0;
+    }
+    if (tid) {
+        extern DWORD GetThreadId(HANDLE);
+        *tid = GetThreadId(h);
     }
     return h;
 }
@@ -1118,21 +1156,62 @@ __declspec(dllexport) HANDLE CreateEventA(LPVOID security_attributes,
                         initial_state, wide);
 }
 
-__declspec(dllexport) HANDLE OpenEventW(DWORD desired_access,
-                                        BOOL inherit_handle, const WCHAR *name)
+extern NTSTATUS NtOpenSemaphore(HANDLE *, DWORD, void *);
+extern NTSTATUS NtOpenMutant(HANDLE *, DWORD, void *);
+extern NTSTATUS NtPulseEvent(HANDLE, LONG *);
+
+static BOOL sync_name_wide(const char *name, WCHAR wide[240])
 {
-    (void)inherit_handle;
+    unsigned i = 0;
+    while (name[i] && i < 239) { wide[i] = (BYTE)name[i]; ++i; }
+    if (name[i]) { SetLastError(87); return 0; }
+    wide[i] = 0;
+    return 1;
+}
+
+static HANDLE open_sync_object(DWORD access, BOOL inherit, const WCHAR *name,
+                               NTSTATUS (*open_object)(HANDLE *, DWORD, void *))
+{
     if (!name) { SetLastError(87); return 0; }
     WCHAR path[260];
     UNICODE_STRING_K unicode;
     OBJECT_ATTRIBUTES attributes;
     if (!event_name_attributes(name, path, &unicode, &attributes)) return 0;
-    HANDLE event = 0;
-    NTSTATUS status = NtOpenEvent(&event, desired_access, &attributes);
-    if (!NT_SUCCESS(status)) {
-        SetLastError(ntstatus_to_win32(status)); return 0;
-    }
-    return event;
+    if (inherit) attributes.Attributes |= 2;
+    HANDLE handle = 0;
+    NTSTATUS status = open_object(&handle, access, &attributes);
+    if (!NT_SUCCESS(status)) { SetLastError(ntstatus_to_win32(status)); return 0; }
+    return handle;
+}
+
+__declspec(dllexport) HANDLE OpenEventW(DWORD access, BOOL inherit, const WCHAR *name)
+{ return open_sync_object(access, inherit, name, NtOpenEvent); }
+
+__declspec(dllexport) HANDLE OpenSemaphoreW(DWORD access, BOOL inherit, const WCHAR *name)
+{ return open_sync_object(access, inherit, name, NtOpenSemaphore); }
+
+__declspec(dllexport) HANDLE OpenMutexW(DWORD access, BOOL inherit, const WCHAR *name)
+{ return open_sync_object(access, inherit, name, NtOpenMutant); }
+
+__declspec(dllexport) HANDLE OpenSemaphoreA(DWORD access, BOOL inherit, const char *name)
+{
+    WCHAR wide[240];
+    if (name && !sync_name_wide(name, wide)) return 0;
+    return OpenSemaphoreW(access, inherit, name ? wide : 0);
+}
+
+__declspec(dllexport) HANDLE OpenMutexA(DWORD access, BOOL inherit, const char *name)
+{
+    WCHAR wide[240];
+    if (name && !sync_name_wide(name, wide)) return 0;
+    return OpenMutexW(access, inherit, name ? wide : 0);
+}
+
+__declspec(dllexport) BOOL PulseEvent(HANDLE event)
+{
+    NTSTATUS status = NtPulseEvent(event, 0);
+    if (!NT_SUCCESS(status)) { SetLastError(ntstatus_to_win32(status)); return 0; }
+    return 1;
 }
 
 __declspec(dllexport) HANDLE OpenEventA(DWORD desired_access,
@@ -1169,17 +1248,19 @@ __declspec(dllexport) HANDLE CreateMutexExW(LPVOID security_attributes,
                                              const WCHAR *name, DWORD flags,
                                              DWORD desired_access)
 {
-    (void)desired_access;
     (void)security_attributes;
-    (void)name;
+    WCHAR path[260];
+    UNICODE_STRING_K unicode;
+    OBJECT_ATTRIBUTES attributes;
+    if (name && !event_name_attributes(name, path, &unicode, &attributes)) return 0;
     HANDLE mutex = 0;
-    NTSTATUS status = NtCreateMutant(&mutex, desired_access, 0,
+    NTSTATUS status = NtCreateMutant(&mutex, desired_access, name ? &attributes : 0,
                                      (flags & 1) != 0);
     if (!NT_SUCCESS(status)) {
         SetLastError(ntstatus_to_win32(status));
         return 0;
     }
-    SetLastError(0);
+    SetLastError(status == 0x40000000u ? 183 : 0);
     return mutex;
 }
 
@@ -1189,6 +1270,13 @@ __declspec(dllexport) HANDLE CreateMutexW(LPVOID security_attributes,
 {
     return CreateMutexExW(security_attributes, name,
                           initial_owner ? 1 : 0, 0x001f0001u);
+}
+
+__declspec(dllexport) HANDLE CreateMutexA(LPVOID security, BOOL owner, const char *name)
+{
+    WCHAR wide[240];
+    if (name && !sync_name_wide(name, wide)) return 0;
+    return CreateMutexW(security, owner, name ? wide : 0);
 }
 
 __declspec(dllexport) BOOL ReleaseMutex(HANDLE mutex)
@@ -1228,20 +1316,22 @@ __declspec(dllexport) HANDLE CreateSemaphoreExW(
     const WCHAR *name, DWORD flags, DWORD desired_access)
 {
     (void)security_attributes;
-    (void)name;
-    (void)desired_access;
+    WCHAR path[260];
+    UNICODE_STRING_K unicode;
+    OBJECT_ATTRIBUTES attributes;
+    if (name && !event_name_attributes(name, path, &unicode, &attributes)) return 0;
     if (flags) {
         SetLastError(87);
         return 0;
     }
     HANDLE semaphore = 0;
-    NTSTATUS status = NtCreateSemaphore(&semaphore, 0x001F0003u, 0,
+    NTSTATUS status = NtCreateSemaphore(&semaphore, desired_access, name ? &attributes : 0,
                                         initial_count, maximum_count);
     if (!NT_SUCCESS(status)) {
         SetLastError(ntstatus_to_win32(status));
         return 0;
     }
-    SetLastError(0);
+    SetLastError(status == 0x40000000u ? 183 : 0);
     return semaphore;
 }
 
@@ -1259,9 +1349,9 @@ __declspec(dllexport) HANDLE CreateSemaphoreA(LPVOID security_attributes,
                                                long maximum_count,
                                                const char *name)
 {
-    (void)name;
-    return CreateSemaphoreW(security_attributes, initial_count,
-                            maximum_count, 0);
+    WCHAR wide[240];
+    if (name && !sync_name_wide(name, wide)) return 0;
+    return CreateSemaphoreW(security_attributes, initial_count, maximum_count, name ? wide : 0);
 }
 
 __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE semaphore,
@@ -1275,5 +1365,46 @@ __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE semaphore,
         return 0;
     }
     SetLastError(0);
+    return 1;
+}
+
+extern NTSTATUS NtSignalAndWaitForSingleObject(HANDLE, HANDLE, BOOL, long long *);
+
+__declspec(dllexport) DWORD SignalObjectAndWait(HANDLE signal, HANDLE wait,
+                                                DWORD ms, BOOL alertable)
+{
+    long long interval = -(long long)ms * 10000;
+    NTSTATUS status = NtSignalAndWaitForSingleObject(signal, wait, alertable,
+                                                     ms == (DWORD)-1 ? 0 : &interval);
+    if (NT_SUCCESS(status)) return (DWORD)status;
+    SetLastError(ntstatus_to_win32(status));
+    return (DWORD)-1;
+}
+
+__declspec(dllexport) BOOL CancelIo(HANDLE file)
+{
+    /* NtReadFile/NtWriteFile complete synchronously on the resident file
+     * backend. There can be no outstanding request from this thread. */
+    SVINDOWS_FILE_INFO info;
+    NTSTATUS status = NtQueryFileInfo(file, &info);
+    if (!NT_SUCCESS(status)) { SetLastError(ntstatus_to_win32(status)); return 0; }
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetOverlappedResult(HANDLE file, volatile IO_STATUS_BLOCK *io,
+                                               DWORD *bytes, BOOL wait)
+{
+    if (!io || !bytes) { SetLastError(87); return 0; }
+    NTSTATUS status = io->Status;
+    if (status == 0x103) {
+        if (!wait) { SetLastError(996); return 0; }
+        HANDLE event = *(HANDLE *)((BYTE *)io + 24);
+        if (event) event = (HANDLE)((ULONGLONG)event & ~1ULL);
+        if (WaitForSingleObject(event ? event : file, (DWORD)-1) == (DWORD)-1) return 0;
+        status = io->Status;
+        if (status == 0x103) { SetLastError(996); return 0; }
+    }
+    *bytes = (DWORD)io->Information;
+    if (!NT_SUCCESS(status)) { SetLastError(ntstatus_to_win32(status)); return 0; }
     return 1;
 }

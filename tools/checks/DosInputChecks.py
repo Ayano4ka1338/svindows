@@ -18,9 +18,9 @@ for subfunction in ("case 0x01:", "case 0x07:", "case 0x08:",
     assert subfunction in interrupt
 assert "unsupported AL values still leave the input" in interrupt
 assert "void ConFlushInput(void)" in console
-assert "g_console.InputTail = g_console.InputHead;" in console
+assert "c->InputTail = c->InputHead;" in console
 assert "NTSTATUS IoFlushInputHandleKernel(HANDLE handle)" in io_file
-assert "ConFlushInput();" in io_file
+assert "ConScreenFlush(file->CharContext);" in io_file
 assert "file->Pipe->Count = 0;" in io_file
 assert "IoFlushInputHandleKernel(HANDLE handle);" in header
 assert "INPFLUSH.COM" in tests

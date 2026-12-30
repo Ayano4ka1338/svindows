@@ -58,6 +58,9 @@ int main(void)
     assert(event.Size == sizeof(payload) && event.Descriptor.Id == 17);
     assert(!memcmp(event.Provider, guid, 16));
     assert(!memcmp(event.Data, payload, sizeof(payload)));
+    assert(!EtwEventWriteNoRegistration(guid, &descriptor, 1, &data));
+    assert(!SvEtwReadEvent(&event) && event.Size == sizeof(payload));
+    assert(!memcmp(event.Provider, guid, 16));
     descriptor.Keyword = 4;
     assert(!EtwEventEnabled(handle, &descriptor));
     assert(EtwEventUnregister(handle) == 0);

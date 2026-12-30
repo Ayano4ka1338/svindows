@@ -431,3 +431,25 @@ __declspec(dllexport) BOOL_K IsValidSecurityDescriptor(const ABSOLUTE_SD *sd)
     }
     return TRUE_K;
 }
+
+__declspec(dllexport) BOOL_K AddAccessAllowedAce(ACL_HEADER *acl, DWORD revision,
+                                                DWORD mask, const void *sid)
+{
+    if (!acl || !acl_valid(acl)) { SetLastError(1336); return FALSE_K; }
+    if (revision < 2 || revision > 4) { SetLastError(1306); return FALSE_K; }
+    DWORD bytes = GetLengthSid(sid);
+    if (!bytes) { SetLastError(1337); return FALSE_K; }
+    BYTE *ace = (BYTE *)(acl + 1);
+    for (DWORD i = 0; i < acl->Count; ++i) ace += ace[2] | ((DWORD)ace[3] << 8);
+    if ((DWORD)(ace - (BYTE *)acl) + bytes + 8 > acl->Size) {
+        SetLastError(1344);
+        return FALSE_K;
+    }
+    ace[0] = ace[1] = ace[3] = 0;
+    ace[2] = (BYTE)(bytes + 8);
+    sid_copy(ace + 4, &mask, 4);
+    sid_copy(ace + 8, sid, bytes);
+    if (acl->Revision < revision) acl->Revision = (BYTE)revision;
+    ++acl->Count;
+    return TRUE_K;
+}

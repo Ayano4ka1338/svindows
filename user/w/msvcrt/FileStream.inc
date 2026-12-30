@@ -28,6 +28,7 @@ struct _QG_FILE {
     QG_HANDLE handle;
     int can_read, can_write, eof, error, pushed, append;
     unsigned char push_byte;
+    HANDLE process;
 };
 #define QG_FILE_MAGIC 0x51474649u
 int qg_is_file(FILE *f) { return f && f->magic == QG_FILE_MAGIC; }
@@ -73,6 +74,7 @@ __declspec(dllexport) int fclose(FILE *f)
 {
     if (!qg_is_file(f)) return EOF;
     int ok = CloseHandle(f->handle);
+    if (f->process) CloseHandle(f->process);
     HeapFree(qg_heap(), 0, f);
     return ok ? 0 : EOF;
 }
@@ -408,4 +410,79 @@ int qg_vfprintf(FILE *f, const char *fmt, __builtin_va_list ap)
     int result = n < 0 || (size_t)fwrite(buffer, 1, (size_t)n, f) != (size_t)n ? -1 : n;
     HeapFree(qg_heap(), 0, buffer);
     return result;
+}
+
+typedef struct {
+    DWORD cb;
+    WCHAR *reserved, *desktop, *title;
+    DWORD x, y, width, height, columns, rows, fill, flags;
+    unsigned short show, reserved_size;
+    unsigned char *reserved_data;
+    HANDLE input, output, error;
+} CRT_STARTUP;
+typedef struct { HANDLE process, thread; DWORD pid, tid; } CRT_PROCESS;
+__declspec(dllimport) BOOL CreateProcessW(const WCHAR *, WCHAR *, void *, void *,
+    BOOL, DWORD, void *, const WCHAR *, CRT_STARTUP *, CRT_PROCESS *);
+__declspec(dllimport) BOOL CreatePipe(HANDLE *, HANDLE *, void *, DWORD);
+__declspec(dllimport) DWORD WaitForSingleObject(HANDLE, DWORD);
+__declspec(dllimport) BOOL GetExitCodeProcess(HANDLE, DWORD *);
+
+__declspec(dllexport) FILE *_wpopen(const WCHAR *command, const WCHAR *mode)
+{
+    if (!command || !mode || (*mode != 'r' && *mode != 'w') ||
+        (mode[1] && ((mode[1] != 'b' && mode[1] != 't') || mode[2]))) {
+        g_errno = 22;
+        return 0;
+    }
+    WCHAR shell[260], line[260];
+    DWORD n = GetEnvironmentVariableW(L"COMSPEC", shell, 260);
+    if (!n) {
+        const WCHAR *fallback = L"C:\\cmd.exe";
+        while (fallback[n]) { shell[n] = fallback[n]; ++n; }
+        shell[n] = 0;
+    }
+    if (n >= 260 || n + wcslen(command) + 7 > 260) { g_errno = 7; return 0; }
+    WCHAR *p = line;
+    *p++ = '"';
+    for (DWORD i = 0; i < n; ++i) *p++ = shell[i];
+    for (const WCHAR *s = L"\" /c "; *s; ++s) *p++ = *s;
+    while (*command) *p++ = *command++;
+    *p = 0;
+
+    HANDLE r, w;
+    if (!CreatePipe(&r, &w, 0, 0)) { g_errno = 24; return 0; }
+    FILE *f = HeapAlloc(qg_heap(), 8, sizeof(*f));
+    if (!f) { CloseHandle(r); CloseHandle(w); g_errno = 12; return 0; }
+    BOOL reading = *mode == 'r';
+    CRT_STARTUP info = {.cb=sizeof(info), .flags=0x100,
+        .input=reading ? GetStdHandle((DWORD)-10) : r,
+        .output=reading ? w : GetStdHandle((DWORD)-11),
+        .error=GetStdHandle((DWORD)-12)};
+    CRT_PROCESS child = {0};
+    if (!CreateProcessW(shell, line, 0, 0, 1, 0, 0, 0, &info, &child)) {
+        CloseHandle(r); CloseHandle(w); HeapFree(qg_heap(), 0, f);
+        g_errno = 2;
+        return 0;
+    }
+    if (child.thread) CloseHandle(child.thread);
+    CloseHandle(reading ? w : r);
+    f->magic = QG_FILE_MAGIC;
+    f->handle = reading ? r : w;
+    f->can_read = reading;
+    f->can_write = !reading;
+    f->process = child.process;
+    return f;
+}
+
+__declspec(dllexport) int _pclose(FILE *stream)
+{
+    if (!qg_is_file(stream) || !stream->process) { g_errno = 22; return -1; }
+    HANDLE child = stream->process;
+    stream->process = 0;
+    int result = fclose(stream);
+    DWORD code;
+    BOOL ok = WaitForSingleObject(child, (DWORD)-1) == 0 &&
+              GetExitCodeProcess(child, &code);
+    CloseHandle(child);
+    return ok && !result ? (int)code : -1;
 }

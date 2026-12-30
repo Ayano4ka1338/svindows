@@ -12,6 +12,7 @@
  * store is built at boot and lives in memory), and user pointers are trusted.
  */
 #include <svindows/Cm.h>
+#include <abi/DisplayIdentity.h>
 #include <svindows/Ob.h>
 #include <svindows/Ex.h>
 #include <svindows/Ke.h>
@@ -542,6 +543,23 @@ UINT64 NtQueryValueKey(UINT64 *a)
 /* Initialization                                                     */
 /* ------------------------------------------------------------------ */
 
+/* Publish the same display source and monitor keys that USER enumerates.
+ * There is no installed user-mode graphics driver on the boot framebuffer. */
+static void CmInitializeDisplay(void)
+{
+    static const UINT16 path[] = u"" SV_VIDEO_KEY;
+    static const UINT16 description[] = u"" SV_FRAMEBUFFER_DESCRIPTION;
+    static const UINT16 monitor_name[] = u"" SV_MONITOR_DESCRIPTION;
+    CM_KEY *adapter = cm_walk(g_cm_root, SV_VIDEO_KEY, TRUE, NULL);
+    CM_KEY *monitor = cm_walk(g_cm_root, SV_MONITOR_KEY, TRUE, NULL);
+    CM_KEY *map = cm_walk(g_cm_root, "\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\VIDEO", TRUE, NULL);
+    if (adapter) {
+        cm_set_value(adapter, "DriverDesc", REG_SZ, description, sizeof(description));
+        if (map) cm_set_value(map, "\\Device\\Video0", REG_SZ, path, sizeof(path));
+    }
+    if (monitor) cm_set_value(monitor, "DriverDesc", REG_SZ, monitor_name, sizeof(monitor_name));
+}
+
 void CmInitialize(void)
 {
     g_key_type = ObCreateObjectType("Key", CmpKeyDelete);
@@ -555,6 +573,16 @@ void CmInitialize(void)
         cm_set_value(svindows, "Version", REG_SZ, "0.6.0", 6);
         UINT32 build = 600;
         cm_set_value(svindows, "BuildNumber", REG_DWORD, &build, sizeof(build));
+    }
+    CmInitializeDisplay();
+    CM_KEY *uxsms = cm_walk(g_cm_root,
+        "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\UxSms", TRUE, NULL);
+    if (uxsms) {
+        static const UINT16 image[] = u"C:\\WINDOWS7\\UXSMS.EXE";
+        UINT32 type = 0x10, start = 3; /* Own process, demand start at desktop creation. */
+        cm_set_value(uxsms, "Type", REG_DWORD, &type, sizeof(type));
+        cm_set_value(uxsms, "Start", REG_DWORD, &start, sizeof(start));
+        cm_set_value(uxsms, "ImagePath", REG_SZ, image, sizeof(image));
     }
     /* Seed the standard per-user Software branch. Win32 applications expect
      * HKCU\\Software to exist even when their own settings do not. */

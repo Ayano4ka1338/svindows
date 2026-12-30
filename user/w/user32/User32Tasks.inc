@@ -18,6 +18,58 @@ __declspec(dllimport) UINT64 SvNtUserLastInputTime(void);
 __declspec(dllimport) UINT64 NtUserCloseDesktop(HANDLE);
 __declspec(dllimport) UINT64 NtUserGetObjectInformation(HANDLE, int, void *, DWORD, DWORD *);
 
+USER32_API BOOL DwmStartRedirection(DWORD flags)
+{
+    if (flags & ~1u) { SetLastError(87); return FALSE; }
+    if (SvNtUserRedirection(1)) return TRUE;
+    SetLastError(5);
+    return FALSE;
+}
+USER32_API BOOL DwmStopRedirection(void)
+{
+    if (SvNtUserRedirection(2)) return TRUE;
+    SetLastError(5);
+    return FALSE;
+}
+
+__declspec(dllimport) UINT64 SvNtUserSessionPort(HANDLE, HANDLE, DWORD);
+__declspec(dllimport) HANDLE CreateEventW(void *,BOOL,BOOL,const WCHAR *);
+__declspec(dllimport) HANDLE OpenSCManagerW(const WCHAR *,const WCHAR *,DWORD);
+__declspec(dllimport) HANDLE OpenServiceW(HANDLE,const WCHAR *,DWORD);
+__declspec(dllimport) BOOL StartServiceW(HANDLE,DWORD,const WCHAR *const *);
+__declspec(dllimport) BOOL CloseServiceHandle(HANDLE);
+
+/* A directly launched compositor connects to the service immediately after
+ * registering. Synchronize on the listener, not on completion of that LPC
+ * handshake. A disabled service must not prevent custom session owners. */
+static void ensure_session_listener(void)
+{
+    HANDLE ready = CreateEventW(NULL,TRUE,FALSE,L"UxSmsListenerReady");
+    if (!ready) return;
+    if (WaitForMultipleObjects(1,&ready,FALSE,0) == 258) {
+        HANDLE manager = OpenSCManagerW(NULL,NULL,1);
+        if (manager) {
+            HANDLE service = OpenServiceW(manager,L"UxSms",0x10);
+            if (service) {
+                if (StartServiceW(service,0,NULL) || GetLastError() == 1056)
+                    WaitForMultipleObjects(1,&ready,FALSE,5000);
+                CloseServiceHandle(service);
+            }
+            CloseServiceHandle(manager);
+        }
+    }
+    CloseHandle(ready);
+}
+
+USER32_API BOOL RegisterSessionPort(HANDLE port, HANDLE event)
+{
+    if (!SvNtUserSessionPort(port, event, TRUE)) return FALSE;
+    ensure_session_listener();
+    return TRUE;
+}
+USER32_API BOOL UnregisterSessionPort(void)
+{ return SvNtUserSessionPort(NULL, NULL, FALSE) != 0; }
+
 USER32_API HANDLE GetProcessWindowStation(void)
 { return (HANDLE)(UINT_PTR)NtUserGetProcessWindowStation(); }
 USER32_API HANDLE OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inherit, DWORD access)
@@ -27,6 +79,16 @@ USER32_API HANDLE OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access)
     /* WinSta0 has one desktop, which always receives input. */
     return OpenDesktopW(L"Default", flags, inherit, access);
 }
+__declspec(dllimport) UINT64 SvNtUserCheckThreadDesktop(DWORD);
+USER32_API BOOL CheckDesktopByThreadId(DWORD tid)
+{ return SvNtUserCheckThreadDesktop(tid) != 0; }
+
+USER32_API HANDLE OpenThreadDesktop(DWORD tid, DWORD flags, BOOL inherit, DWORD access)
+{
+    if (!CheckDesktopByThreadId(tid)) return NULL;
+    return OpenDesktopW(L"Default", flags, inherit, access);
+}
+
 USER32_API BOOL CloseDesktop(HANDLE desktop)
 { return NtUserCloseDesktop(desktop) != 0; }
 
@@ -231,10 +293,19 @@ USER32_API HWND GetShellWindow(void)
 __declspec(dllimport) UINT64 SvNtUserSetShellWindow(HWND);
 USER32_API BOOL SetShellWindow(HWND window)
 { return SvNtUserSetShellWindow(window) != 0; }
+__declspec(dllimport) UINT64 SvNtUserWindowRelation(HWND, UINT_PTR, UINT);
 USER32_API HWND GhostWindowFromHungWindow(HWND window)
-{ (void)window; return NULL; /* No ghost-window service is active. */ }
+{ return (HWND)SvNtUserWindowRelation(window, 0, 0); }
 USER32_API HWND HungWindowFromGhostWindow(HWND window)
-{ (void)window; return NULL; }
+{ return (HWND)SvNtUserWindowRelation(window, 0, 1); }
+USER32_API BOOL RegisterGhostWindow(HWND hung, HWND ghost)
+{ return SvNtUserWindowRelation(hung, (UINT_PTR)ghost, 2) != 0; }
+USER32_API BOOL RegisterFrostWindow(HWND window, HWND frost)
+{ return SvNtUserWindowRelation(window, (UINT_PTR)frost, 3) != 0; }
+USER32_API BOOL RegisterErrorReportingDialog(HWND window, DWORD flags)
+{ return SvNtUserWindowRelation(window, flags, 4) != 0; }
+USER32_API HICON InternalGetWindowIcon(HWND window, UINT type)
+{ return (HICON)SvNtUserWindowIcon(window, type, NULL, FALSE); }
 
 USER32_API HANDLE MonitorFromPoint(POINT point, DWORD flags)
 {

@@ -16,7 +16,7 @@
 #include <nt/Ntstatus.h>
 
 /* Try to satisfy a wait without blocking, consuming the signal as appropriate. */
-static BOOLEAN KiCanAcquire(PDISPATCHER_HEADER h)
+static BOOLEAN KiCanAcquire(PDISPATCHER_HEADER h, PKTHREAD current)
 {
     switch (h->Type) {
     case EventNotificationObject:
@@ -29,13 +29,13 @@ static BOOLEAN KiCanAcquire(PDISPATCHER_HEADER h)
     case MutantObject: {
         PKMUTANT mutant = (PKMUTANT)h;
         return (BOOLEAN)(h->SignalState > 0 ||
-                         mutant->OwnerThread == KeGetCurrentThread());
+                         mutant->OwnerThread == current);
     }
     }
     return FALSE;
 }
 
-static NTSTATUS KiConsumeSignal(PDISPATCHER_HEADER h)
+static NTSTATUS KiConsumeSignal(PDISPATCHER_HEADER h, PKTHREAD current)
 {
     switch (h->Type) {
     case EventNotificationObject:
@@ -51,7 +51,6 @@ static NTSTATUS KiConsumeSignal(PDISPATCHER_HEADER h)
         return STATUS_SUCCESS;
     case MutantObject: {
         PKMUTANT mutant = (PKMUTANT)h;
-        PKTHREAD current = KeGetCurrentThread();
         if (mutant->OwnerThread == current) {
             mutant->RecursionCount++;
             return STATUS_SUCCESS;
@@ -277,14 +276,14 @@ NTSTATUS KeWaitForMultipleObjectsAlertable(ULONG count,
         if (wait_all) {
             BOOLEAN ready = TRUE;
             for (ULONG i = 0; i < count; i++)
-                if (!KiCanAcquire(objects[i])) {
+                if (!KiCanAcquire(objects[i], thread)) {
                     ready = FALSE;
                     break;
                 }
             if (ready) {
                 NTSTATUS result = STATUS_WAIT_0;
                 for (ULONG i = 0; i < count; i++)
-                    if (KiConsumeSignal(objects[i]) ==
+                    if (KiConsumeSignal(objects[i], thread) ==
                         STATUS_ABANDONED_WAIT_0)
                         result = STATUS_ABANDONED_WAIT_0 + i;
                 KiReleaseSchedulerLock(flags);
@@ -293,8 +292,8 @@ NTSTATUS KeWaitForMultipleObjectsAlertable(ULONG count,
             }
         } else {
             for (ULONG i = 0; i < count; i++) {
-                if (KiCanAcquire(objects[i])) {
-                    NTSTATUS consumed = KiConsumeSignal(objects[i]);
+                if (KiCanAcquire(objects[i], thread)) {
+                    NTSTATUS consumed = KiConsumeSignal(objects[i], thread);
                     KiReleaseSchedulerLock(flags);
                     KiIrqRestore(caller_interrupt_state);
                     if (consumed == STATUS_ABANDONED_WAIT_0)
@@ -310,6 +309,8 @@ NTSTATUS KeWaitForMultipleObjectsAlertable(ULONG count,
             return STATUS_TIMEOUT;
         }
 
+        thread->WaitAll = wait_all;
+        thread->PulseSatisfied = FALSE;
         thread->WaitBlockCount = count;
         thread->WaitStatus = STATUS_PENDING;
         thread->WaitDeadline = deadline;
@@ -329,6 +330,13 @@ NTSTATUS KeWaitForMultipleObjectsAlertable(ULONG count,
          * us ready. This is also safe as defensive cleanup. */
         KiUnlinkThreadWait(thread);
         thread->WaitAlertable = FALSE;
+        if (thread->PulseSatisfied) {
+            NTSTATUS result = thread->WaitStatus;
+            thread->WaitBlockCount = 0;
+            KiReleaseSchedulerLock(flags);
+            KiIrqRestore(caller_interrupt_state);
+            return result;
+        }
         if (thread->WaitStatus == STATUS_USER_APC) {
             thread->WaitBlockCount = 0;
             KiReleaseSchedulerLock(flags);
@@ -392,6 +400,39 @@ LONG KeSetEvent(PKEVENT event)
     LONG previous = event->Header.SignalState;
     event->Header.SignalState = 1;
     KiSignalObjectWithSchedulerLock(&event->Header);
+    KiReleaseSchedulerLock(flags);
+    return previous;
+}
+
+/* A pulse has no persistent signal. Satisfy currently eligible waits under
+ * the scheduler lock, including the other objects of a wait-all operation. */
+LONG KePulseEvent(PKEVENT event)
+{
+    UINT64 flags = KiAcquireSchedulerLock();
+    PDISPATCHER_HEADER h = &event->Header;
+    LONG previous = h->SignalState;
+    h->SignalState = 1;
+    PLIST_ENTRY head = &h->WaitListHead;
+    for (PLIST_ENTRY e = head->Flink, next; e != head; e = next) {
+        next = e->Flink;
+        PKWAIT_BLOCK block = CONTAINING_RECORD(e, KWAIT_BLOCK, WaitListEntry);
+        PKTHREAD thread = block->Thread;
+        ULONG index = (ULONG)(block - thread->WaitBlocks);
+        NTSTATUS status = STATUS_WAIT_0 + index;
+        if (thread->WaitAll) {
+            ULONG n = thread->WaitBlockCount, i = 0;
+            while (i < n && KiCanAcquire(thread->WaitBlocks[i].Object, thread)) ++i;
+            if (i != n) continue;
+            status = STATUS_WAIT_0;
+            for (i = 0; i < n; ++i)
+                if (KiConsumeSignal(thread->WaitBlocks[i].Object, thread) == STATUS_ABANDONED_WAIT_0)
+                    status = STATUS_ABANDONED_WAIT_0 + i;
+        }
+        thread->PulseSatisfied = TRUE;
+        KiWakeWaitingThread(thread, status);
+        if (h->Type == EventSynchronizationObject) break;
+    }
+    h->SignalState = 0;
     KiReleaseSchedulerLock(flags);
     return previous;
 }

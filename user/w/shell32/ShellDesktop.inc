@@ -21,6 +21,33 @@ __declspec(dllimport) LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR);
 __declspec(dllimport) BOOL FillRect(HDC, const RECT *, HBRUSH);
 __declspec(dllimport) HBRUSH GetSysColorBrush(int);
 
+__declspec(dllimport) HANDLE OpenEventW(DWORD, BOOL, const WCHAR *);
+__declspec(dllimport) HANDLE OpenSCManagerW(const WCHAR *, const WCHAR *, DWORD);
+__declspec(dllimport) HANDLE OpenServiceW(HANDLE, const WCHAR *, DWORD);
+__declspec(dllimport) BOOL StartServiceW(HANDLE, DWORD, const WCHAR *const *);
+__declspec(dllimport) BOOL CloseServiceHandle(HANDLE);
+
+/* The shell owns the interactive desktop lifetime. Service startup is
+ * asynchronous and optional on images without the composition runtime. */
+static void start_desktop_manager(void)
+{
+    /* Direct session startup may have already activated the host in
+     * another process. SCM handle tables are local to each caller. */
+    HANDLE listener = OpenEventW(0x100000, FALSE, L"UxSmsListenerReady");
+    if (listener) {
+        CloseHandle(listener);
+        return;
+    }
+    HANDLE manager = OpenSCManagerW(NULL, NULL, 1 /* SC_MANAGER_CONNECT */);
+    if (!manager) return;
+    HANDLE service = OpenServiceW(manager, L"UxSms", 0x10 /* SERVICE_START */);
+    if (service) {
+        StartServiceW(service, 0, NULL);
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(manager);
+}
+
 static HWND desktop_create_view(HWND parent);
 static const WCHAR shell_desktop_class[] = L"Progman";
 
@@ -88,6 +115,7 @@ HANDLE SHCreateDesktop(SHELL_DESKTOP_TRAY *tray)
         DestroyWindow(window);
         return NULL;
     }
+    start_desktop_manager();
     ShowWindow(window, SW_SHOWNOACTIVATE);
     SetWindowPos(window, (HWND)1, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     InvalidateRect(window, NULL, FALSE);

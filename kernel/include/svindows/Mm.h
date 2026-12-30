@@ -10,6 +10,7 @@
 
 #include <nt/Ntdef.h>
 struct _KPROCESS;
+void MmInitializeGraphicsShares(void);
 void MmCleanupProcessSections(struct _KPROCESS *process);
 
 /* The kernel image is linked here and loaded at physical KERNEL_PHYS_BASE. */

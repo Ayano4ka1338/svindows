@@ -45,16 +45,18 @@ def click_shell(vm, start=False):
         time.sleep(0.06)
 
 
-def launch(observe_seconds=10, desktop=False, start_menu=False, program=PROGRAM):
+def launch(observe_seconds=10, desktop=False, start_menu=False, program=PROGRAM, session_only=False, smp=1, window_cycle=False, cmd_window=False):
     name = "DWM" if program == DWM else "Explorer"
-    log = BUILD / f"{name.lower()}-serial.log"
+    combined = program == DWM and desktop
+    log = BUILD / ("dwm-desktop-serial.log" if combined else f"{name.lower()}-serial.log")
     master, slave = pty.openpty()
     trace = bytearray()
     vm = None
     try:
         tty.setraw(slave)
         vm = subprocess.Popen([
-            "qemu-system-x86_64", "-m", "1G", "-boot", "d",
+            "qemu-system-x86_64", "-m", "1G" if smp == 1 else "2G", "-boot", "d",
+            "-smp", str(smp),
             "-cdrom", str(BUILD / "svindows.iso"), "-display", "none",
             "-serial", os.ttyname(slave), "-no-reboot",
             "-qmp", "stdio",
@@ -69,12 +71,18 @@ def launch(observe_seconds=10, desktop=False, start_menu=False, program=PROGRAM)
         while time.monotonic() < deadline:
             if vm.poll() is not None:
                 raise SystemExit("QEMU stopped before the launch check completed")
-            if desktop and thread and clicked is None and b"loaded module WINSTA.dll" in trace:
+            if (desktop and started is not None and clicked is None and
+                    b"loaded module WINSTA.dll" in trace[started:]):
                 time.sleep(2)
                 monitor(vm, "screendump", filename=str(BUILD / "explorer-desktop.ppm"))
                 clicked = len(trace)
-                click_shell(vm)
-                deadline = time.monotonic() + 21
+                if window_cycle or cmd_window:
+                    from ExplorerWindowCycle import check_window_cycle
+                    check_window_cycle(vm, monitor, click_shell, BUILD, cmd_window)
+                    deadline = time.monotonic() + 2
+                else:
+                    click_shell(vm)
+                    deadline = time.monotonic() + 21
             if start_menu and clicked is not None and not typed and time.monotonic() >= deadline - 8:
                 monitor(vm, "screendump", filename=str(BUILD / "explorer-zero.ppm"))
                 for key in ("1", "2", "3"):
@@ -92,7 +100,8 @@ def launch(observe_seconds=10, desktop=False, start_menu=False, program=PROGRAM)
             if started is None:
                 if PROMPT in trace:
                     started = len(trace)
-                    os.write(master, program + b"\n")
+                    command = PROGRAM if desktop else program
+                    os.write(master, command + b"\n")
                 continue
             result = trace[started:]
             if thread is None:
@@ -111,6 +120,29 @@ def launch(observe_seconds=10, desktop=False, start_menu=False, program=PROGRAM)
                 break
         else:
             if thread and vm.poll() is None:
+                if program == DWM and observe_seconds:
+                    if not all(token in result for token in
+                               (b"[uxsms] session registered", b"[uxsms] startup event signalled")):
+                        raise SystemExit("DWM did not complete session registration")
+                    if not desktop and b"[uxsms] attached to session owner" not in result:
+                        raise SystemExit("Service did not attach to the directly started compositor")
+                    if len(re.findall(rb"created user thread '[^']*\\dwm\.exe'", result, re.I)) != 1:
+                        raise SystemExit("Expected exactly one compositor in the session")
+                    print("DWM session registered and still running")
+                    changes = re.findall(rb"\[w32k\] redirection (started|stopped) pid=(\d+)", result)
+                    active = changes and changes[-1][0] == b"started"
+                    print("Window redirection active" if active else "Window redirection inactive")
+                    if not active and not session_only:
+                        raise SystemExit("DWM registered but window redirection is inactive")
+                    if not desktop:
+                        return
+                if cmd_window:
+                    launches = re.findall(rb"created user thread '[^']*\\windows7\\cmd\.exe'", trace[clicked:], re.I)
+                    hosts = re.findall(rb"created user thread '[^']*\\conhost\.exe'", trace[clicked:], re.I)
+                    if len(launches) != 2 or len(hosts) != 1:
+                        raise SystemExit("Expected two command processors sharing one console")
+                    print("PASS Explorer console window, keyboard input, child output and exit")
+                    return
                 if desktop:
                     name = "explorer-start.ppm" if menu_open else "explorer-click.ppm"
                     monitor(vm, "screendump", filename=str(BUILD / name))
@@ -121,11 +153,24 @@ def launch(observe_seconds=10, desktop=False, start_menu=False, program=PROGRAM)
                     return
                 print(f"No exit observed for {observe_seconds}s. Desktop rendering is unverified.")
                 return
+        # A termination line can precede the exception record on the serial
+        # channel. Drain the diagnostic output before stopping the VM.
+        end = time.monotonic() + 2
+        while time.monotonic() < end and select.select([master], [], [], 0.3)[0]:
+            trace.extend(os.read(master,65536))
         if started is None:
             raise SystemExit("Guest did not reach the command prompt")
-        for line in trace[started:].splitlines():
+        result = trace[started:]
+        for line in result.splitlines():
             if b"[ldr]" in line and (b"missing import" in line or b"could not" in line):
                 print(line.decode(errors="replace"))
+        if combined and not thread:
+            for line in result.splitlines():
+                if b"image load failed" in line or b"[uxsms]" in line:
+                    print(line.decode(errors="replace"))
+            if not re.search(rb"created user thread '[^']*\\uxsms\.exe'", result, re.I):
+                raise SystemExit("Explorer did not start UxSms")
+            raise SystemExit("UxSms started, but no DWM thread was observed")
         if thread:
             for line in result.splitlines():
                 if any(token in line for token in (b"ExitProcess(", b"first chance location=",
@@ -157,10 +202,31 @@ if __name__ == "__main__":
     parser.add_argument("--start-menu", action="store_true",
                         help="also click Start and capture the resulting menu")
     parser.add_argument("--dwm", action="store_true", help="test Windows 7 dwm.exe instead of Explorer")
+    parser.add_argument("--session-only", action="store_true",
+                        help="check DWM registration without requiring window redirection")
+    parser.add_argument("--smp", type=int, default=1, help="virtual processor count for the guest")
+    parser.add_argument("--window-cycle", action="store_true",
+                        help="exercise Calculator minimize/restore over a folder on two or more CPUs")
+    parser.add_argument("--cmd-window", action="store_true",
+                        help="launch Windows 7 cmd.exe from Explorer and check visible output")
     args = parser.parse_args()
-    if args.dwm and (args.desktop or args.start_menu):
-        parser.error("--desktop and --start-menu require Explorer")
+    if args.cmd_window:
+        if args.window_cycle or args.start_menu or args.dwm:
+            parser.error("--cmd-window requires a separate Explorer test run")
+        args.desktop = True
+        args.smp = max(2, args.smp)
+    if args.window_cycle:
+        if args.start_menu:
+            parser.error("--window-cycle already tests the Start menu")
+        args.desktop = True
+        args.smp = max(2, args.smp)
+    if args.smp < 1:
+        parser.error("--smp must be positive")
+    if args.session_only and (not args.dwm or not args.observe_seconds):
+        parser.error("--session-only requires --dwm and a nonzero observation interval")
+    if args.dwm and (args.desktop or args.start_menu) and not args.observe_seconds:
+        parser.error("The combined desktop test requires a nonzero observation interval")
     if args.observe_seconds < 0:
         parser.error("--observe-seconds must be nonnegative")
     launch(args.observe_seconds, args.desktop or args.start_menu, args.start_menu,
-           DWM if args.dwm else PROGRAM)
+           DWM if args.dwm else PROGRAM, args.session_only, args.smp, args.window_cycle, args.cmd_window)

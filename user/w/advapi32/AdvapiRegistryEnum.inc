@@ -210,3 +210,23 @@ __declspec(dllexport) LONG RegRenameKey(HKEY key, const WCHAR *subkey,
     if (opened) RegCloseKey(opened);
     return NT_SUCCESS(status) ? ERROR_SUCCESS : (LONG)RtlNtStatusToDosError(status);
 }
+
+__declspec(dllexport) LONG RegEnumKeyExA(HKEY key, DWORD index, char *name,
+    DWORD *name_chars, DWORD *reserved, char *class_name, DWORD *class_chars,
+    void *last_write)
+{
+    if (!name || !name_chars || reserved || (class_name && !class_chars)) return 87;
+    WCHAR wide[256], cls[256];
+    DWORD n = 256, c = 256;
+    LONG status = RegEnumKeyExW(key, index, wide, &n, 0, class_name ? cls : 0,
+                                class_chars ? &c : 0, last_write);
+    if (status) return status;
+    DWORD capacity = *name_chars, class_capacity = class_chars ? *class_chars : 0;
+    *name_chars = n;
+    if (class_chars) *class_chars = c;
+    if (capacity <= n || (class_name && class_capacity <= c)) return 234;
+    for (DWORD i = 0; i <= n; ++i) name[i] = wide[i] <= 255 ? (char)wide[i] : '?';
+    if (class_name)
+        for (DWORD i = 0; i <= c; ++i) class_name[i] = cls[i] <= 255 ? (char)cls[i] : '?';
+    return 0;
+}

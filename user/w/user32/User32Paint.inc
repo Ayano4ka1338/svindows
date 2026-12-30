@@ -100,6 +100,23 @@ USER32_API HDC GetWindowDC(HWND hwnd)
 USER32_API BOOL GetUpdateRect(HWND hwnd, LPRECT rect, BOOL erase)
 { return NtUserGetUpdateRect(hwnd, rect, erase) != 0; }
 
+USER32_API int GetUpdateRgn(HWND hwnd, HRGN region, BOOL erase)
+{
+    RECT bounds = {0};
+    if (!GetWindowThreadProcessId(hwnd, NULL)) return 0;
+    BOOL dirty = GetUpdateRect(hwnd, &bounds, erase);
+    if (!SetRectRgn(region, bounds.left, bounds.top, bounds.right, bounds.bottom))
+        return 0;
+    if (dirty && erase) {
+        HDC dc = GetDC(hwnd);
+        if (dc) {
+            SendMessageW(hwnd, WM_ERASEBKGND, (WPARAM)dc, 0);
+            ReleaseDC(hwnd, dc);
+        }
+    }
+    return GetRgnBox(region, &bounds);
+}
+
 USER32_API int ReleaseDC(HWND hwnd, HDC hdc)
 {
     /*

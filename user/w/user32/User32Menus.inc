@@ -651,6 +651,7 @@ static BOOL sv_user_menu_command(HWND hwnd,WPARAM wp,LPARAM lp)
  * after synchronous destruction so repeated popup loops do not exhaust it. */
 static void sv_user_forget_window(HWND hwnd)
 {
+    if (hwnd) power_remove(hwnd, NULL);
     for(UINT i=0;i<SV_USER_WINDOWS;i++)if(g_sv_windows[i].Used&&g_sv_windows[i].Window==hwnd){
         HMENU owned=(g_sv_windows[i].Style&WS_CHILD)?0:g_sv_windows[i].Menu;
         HMENU system = g_sv_windows[i].SystemMenu;

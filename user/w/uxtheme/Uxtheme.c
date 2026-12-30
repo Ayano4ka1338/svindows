@@ -397,8 +397,9 @@ UXTHEME_API HTHEME GetWindowTheme(void *window)
     return t;
 }
 
+__declspec(dllimport) unsigned long long SvNtUserRedirection(unsigned);
 UXTHEME_API BOOL IsCompositionActive(void)
-{ return FALSE; /* DwmIsCompositionEnabled reports the same state. */ }
+{ return SvNtUserRedirection(0) != 0; }
 
 UXTHEME_API BOOL IsThemePartDefined(HTHEME theme, int part, int state)
 {

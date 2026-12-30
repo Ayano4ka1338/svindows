@@ -159,7 +159,7 @@ static void W32kPresentDamage(INT32 x, INT32 y, INT32 width, INT32 height)
     }
 }
 
-static void W32kPresentPointerArea(INT32 x, INT32 y)
+static void W32kPresentPointerAreaLocked(INT32 x, INT32 y)
 {
     if (!g_w32k_composite || !GfxAvailable() || HalConsoleFramebufferInUse() ||
         g_w32k_composite_w != GfxFramebuffer.Width ||
@@ -171,4 +171,19 @@ static void W32kPresentPointerArea(INT32 x, INT32 y)
     if (bottom > (INT32)g_w32k_composite_h) bottom = (INT32)g_w32k_composite_h;
     if (right > left && bottom > top)
         W32kPresentDamage(left, top, right - left, bottom - top);
+}
+
+static void W32kPresentPointerArea(INT32 x, INT32 y)
+{
+    UINT64 flags = KiAcquireRawSpinLock(&g_w32k_raster_lock);
+    W32kPresentPointerAreaLocked(x, y);
+    KiReleaseRawSpinLock(&g_w32k_raster_lock, flags);
+}
+
+static BOOLEAN W32kPrepareComposite(void)
+{
+    UINT64 flags = KiAcquireRawSpinLock(&g_w32k_raster_lock);
+    BOOLEAN ok = W32kEnsureComposite();
+    KiReleaseRawSpinLock(&g_w32k_raster_lock, flags);
+    return ok;
 }
